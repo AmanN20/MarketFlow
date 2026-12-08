@@ -1,0 +1,233 @@
+from datetime import datetime, timezone
+import uuid
+
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    JSON,
+    String,
+    Text,
+)
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.db.session import Base
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class Partner(Base):
+    __tablename__ = "partners"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    code: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    contacts_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    delivery_schedule_cron: Mapped[str] = mapped_column(String(64), default="0 6 * * 1")
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    layouts: Mapped[list["PartnerLayout"]] = relationship(back_populates="partner")
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False, index=True)
+    full_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    role: Mapped[str] = mapped_column(String(32), nullable=False)  # ADMIN, DATA_OPS, ANALYST, READ_ONLY
+    partner_id: Mapped[int | None] = mapped_column(ForeignKey("partners.id"), nullable=True, index=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class PartnerLayout(Base):
+    __tablename__ = "partner_layouts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    partner_id: Mapped[int] = mapped_column(ForeignKey("partners.id"), nullable=False, index=True)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    file_format: Mapped[str] = mapped_column(String(16), default="CSV")
+    column_map_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    partner: Mapped["Partner"] = relationship(back_populates="layouts")
+
+
+class Campaign(Base):
+    __tablename__ = "campaigns"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    partner_id: Mapped[int] = mapped_column(ForeignKey("partners.id"), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    product_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    max_mail_quantity: Mapped[int] = mapped_column(Integer, default=50000)
+    control_group_pct: Mapped[float] = mapped_column(Float, default=5.0)
+    drop_date: Mapped[str] = mapped_column(String(32), default="2026-12-15")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class RulesetVersion(Base):
+    __tablename__ = "ruleset_versions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    version_number: Mapped[int] = mapped_column(Integer, unique=True, nullable=False)
+    effective_from: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    effective_to: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    validation_rules_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    hygiene_rules_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    match_key_config_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    scoring_config_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    approved_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class ToleranceRule(Base):
+    __tablename__ = "tolerance_rules"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    ruleset_version_id: Mapped[int] = mapped_column(ForeignKey("ruleset_versions.id"), nullable=False, index=True)
+    partner_id: Mapped[int | None] = mapped_column(ForeignKey("partners.id"), nullable=True, index=True)
+    step_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    metric_name: Mapped[str] = mapped_column(String(64), default="reject_rate")
+    warn_threshold_pct: Mapped[float] = mapped_column(Float, nullable=False)
+    stop_threshold_pct: Mapped[float] = mapped_column(Float, nullable=False)
+
+
+class SuppressionRule(Base):
+    __tablename__ = "suppression_rules"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    ruleset_version_id: Mapped[int] = mapped_column(ForeignKey("ruleset_versions.id"), nullable=False, index=True)
+    product_code: Mapped[str] = mapped_column(String(64), nullable=False)
+    excluded_states_json: Mapped[list] = mapped_column(JSON, default=list)
+    contact_frequency_days: Mapped[int] = mapped_column(Integer, default=30)
+
+
+class ReferenceVersion(Base):
+    __tablename__ = "reference_versions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    ref_type: Mapped[str] = mapped_column(String(32), nullable=False, index=True)  # CASS, NCOA, SUPPRESSION
+    version_number: Mapped[int] = mapped_column(Integer, default=1)
+    storage_uri: Mapped[str] = mapped_column(String(512), nullable=False)
+    checksum_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    record_count: Mapped[int] = mapped_column(Integer, default=0)
+    effective_from: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+
+
+class Run(Base):
+    __tablename__ = "runs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    partner_id: Mapped[int] = mapped_column(ForeignKey("partners.id"), nullable=False, index=True)
+    campaign_id: Mapped[int] = mapped_column(ForeignKey("campaigns.id"), nullable=False, index=True)
+    ruleset_version_id: Mapped[int] = mapped_column(ForeignKey("ruleset_versions.id"), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="QUEUED", index=True)
+    current_step: Mapped[str] = mapped_column(String(64), default="INTAKE")
+    raw_file_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    raw_file_uri: Mapped[str] = mapped_column(String(512), nullable=False)
+    raw_checksum_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    mail_file_uri: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    rejects_file_uri: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    received_date: Mapped[str] = mapped_column(String(32), default="2026-12-08")
+    triggered_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    reviewed_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    review_comment: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class RunStepMetric(Base):
+    __tablename__ = "run_step_metrics"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    run_id: Mapped[str] = mapped_column(ForeignKey("runs.id"), nullable=False, index=True)
+    step_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    in_count: Mapped[int] = mapped_column(Integer, default=0)
+    passed_count: Mapped[int] = mapped_column(Integer, default=0)
+    changed_count: Mapped[int] = mapped_column(Integer, default=0)
+    rejected_count: Mapped[int] = mapped_column(Integer, default=0)
+    tolerance_status: Mapped[str] = mapped_column(String(16), default="OK")  # OK, WARN, STOP
+    reason_breakdown_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    checkpoint_uri: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class ProspectRecord(Base):
+    __tablename__ = "prospect_records"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    run_id: Mapped[str] = mapped_column(ForeignKey("runs.id"), nullable=False, index=True)
+    partner_id: Mapped[int] = mapped_column(ForeignKey("partners.id"), nullable=False, index=True)
+    raw_row_num: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    final_step: Mapped[str] = mapped_column(String(64), nullable=False)
+    reason_code: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    survivor_record_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    match_key: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
+    propensity_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    decile: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    key_code: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    first_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    last_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    address_1: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    city: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    state: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    zip_code: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    dob: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+
+class RecordLineage(Base):
+    __tablename__ = "record_lineage"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    record_id: Mapped[str] = mapped_column(ForeignKey("prospect_records.id"), nullable=False, index=True)
+    run_id: Mapped[str] = mapped_column(ForeignKey("runs.id"), nullable=False, index=True)
+    step_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    reason_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    before_snapshot_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    after_snapshot_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class ApprovalRequest(Base):
+    __tablename__ = "approval_requests"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    entity_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    entity_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    payload_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="PENDING", index=True)
+    maker_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
+    checker_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    comment: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class AuditLog(Base):
+    __tablename__ = "audit_logs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    action: Mapped[str] = mapped_column(String(64), nullable=False)
+    entity_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    entity_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    old_value_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    new_value_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    checker_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)

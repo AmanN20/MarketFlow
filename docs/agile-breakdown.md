@@ -36,10 +36,10 @@ Stories are numbered sequentially (`MF-1` to `MF-40`) and prioritized:
 * **Priority:** High
 * **Assignee:** TBD - Frontend / Backend
 * **Labels:** `mvp-friday`, `module-1`, `intake`, `ui`
-* **User Story:** As a Campaign Analyst, I want to upload CSV and Excel files (with optional fixed-width support) capturing file name, partner, campaign, and received date, so that I can start a pipeline run from the UI.
+* **User Story:** As a Data Operations user, I want to upload CSV and Excel files (with optional fixed-width support) capturing file name, partner, campaign, and received date, so that I can start a pipeline run from the UI.
 * **Acceptance Criteria:**
-  * **Given:** The Analyst is logged in and on the Upload Run screen.
-  * **When:** The Analyst selects a valid `.csv` or `.xlsx` file, enters Partner, Campaign, and Received Date, and clicks Upload.
+  * **Given:** A Data Operations user is logged in and on the Upload Run screen (Analyst and Read-only users are blocked).
+  * **When:** The user selects a valid `.csv` or `.xlsx` file, enters Partner, Campaign, and Received Date, and clicks Upload.
   * **Then:** The system stores the raw file untouched with a SHA-256 checksum, creates a `Run` record, and returns a unique `run_id`.
 
 ### MF-2: Reject Empty, Corrupt, or Incomplete Files
@@ -48,7 +48,7 @@ Stories are numbered sequentially (`MF-1` to `MF-40`) and prioritized:
 * **Priority:** High
 * **Assignee:** TBD - Backend
 * **Labels:** `mvp-friday`, `module-1`, `intake`
-* **User Story:** As a Campaign Analyst, I want empty, unreadable, or column-missing files rejected immediately with a clear reason, so that bad files do not enter the pipeline.
+* **User Story:** As a Data Operations user, I want empty, unreadable, or column-missing files rejected immediately with a clear reason, so that bad files do not enter the pipeline.
 * **Acceptance Criteria:**
   * **Given:** A partner file is empty (0 data rows), unreadable/corrupt, or missing a mandatory mapped column.
   * **When:** The file is submitted to the intake endpoint.
@@ -60,11 +60,11 @@ Stories are numbered sequentially (`MF-1` to `MF-40`) and prioritized:
 * **Priority:** High
 * **Assignee:** TBD - Backend / Frontend
 * **Labels:** `mvp-friday`, `module-1`, `config`
-* **User Story:** As a Data Operations user, I want to define and save a layout map per partner (source column to standard field), so that future files from that partner map automatically.
+* **User Story:** As a Data Operations user, I want to use existing partner layouts and submit new layout configurations for Admin approval, so that incoming files map to the standard layout under governance.
 * **Acceptance Criteria:**
-  * **Given:** A Data Operations user is configuring Partner A's layout.
-  * **When:** The user maps source columns (e.g., `FNAME` → `first_name`, `POSTAL` → `zip`) and clicks Save.
-  * **Then:** The system saves the layout map for Partner A and auto-applies it on subsequent uploads while storing raw rows unchanged.
+  * **Given:** A Data Operations user is configuring a new layout for Partner A (or an Admin is managing layouts).
+  * **When:** The user maps source columns (e.g., `FNAME` → `first_name`, `POSTAL` → `zip`) and submits for approval.
+  * **Then:** Once approved, the layout map is saved for Partner A and auto-applied on subsequent uploads while storing raw rows unchanged.
 
 ---
 
@@ -234,11 +234,11 @@ Stories are numbered sequentially (`MF-1` to `MF-40`) and prioritized:
 * **Priority:** High
 * **Assignee:** TBD - Backend / Frontend
 * **Labels:** `mvp-friday`, `module-6`, `tolerance-engine`, `ui`
-* **User Story:** As a Campaign Analyst, I want a run to pause with status `NEEDS_REVIEW` when a stop level is breached so I can approve it to continue or reject it back to the partner with a comment.
+* **User Story:** As a Data Operations user, I want a run to pause with status `NEEDS_REVIEW` when a stop level is breached so I can investigate the breach and submit an override/reject decision for Admin approval.
 * **Acceptance Criteria:**
   * **Given:** A step breaches its configured `stop` threshold (e.g., 10% undeliverable > 8% stop limit).
   * **When:** The tolerance check executes.
-  * **Then:** The run pauses as `NEEDS_REVIEW`, alerts the user in the UI, and waits until an authorized user clicks **Approve to Continue** or **Reject to Partner** with a mandatory comment.
+  * **Then:** The run pauses as `NEEDS_REVIEW`, alerts Data Operations in the UI, and waits until investigated and approved/rejected with a mandatory comment (subject to Maker-Checker).
 
 ### MF-16: Waterfall Run Report & Mail/Rejects Downloads
 * **Epic Link / Parent:** `EPIC-6`
@@ -327,8 +327,8 @@ Stories are numbered sequentially (`MF-1` to `MF-40`) and prioritized:
 * **User Story:** As a Security Admin, I want login with `Admin`, `Data Operations`, `Analyst`, and `Read-only` roles plus partner-level isolation, so that users only access authorized actions and their own partner's data.
 * **Acceptance Criteria:**
   * **Given:** User A is scoped to Partner 1 (`Analyst`) and User B is `Read-only`.
-  * **When:** User A requests Partner 2's run, or User B attempts a file upload.
-  * **Then:** User A receives 403/404 for Partner 2's data, and User B's upload is blocked with 403 Forbidden.
+  * **When:** User A requests Partner 2's run, or User A / User B attempts to upload a partner file or modify rules.
+  * **Then:** User A receives 403/404 for Partner 2's data, and upload/config actions are blocked with 403 Forbidden for both `Analyst` and `Read-only` (only `Data Operations` and `Admin` can upload/run).
 
 ### MF-22: Maker-Checker Approval Workflow
 * **Epic Link / Parent:** `EPIC-9`
@@ -336,11 +336,11 @@ Stories are numbered sequentially (`MF-1` to `MF-40`) and prioritized:
 * **Priority:** Medium
 * **Assignee:** TBD - Backend / Frontend
 * **Labels:** `stretch-friday`, `module-9`, `security`
-* **User Story:** As a Compliance Officer, I want rule/tolerance changes, suppression uploads, and stopped-run approvals to require a second person's sign-off, so that no single user can bypass controls.
+* **User Story:** As an Admin, I want sensitive changes submitted by Data Operations (new layouts, suppression uploads, tolerance/rule changes, and stopped-run overrides) to require approval from another user, so that no single user can approve their own sensitive requests.
 * **Acceptance Criteria:**
-  * **Given:** User 1 (Maker) submits a tolerance change or stopped-run approval.
-  * **When:** User 1 attempts to self-approve vs. User 2 (Checker) approving it.
-  * **Then:** Self-approval is blocked; the change only takes effect after User 2 approves with a comment, and both users are audited.
+  * **Given:** A Data Operations user (or Admin) submits a sensitive change as Maker.
+  * **When:** The Maker attempts to approve their own request vs. an Admin (Checker) approving it.
+  * **Then:** Self-approval is blocked with 403 Forbidden; the change only activates after a different Admin approves with a comment, and both users are audited.
 
 ### MF-23: PII Encryption & Field Masking
 * **Epic Link / Parent:** `EPIC-9`
@@ -366,10 +366,10 @@ Stories are numbered sequentially (`MF-1` to `MF-40`) and prioritized:
 * **Priority:** High
 * **Assignee:** TBD - Backend / Pipeline
 * **Labels:** `mvp-friday`, `module-10`, `async`
-* **User Story:** As a Campaign Analyst, I want runs executed asynchronously with step checkpoints, so that the UI stays responsive and a failed step can be retried without re-running completed steps.
+* **User Story:** As a Data Operations user, I want runs executed asynchronously with step checkpoints, so that the UI stays responsive and a failed step can be retried without re-running completed steps.
 * **Acceptance Criteria:**
   * **Given:** A 1,000,000-record file is queued via Celery/Redis and fails at Step 4.
-  * **When:** The Analyst clicks Retry on the failed run.
+  * **When:** The Data Operations user clicks Retry on the failed run.
   * **Then:** Execution resumes from Step 4 using saved checkpoints from Steps 1–3, while the UI remains responsive.
 
 ### MF-25: Automated Landing Intake & Scheduled Runs
@@ -462,7 +462,7 @@ Stories are numbered sequentially (`MF-1` to `MF-40`) and prioritized:
 * **Priority:** Medium
 * **Assignee:** TBD - Backend / Frontend
 * **Labels:** `stretch-friday`, `module-12`, `config`
-* **User Story:** As a Data Operations Lead, I want to upload/validate reference tables and version business rules with effective dates, so that any historical run can be replayed identically.
+* **User Story:** As an Admin, I want to manage reference datasets (CASS, NCOA, Suppression) and version business rules with effective dates, so that any historical run can be replayed identically.
 * **Acceptance Criteria:**
   * **Given:** A rule or reference table (CASS, NCOA, Suppression) is uploaded, validated, and published as Version 2.
   * **When:** A historical run from Version 1 is replayed.
