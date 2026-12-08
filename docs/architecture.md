@@ -115,15 +115,20 @@ flowchart TD
 
 | Capability | `Admin` | `Data Operations` | `Analyst` | `Read-only` |
 | :--- | :---: | :---: | :---: | :---: |
-| View Runs & Waterfall (Scoped Partner) | All | All | Own Partner | Own Partner |
-| Upload Partner File / Trigger Run | Yes | Yes | Yes | No |
-| Edit Layouts, Rules, Reference Data | Yes (Maker) | Yes (Maker) | No | No |
-| Approve Maker-Checker / `NEEDS_REVIEW` | Yes (Checker) | Yes (Checker) | No | No |
-| View Unmasked PII / Full Exports | Yes | Yes | Masked/Configurable | **Masked Only** |
-| Manage Users & Partner Onboarding | Yes | No | No | No |
+| Manage Users, Roles, Permissions & Partner Access | Yes | No | No | No |
+| Onboard Partners, Layouts, Schedules & Reference Data | Yes | Use existing / Submit new layout (Maker) | No | No |
+| Configure Business Rules & Tolerances | Yes | No | No | No |
+| Upload Partner Files, Start/Monitor/Retry Runs | Yes | Yes | No | No |
+| Submit Suppression List Uploads (Maker) | Yes | Yes | No | No |
+| Review Validation Failures & Investigate Breaches | Yes | Yes | View Stats | No |
+| Approve Sensitive Changes / Maker-Checker (`checker != maker`) | Yes (Checker) | No | No | No |
+| Download Authorised Output Files (Mail / Rejects) | Yes | Yes | Authorised Reports | No |
+| View Dashboards, Quality/Trends, Dedupe/Suppression Stats | Yes | Yes | Yes | Authorised Only |
+| Configure Campaign Selection Criteria & Scoring Analysis | Yes | No | Yes | No |
+| View Unmasked PII / Audit Info | Yes | Yes | Masked/Authorised | **Masked Only** |
 
 * **Partner Isolation:** FastAPI dependency injects `current_user.partner_id`; all queries filter `WHERE partner_id = :partner_id` unless user has global scope (`Admin` / `Data Operations`).
-* **Maker-Checker Enforcement:** API rejects `checker_id == maker_id` with `403 Forbidden`.
+* **Maker-Checker Enforcement:** `Data Operations` submits new layout configurations and suppression list uploads for approval; `Admin` reviews and approves sensitive changes requested by other users. API rejects `checker_id == maker_id` with `403 Forbidden`.
 * **PII-Free Logging:** Custom `structlog` processor strips/redacts keys (`first_name`, `last_name`, `address_1`, `dob`, `ssn`, `zip`) before writing JSON logs to stdout/CloudWatch.
 
 ---
