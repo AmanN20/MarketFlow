@@ -1,0 +1,258 @@
+MarketFlow Platform — Trainee Project Brief
+
+Dec 8, 2026
+
+Why you are building this
+
+Your project is to design and build a working, end-to-end marketing data platform modelled on LBG's MarketFlow.
+
+MarketFlow is one of the live programmes our ADC team supports for Lakeshore Benefits Group (LBG), a US insurance marketing client. Today, a large part of LBG's marketing data processing is run by an outside vendor, DataCrest Solutions (DCS). LBG wants to understand that pipeline end to end and bring key steps in-house, starting with data hygiene, postal address processing and error-rate checks.
+
+This is not a classroom exercise. The problems you solve here are the same ones the MarketFlow team is working on right now. If you build this well, you will walk onto the real project already speaking its language: CASS, NCOA, suppression, match keys, error tolerances and campaign files.
+
+You are expected to research, ask good questions and use AI tools (Cursor, Claude) for coding. You are not expected to know any of this domain on day one. You are expected to find out.
+
+What MarketFlow does, in plain language
+
+MarketFlow takes raw lists of people and turns them into a clean, compliant mailing file for an insurance marketing campaign. LBG sells insurance products through partners such as banks and credit unions, and much of that selling happens through direct mail. Every letter sent to a wrong, duplicate or forbidden address wastes money and can break the law.
+
+Think of the pipeline as a factory line. Raw records go in at one end; a campaign-ready file and a set of reports come out at the other. Each station along the way removes a different kind of problem.
+
+1. Intake. Partner and prospect files arrive in different layouts (CSV, fixed-width, Excel). They are received, logged and mapped to one standard layout.
+2. Validation. Each record is checked for required fields, valid formats (ZIP code, date of birth, state) and obvious junk.
+3. Standardisation and hygiene. Names and addresses are cleaned and put into a consistent form. In the US this is governed by the USPS CASS standard, which corrects street names, adds ZIP+4 and confirms a deliverable address (DPV).
+4. Change of address. Records are checked against movers data (USPS NCOALink) so mail goes to where the person lives now.
+5. Deduplication. The same person appearing twice, within a file or across files, is found and merged using match rules.
+6. Suppression. People who must not be mailed are removed: do-not-mail requests, deceased records, existing customers, prior responders, and states or products excluded by regulation.
+7. Error-rate tolerance checks. Each step reports how many records it rejected or changed. If a file breaks an agreed threshold (for example, too many undeliverable addresses), the run stops for review instead of passing bad data forward.
+8. Selection and scoring. The remaining records are scored or segmented (the database marketing, or DBM, step) so the campaign targets people most likely to respond.
+9. Output and reporting. A final mail file is produced, with a run report that shows counts in and out at every station.
+
+You will build your own version of this line. You will not have real CASS or NCOA licences, so those steps are simulated with reference data you create. The point is to get the design, controls and rights right, not to buy postal software.
+
+MarketFlow primer: what you need to know first
+
+You are not expected to know anything about insurance marketing or US postal rules yet. This primer gives you enough of the business and the vocabulary to understand the problem, read the rest of this brief, and ask sharp questions. Read it fully on day one, then go deeper on each topic during the discovery phase of the project.
+
+The business: why a letter matters
+
+LBG designs and markets insurance products to the customers of partner organisations, mainly banks and credit unions. The partner shares a list of its customers, LBG sends them an insurance offer by post (often carrying the partner's brand), and the people who respond by phone, mail or web become policyholders. This style of selling is called direct mail marketing, and a single campaign can mean hundreds of thousands of letters.
+
+Only a small share of people who receive an offer ever respond, so the economics depend on volume and cost per letter. Every letter sent to a wrong address, a duplicate person, someone who has died or someone who asked not to be contacted is money wasted. Some of those mistakes are worse than waste: mailing a person who opted out, or offering a product in a state where it is not approved, is a compliance problem. That is why the quality of the data going into a campaign directly affects LBG's revenue and reputation, and why MarketFlow exists.
+
+Who does what today
+
+The journey of a campaign list has several hands on it. The partner sends a customer file to LBG. LBG passes it to an external data services vendor, DataCrest Solutions (written DCS in project notes), which cleans the data, runs the postal processing, removes duplicates and suppressed people, and applies models to choose who should be mailed. The vendor returns a final mail file, which goes to a print and mailing house, and from there into the US Postal Service (USPS).
+
+LBG wants to understand each of those vendor steps in detail and bring the important ones in-house, starting with data hygiene and the error-rate tolerance checks that decide whether a file is good enough to use. Doing that means LBG must own the rules, the controls and the audit trail that the vendor owns today. Your project is to build that in-house capability as a complete enterprise platform.
+
+The core concepts
+
+Data hygiene. Hygiene is the general name for cleaning a list: fixing case and spacing, splitting combined fields, removing junk values such as "TEST" or "N/A", and making names and addresses consistent. Clean, consistent data is what makes every later step (matching, deduplication, suppression) work. Dirty input quietly breaks all of them.
+
+CASS (Coding Accuracy Support System). CASS is a USPS programme that certifies address-matching software. CASS-certified software checks each address against the official USPS address database, corrects it to the standard form (for example "123 North Main Street Apartment 4" becomes "123 N MAIN ST APT 4"), and adds the ZIP+4 code. Mailers need CASS-processed addresses to qualify for discounted postage. Two add-ons matter here. DPV (Delivery Point Validation) confirms that the exact address really receives mail, not just that the street exists, and can flag a missing apartment number. LACSLink updates old rural-style addresses that have been converted to city-style addresses.
+
+NCOALink (National Change of Address). People move, and a letter to an old address is wasted. NCOALink is a USPS dataset of roughly 160 million permanent change-of-address records filed by people who moved. Licensed providers match a mailing list against it and replace old addresses with new ones. USPS rules (the Move Update standard) require mailers claiming discounted First-Class or Marketing Mail prices to update their lists within 95 days before the mailing date. Licences receive either 18 or 48 months of move history depending on their licence tier, so bringing NCOA in-house means choosing a licence level and meeting USPS's security and audit conditions.
+
+Merge/purge and deduplication. Partner files overlap. The same person can appear twice in one file, or once in each of two partners' files. Merge/purge combines the files and finds these duplicates using a match key, a value built from standardised fields such as last name, house number, street and ZIP+4. Matching can be done at individual level (same person) or household level (same address), so only one letter per home.
+
+Suppression. Suppression removes people who must not be mailed or should not be mailed. Some lists are external, such as deceased records and industry do-not-mail preferences. Some are internal: existing policyholders, people who already responded, people who asked LBG not to contact them, and people mailed too recently under contact-frequency rules. Some are regulatory: a product may not be approved for sale in every state, so residents of those states are excluded from that offer. Every suppression must be traceable, because "why was this person not mailed?" is a question the business and auditors will ask.
+
+Error-rate tolerances. Every processing step changes or rejects some records, and a small rate is normal. A high rate usually means something is wrong with the file: a partner sent the wrong layout, a column shifted, or a whole batch of addresses is stale. Tolerances are business rules that set acceptable limits per step, often with a warning level and a stop level. For example, if a 100,000-record file has 6,000 undeliverable addresses (6%) and the stop level is 5%, the run halts and a person decides whether to proceed or send the file back. This is the step LBG is most focused on bringing in-house, because it is where data quality decisions are actually made.
+
+Database marketing (DBM) and modelling. Once a list is clean, it is still usually larger than the campaign budget. DBM is the practice of using data to decide who to mail. A response model scores each person on how likely they are to respond, people are grouped into bands (often deciles, ten equal groups by score), and the campaign mails the best bands up to the budgeted quantity. A small random control group is often held back so the campaign's real effect can be measured.
+
+Campaigns, drops and key codes. A campaign is one marketing offer; a drop is one mailing date within a campaign. Each mailed person is tagged with a key code (also called a source code or cell code) that identifies the campaign, partner and segment. When someone responds, the key code links the response back to the list and the decisions that selected them, which is how the business learns which partners, segments and rules work.
+
+One record's journey, start to finish
+
+The example below follows one invented person through the pipeline. Your system should be able to show this trail for any record.
+
+Step | The record after this step | What happened
+
+Intake | john SMITH, 123 north main street apartment 4b, springfield, il, 62701 | Partner A's columns mapped to the standard layout; raw row stored unchanged
+
+Validation | Same as above, status Passed | Required fields present, ZIP has 5 digits, IL is a valid state
+
+Standardisation (CASS) | JOHN SMITH, 123 N MAIN ST APT 4B, SPRINGFIELD IL 62701-XXXX | Case and spacing fixed, street and unit abbreviated, city spelling corrected, ZIP+4 added, DPV confirmed
+
+Change of address (NCOA) | JOHN SMITH, 45 OAK AVE, PEORIA IL 61602-XXXX | Match found in the movers table; new address applied, old address kept for audit
+
+Deduplication | Survivor of a 2-record group | The same person also arrived in Partner B's file; more recent, more complete record kept
+
+Suppression | Status Mailable | Not a policyholder, not deceased, not on do-not-mail, product approved in Illinois
+
+Tolerance check | Run continues | All steps for this file within their warn and stop limits
+
+Selection | Score decile 2, key code assigned | Inside the mail quantity for this drop
+
+(The XXXX values stand in for the ZIP+4 your reference table assigns.)
+
+Glossary
+
+Term | Meaning
+
+Partner | Bank or credit union whose customers receive LBG's offers
+Prospect | A person on a list who is not yet a customer
+Layout | The column structure of an incoming file
+Hygiene | Cleaning and standardising data before it is used
+CASS | USPS certification for address-correction software
+ZIP+4 | The 9-digit ZIP code that narrows delivery to a small area
+DPV | Check that an exact address actually receives mail
+NCOALink | USPS change-of-address data used to update movers
+Move Update | USPS rule: lists updated within 95 days before mailing for discounted prices
+Merge/purge | Combining files and removing duplicate people
+Match key | Standardised value used to decide two records are the same person or household
+Suppression | Removing people who must not or should not be mailed
+Tolerance | Allowed error rate for a step before the run warns or stops
+DBM | Database marketing: using data and models to choose who to mail
+Decile | One of ten equal groups when people are ranked by score
+Drop | A single mailing date within a campaign
+Key code | Code on each mailed piece linking a response back to its campaign and segment
+
+Going deeper
+
+During discovery, each team member takes two or three of the concepts above, researches them properly and teaches them to the rest of the team in a short session. Good starting points are the USPS pages on Move Update and the Move Update quick service guide. Write down every question you cannot answer and raise it at stand-up; some of the best questions will go to the people working on the real MarketFlow project.
+
+The problem statement
+
+Build MarketFlow as a full enterprise platform: a secure, multi-user system that lets marketing operations teams receive partner files automatically or by upload, run them through a configurable data processing pipeline, and receive a campaign-ready mail file with a full audit trail.
+
+Picture the user. Priya is a campaign analyst at an insurance marketer. Every week she receives three to five files from partner banks, each in its own layout. She needs to know, before the mail drop, how many people can legally and usefully be mailed, why the rest were dropped, and whether any file is so dirty that it should be sent back to the partner. Today she waits days for a vendor to tell her. Your platform should tell her in minutes.
+
+Your platform must answer four questions for every run:
+
+• How many records came in, and from where?
+• What happened to each record at each step, and why?
+• Did any step break its error-rate tolerance, and was the run stopped?
+• What is in the final mail file, and can I download it?
+
+You are given the problem, not the solution. How you model the data, design the rules engine, structure the services and lay out the screens is your call. You will defend those choices in your design review and final demo.
+
+Scope and functional requirements
+
+The platform has twelve modules, and all of them are in scope. Modules 1 to 8 deliver the business capability; modules 9 to 12 are what make it an enterprise system that can run in production: security, orchestration, operations and administration. Write your own epics, user stories and acceptance criteria for each module before you code; the bullets below are the minimum, not the full list.
+
+1. File intake and layout mapping
+
+Partners never send data in the same shape, so the first job is to make every file look the same.
+
+• Upload CSV and Excel files through the UI, with file name, partner, campaign and received date captured.
+• Define a layout map per partner (source column to standard field), saved and reusable for the next file.
+• Reject files that are empty, unreadable or missing mandatory columns, with a clear reason.
+• Store the raw file untouched so any run can be reproduced.
+
+2. Record validation
+
+• Check required fields: first name, last name, address line 1, city, state, ZIP.
+• Check formats: 5- or 9-digit ZIP, valid US state code, date of birth as a real past date, age within a configurable range.
+• Tag each failed record with a reason code rather than silently dropping it.
+
+3. Standardisation and simulated postal processing
+
+• Normalise names (case, extra spaces, prefixes and suffixes) and addresses (St / Street, Apt / #, directionals).
+• Simulate CASS: match addresses against a reference table you build, assign ZIP+4, and set a DPV-style flag (confirmed, missing unit, not deliverable).
+• Simulate NCOA: match against a movers table you build and replace old addresses with new ones, keeping the old value for audit.
+• Research and write a one-page note on how real CASS certification and NCOALink licensing work, and what in-house ownership would require.
+
+4. Deduplication
+
+• Build a match key (for example, standardised last name + address + ZIP+4) and find duplicates within a file and across files in the same campaign.
+• Keep one survivor per group using a documented rule (most recent, most complete), and log the rest as duplicates.
+
+5. Suppression
+
+• Maintain suppression lists through the UI: do-not-mail, deceased, existing customers, prior responders.
+• Support state and product exclusions as configurable rules (for example, a product not offered in a given state).
+• Every suppressed record carries the list or rule that removed it.
+
+6. Error-rate tolerances, run control and reporting
+
+This is the heart of what LBG wants to in-house, so treat it with the most care.
+
+• Each step publishes counts: in, passed, changed, rejected.
+• Tolerances are business rules stored as configuration, not code: for example, "stop the run if more than 8% of addresses are undeliverable" or "warn if row duplicates exceed 5%". Each rule has a warn level and a stop level.
+• When a stop level is breached, the run pauses with status "Needs review"; a user can approve it to continue or reject it back to the partner, with a comment.
+• A run report shows a waterfall of record counts from intake to final file, per step and per reason code.
+• Download the final mail file and a rejects file with reasons.
+
+7. Selection and scoring
+
+• Apply simple segmentation rules (age band, state, partner) and a basic propensity score using a rule-based or simple statistical model.
+• Let the user cap the mail quantity and select the top-scoring records.
+
+8. Dashboard and history
+
+• A home screen listing all runs with status, counts and tolerance breaches.
+• Trend of error rates per partner over time, so a consistently dirty partner stands out.
+
+9. Security and access control
+
+MarketFlow holds personal data about millions of people, so security is designed in from the first story, not added at the end.
+
+• User login with role-based access control: at minimum Admin, Data Operations, Analyst and Read-only roles, each with clearly defined permissions.
+• Maker-checker for sensitive actions: a rule or tolerance change, a suppression list upload or a stopped-run approval needs a second person to approve it.
+• Personal fields encrypted at rest and in transit; masked in screens and exports for roles that do not need them.
+• Partner-level data isolation: a user scoped to one partner never sees another partner's records.
+
+10. Ingestion and orchestration
+
+In production, nobody uploads files by hand every week. Files arrive on their own and runs start on their own.
+
+• Automated intake from a landing location (an S3 bucket or SFTP folder per partner), with file arrival detection, checksum and duplicate-file checks.
+• Scheduled and event-triggered runs, with a run calendar per campaign and drop.
+• Asynchronous, resumable processing: a failed step can be retried from where it stopped without re-running the whole file.
+• Notifications (email or Teams) when a run completes, breaches a tolerance or fails.
+
+11. Audit, observability and operations
+
+• An immutable audit log of every user action and every configuration change: who, what, when, old value, new value.
+• Record-level lineage from raw input row to final status, queryable by record, file, run or partner.
+• Structured application logs, run metrics and health checks, with a monitoring dashboard and alerts for failed or slow runs.
+• Data retention and purge rules: raw files and personal data deleted after a configurable period, with the purge itself audited.
+
+12. Administration and configuration
+
+• Partner onboarding through the UI: partner profile, file layouts, delivery schedule, contacts and partner-specific tolerances.
+• Versioned business rules with effective dates, so a run can always be explained by the exact rule set that applied on that day.
+• Reference data management: upload, version and validate the address, movers and suppression reference tables.
+• A rules sandbox: test a new rule or tolerance against a past file and compare results before it goes live.
+
+Technical expectations
+
+Build the backend and the pipeline in Python (3.11 or later), since this is data processing work and Python is the natural fit: a FastAPI backend, a React frontend, PostgreSQL for data, Docker for packaging and AWS for hosting. Use pandas or Polars for the pipeline steps, SQLAlchemy for database access, pytest for tests and Faker for the test data generator, so the whole system, including the scoring step, stays in one language.
+
+The picture below is a starting point, not a mandate. You may split the pipeline into separate services or keep it as one application; either is fine if you can explain the trade-off.
+
+Suggested architecture: UI, API, pipeline engine, storage
+
+The one design rule that is not negotiable: business rules and tolerances live in configuration the user can change, never hard-coded in Python.
+
+Large files take time to process, so pipeline runs must be asynchronous: the API accepts a run request and hands it to a job queue (for example Celery with Redis, or AWS SQS with Step Functions). The UI follows progress. Environments for development, QA and production must be kept separate, as they are on LBG's side, with configuration supplied per environment rather than baked into code.
+
+Data
+
+You will never touch real LBG or customer data. Generate your own synthetic data: at least 1 million prospect records across at least five partners, each with its own file layout and delivery schedule, plus reference tables for addresses, movers and suppression. Deliberately plant problems in it (bad ZIPs, missing units, duplicates, deceased flags, movers) and keep a note of what you planted, so you can prove your pipeline catches it.
+
+Engineering practice
+
+• Git with feature branches and pull requests, reviewed by a teammate before merge, following the LBG PR process you were trained on.
+• A CI/CD pipeline that lints, runs every test and builds the Docker images on each pull request, and deploys to QA and production on approval.
+• Infrastructure as code (Terraform or AWS CDK) for every AWS resource; nothing is created by hand in the console.
+• Unit tests (pytest) for every rule and match function with at least 80% coverage on the pipeline and rules code; integration tests against a real database; Playwright for Python end-to-end tests for the main user journeys.
+• OpenAPI documentation for every endpoint, generated from the code.
+• Track all work as epics, stories and tasks with acceptance criteria, in sprints, the way ADC teams work in LBG's Jira.
+• AI tools (Cursor, Claude) are allowed and expected. Keep a prompt log for the key pieces you generated, and be ready to explain every line you commit. "The AI wrote it" is not an answer in review.
+
+Non-functional targets
+
+• Scale: a 1-million-record file completes end to end in under 30 minutes, and the system handles several partner files running at the same time.
+• Availability: the UI and API stay usable while runs are processing; a crashed worker does not lose a run.
+• Traceability: every record can be traced from its raw input row to its final status, and every run can be replayed by its rule version.
+• Reproducibility: re-running the same file with the same rule version gives the same result.
+• Security: no personal data in logs; encryption at rest and in transit; secrets kept in AWS Secrets Manager, never in code or config files.
+• Operability: deployed on AWS with separate environments, monitoring and alerts in place, and a runbook that lets someone outside the team operate it.
+• Maintainability: a README and architecture documents good enough for a new developer to run it locally with Docker on their first day.
+
+
+this is the project my project manage has asked me woirk on i want you understand this project and explain your understanding to me 
