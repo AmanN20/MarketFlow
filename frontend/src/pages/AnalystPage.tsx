@@ -1,4 +1,5 @@
 import RoleLayout from "../components/RoleLayout";
+import RulesSandboxPanel from "../components/RulesSandboxPanel";
 
 export default function AnalystPage() {
   return (
@@ -37,6 +38,8 @@ export default function AnalystPage() {
               configure campaign selection criteria, and export authorized analytical reports.
             </p>
           </section>
+
+          <RulesSandboxPanel />
         </div>
       )}
     </RoleLayout>

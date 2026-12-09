@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
-import { Building2, ClipboardList, FileCog, Users } from "lucide-react";
+import { Building2, ClipboardList, FileCog, PlayCircle, Users } from "lucide-react";
 import RoleLayout from "../components/RoleLayout";
 import UserManagementPanel from "../components/UserManagementPanel";
 import AuditLogPanel from "../components/AuditLogPanel";
 import PartnerManagementPanel from "../components/PartnerManagementPanel";
 import ConfigurationManagementPanel from "../components/ConfigurationManagementPanel";
+import RulesSandboxPanel from "../components/RulesSandboxPanel";
 
 interface PartnerSummary {
   id: number;
@@ -17,7 +18,7 @@ interface PartnerSummary {
 }
 export default function AdminPage() {
   const [partners, setPartners] = useState<PartnerSummary[]>([]);
-  const [tab, setTab] = useState<"users" | "partners" | "configuration" | "audit">("users");
+  const [tab, setTab] = useState<"users" | "partners" | "configuration" | "audit" | "sandbox">("users");
 
   function refreshPartners() {
     const token = localStorage.getItem("mf_token");
@@ -67,6 +68,13 @@ export default function AdminPage() {
             >
               <ClipboardList size={15} /> Audit Log
             </button>
+            <button
+              type="button"
+              onClick={() => setTab("sandbox")}
+              style={tabBtnStyle(tab === "sandbox")}
+            >
+              <PlayCircle size={15} /> Rules Sandbox
+            </button>
           </div>
 
           {tab === "users" ? (
@@ -75,8 +83,10 @@ export default function AdminPage() {
             <PartnerManagementPanel partners={partners} onPartnersChanged={refreshPartners} />
           ) : tab === "configuration" ? (
             <ConfigurationManagementPanel />
-          ) : (
+          ) : tab === "audit" ? (
             <AuditLogPanel currentUserId={user.id} />
+          ) : (
+            <RulesSandboxPanel />
           )}
         </div>
       )}

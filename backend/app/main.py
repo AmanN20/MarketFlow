@@ -5,7 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 import redis
 from sqlalchemy import text
 
-from app.api.v1 import audit, auth, configuration, partners, users
+from app.api.v1 import audit, auth, configuration, partners, sandbox, users
 from app.core.config import settings
 from app.core.logging import configure_logging, logger
 from app.db.seed import init_db
@@ -41,6 +41,7 @@ app.include_router(partners.router)
 app.include_router(users.router)
 app.include_router(audit.router)
 app.include_router(configuration.router)
+app.include_router(sandbox.router)
 
 
 @app.get("/health", tags=["Operations"])

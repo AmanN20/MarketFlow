@@ -275,6 +275,19 @@ class RunStepMetric(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class SandboxSimulation(Base):
+    __tablename__ = "sandbox_simulations"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    run_id: Mapped[str] = mapped_column(ForeignKey("runs.id"), nullable=False, index=True)
+    created_by: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False, index=True)
+    draft_rules_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    draft_tolerances_json: Mapped[list] = mapped_column(JSON, default=list)
+    original_result_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    simulated_result_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class ProspectRecord(Base):
     __tablename__ = "prospect_records"
 
