@@ -16,6 +16,7 @@ from app.core.security import enforce_partner_scope, require_roles
 from app.db.models import Campaign, Partner, PartnerLayout, ReferenceVersion, RulesetVersion, Run, User
 from app.db.session import get_db
 from app.services.audit import log_audit
+from app.services.deduplication import deduplicate_run
 from app.services.storage import storage_client
 
 router = APIRouter(prefix="/api/v1/runs", tags=["Pipeline Runs"])
@@ -77,6 +78,17 @@ def _serialize_run(run: Run) -> dict:
         "reference_version_ids": run.reference_version_ids or {},
         "intake_rejection_reason": run.intake_rejection_reason,
         "created_at": run.created_at.isoformat() if run.created_at else None,
+    }
+
+
+def _serialize_deduplication(summary) -> dict:
+    return {
+        "step_name": "DEDUPLICATION",
+        "in_count": summary.in_count,
+        "passed_count": summary.survivor_count,
+        "rejected_count": summary.duplicate_count,
+        "duplicate_count": summary.duplicate_count,
+        "survivor_count": summary.survivor_count,
     }
 
 
@@ -150,3 +162,36 @@ async def upload_partner_file(
     )
     db.commit()
     return _serialize_run(run)
+
+
+@router.post("/{run_id}/deduplicate")
+def run_deduplication(
+    run_id: str,
+    user: User = Depends(require_roles("ADMIN", "DATA_OPS")),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Execute the deduplication station for a queued or running campaign run."""
+    run = db.query(Run).filter(Run.id == run_id).first()
+    if run is None:
+        raise HTTPException(status_code=404, detail="Run not found")
+    enforce_partner_scope(user, run.partner_id)
+    if run.status in {"REJECTED_INTAKE", "REJECTED_BY_USER", "COMPLETED"}:
+        raise HTTPException(status_code=409, detail=f"Run status {run.status} cannot be deduplicated")
+    ruleset = db.query(RulesetVersion).filter(RulesetVersion.id == run.ruleset_version_id).first()
+    if ruleset is None:
+        raise HTTPException(status_code=409, detail="Run ruleset is not available")
+    try:
+        summary = deduplicate_run(db, run_id=run_id, match_key_config=ruleset.match_key_config_json or {})
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    db.commit()
+    log_audit(
+        db,
+        user_id=user.id,
+        action="PIPELINE_DEDUPLICATION_COMPLETED",
+        entity_type="RUN",
+        entity_id=run_id,
+        new_value={"in_count": summary.in_count, "survivor_count": summary.survivor_count, "duplicate_count": summary.duplicate_count},
+    )
+    db.commit()
+    return {"run_id": run_id, **_serialize_deduplication(summary)}

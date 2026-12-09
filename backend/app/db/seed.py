@@ -245,6 +245,9 @@ def seed_initial_data(db: Session) -> None:
         )
         db.add(ruleset)
         db.flush()
+    match_key_config = dict(ruleset.match_key_config_json or {})
+    if "survivorship_rule" not in match_key_config:
+        ruleset.match_key_config_json = {**match_key_config, "survivorship_rule": "most_recent_then_complete"}
 
     # 4. Seed Default Tolerance Rules
     tolerance_defs = [
