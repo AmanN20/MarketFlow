@@ -6,6 +6,7 @@ export interface AuthUser {
   full_name: string;
   role: UserRole;
   partner_id: number | null;
+  partner_ids?: number[];
 }
 
 export interface PartnerOption {
