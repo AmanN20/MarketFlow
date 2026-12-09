@@ -1,0 +1,121 @@
+import { ChangeEvent, useEffect, useState } from "react";
+import { CheckCircle2, FileUp, Plus, Upload, XCircle } from "lucide-react";
+
+type ReferenceType = "CASS" | "NCOA" | "POLICYHOLDERS" | "DECEASED" | "INACTIVE_BANK_CUSTOMERS" | "DO_NOT_MAIL" | "PRIOR_RESPONDERS";
+interface ReferenceVersion { id: number; ref_type: ReferenceType | "SUPPRESSION"; version_number: number; original_file_name: string | null; checksum_sha256: string; record_count: number; status: string; validation_errors: string[]; effective_from: string | null; published_at: string | null; }
+interface Ruleset { id: number; version_number: number; status: string; is_active: boolean; effective_from: string | null; effective_to: string | null; published_at: string | null; validation_rules: Record<string, unknown>; hygiene_rules: Record<string, unknown>; match_key_config: Record<string, unknown>; scoring_config: Record<string, unknown>; }
+interface Props { onAuditEvent?: () => void; }
+interface RuleForm { validation: string; hygiene: string; matchKey: string; scoring: string; effectiveFrom: string; effectiveTo: string; }
+
+const DEFAULT_RULE_FORM: RuleForm = {
+  validation: JSON.stringify({ required_fields: ["first_name", "last_name", "address_1", "city", "state", "zip"], min_age: 18, max_age: 95, junk_values: ["TEST", "N/A", "NA", "UNKNOWN"] }, null, 2),
+  hygiene: JSON.stringify({}, null, 2),
+  matchKey: JSON.stringify({ fields: ["last_name", "address_1", "zip5"], level: "INDIVIDUAL" }, null, 2),
+  scoring: JSON.stringify({ base_score: 50, preferred_states: ["IL", "OH", "MI", "WI"], state_boost: 20 }, null, 2),
+  effectiveFrom: new Date().toISOString().slice(0, 16),
+  effectiveTo: "",
+};
+
+export default function ConfigurationManagementPanel(_: Props) {
+  const [references, setReferences] = useState<ReferenceVersion[]>([]);
+  const [rulesets, setRulesets] = useState<Ruleset[]>([]);
+  const [form, setForm] = useState<RuleForm>(DEFAULT_RULE_FORM);
+  const [editingId, setEditingId] = useState<number | null>(null);
+  const [error, setError] = useState("");
+  const [message, setMessage] = useState("");
+  const token = () => localStorage.getItem("mf_token") || "";
+  const headers = () => ({ Authorization: `Bearer ${token()}` });
+  const displayReferences = references.filter((item) => item.ref_type !== "SUPPRESSION");
+
+  async function refresh() {
+    const [referenceResponse, rulesetResponse] = await Promise.all([fetch("/api/v1/reference-data", { headers: headers() }), fetch("/api/v1/rulesets", { headers: headers() })]);
+    if (referenceResponse.ok) setReferences(await referenceResponse.json());
+    if (rulesetResponse.ok) setRulesets(await rulesetResponse.json());
+  }
+  useEffect(() => { void refresh(); }, []);
+
+  async function upload(type: ReferenceType, event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    setError(""); setMessage("");
+    const body = new FormData(); body.append("file", file);
+    const response = await fetch(`/api/v1/reference-data/${type}/upload`, { method: "POST", headers: headers(), body });
+    if (!response.ok) setError(await response.text()); else { const result: ReferenceVersion = await response.json(); setMessage(`${type} version ${result.version_number} uploaded with status ${result.status}.`); await refresh(); }
+    event.target.value = "";
+  }
+
+  async function publishReference(id: number) {
+    const response = await fetch(`/api/v1/reference-data/${id}/publish`, { method: "POST", headers: headers() });
+    if (!response.ok) setError(await response.text()); else { setMessage("Reference version published."); await refresh(); }
+  }
+
+  function selectRuleset(item: Ruleset) {
+    setEditingId(item.status === "DRAFT" ? item.id : null);
+    setForm({ validation: JSON.stringify(item.validation_rules, null, 2), hygiene: JSON.stringify(item.hygiene_rules, null, 2), matchKey: JSON.stringify(item.match_key_config, null, 2), scoring: JSON.stringify(item.scoring_config, null, 2), effectiveFrom: item.effective_from ? item.effective_from.slice(0, 16) : "", effectiveTo: item.effective_to ? item.effective_to.slice(0, 16) : "" });
+  }
+
+  async function saveRuleset() {
+    setError(""); setMessage("");
+    try {
+      const payload = { validation_rules: JSON.parse(form.validation), hygiene_rules: JSON.parse(form.hygiene), match_key_config: JSON.parse(form.matchKey), scoring_config: JSON.parse(form.scoring), effective_from: form.effectiveFrom ? new Date(form.effectiveFrom).toISOString() : null, effective_to: form.effectiveTo ? new Date(form.effectiveTo).toISOString() : null };
+      const response = await fetch(editingId ? `/api/v1/rulesets/${editingId}` : "/api/v1/rulesets", { method: editingId ? "PUT" : "POST", headers: { ...headers(), "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+      if (!response.ok) throw new Error(await response.text());
+      setMessage(editingId ? "Draft ruleset updated." : "Draft ruleset created."); await refresh();
+    } catch (err) { setError(err instanceof Error ? err.message : "Rules must contain valid JSON."); }
+  }
+
+  async function publishRuleset() {
+    if (!editingId) return;
+    const response = await fetch(`/api/v1/rulesets/${editingId}/publish`, { method: "POST", headers: headers() });
+    if (!response.ok) setError(await response.text()); else { setMessage("Ruleset published."); setEditingId(null); await refresh(); }
+  }
+
+  return <div style={{ display: "grid", gap: 20 }}>
+    {error && <div style={errorStyle}>{error}</div>}{message && <div style={messageStyle}>{message}</div>}
+    <section style={panelStyle}><div style={sectionHeader}><div><h2 style={h2Style}>Reference Data Management</h2><p style={descriptionStyle}>Manage simulated postal data and separately versioned business datasets used to remove ineligible records during suppression.</p></div><FileUp size={20} color="#162623" /></div><div style={referenceGrid}>{REFERENCE_TYPES.map((item) => <div key={item.type} style={referenceCard}><strong>{item.label}</strong><p style={descriptionStyle}>{item.description}</p><label style={uploadButton}><Upload size={14} /> Upload<input type="file" accept=".csv,.parquet,.xlsx" onChange={(event) => void upload(item.type, event)} style={{ display: "none" }} /></label></div>)}</div><h3 style={h3Style}>Version history</h3><table style={tableStyle}><thead><tr style={headerRow}><th style={thStyle}>Type</th><th style={thStyle}>Version</th><th style={thStyle}>File</th><th style={thStyle}>Rows</th><th style={thStyle}>Status</th><th style={thStyle}>Action</th></tr></thead><tbody>{displayReferences.map((item) => <tr key={item.id} style={bodyRow}><td style={tdStyle}>{item.ref_type}</td><td style={tdStyle}>v{item.version_number}</td><td style={tdStyle}>{item.original_file_name || "—"}</td><td style={tdStyle}>{item.record_count.toLocaleString()}</td><td style={tdStyle}><Status status={item.status} />{item.validation_errors.length > 0 && <div style={smallError}>{item.validation_errors.join(" ")}</div>}</td><td style={tdStyle}>{item.status === "VALIDATED" && <button type="button" onClick={() => void publishReference(item.id)} style={smallButton}>Publish</button>}</td></tr>)}{displayReferences.length === 0 && <tr><td colSpan={6} style={emptyCell}>No reference versions yet.</td></tr>}</tbody></table></section>
+    <section style={panelStyle}><div style={sectionHeader}><div><h2 style={h2Style}>Business Rules Management</h2><p style={descriptionStyle}>Create immutable ruleset drafts, configure effective dates, and publish versions for future runs.</p></div><button type="button" onClick={() => { setEditingId(null); setForm(DEFAULT_RULE_FORM); }} style={smallButton}><Plus size={14} /> New draft</button></div><div style={{ display: "grid", gridTemplateColumns: "minmax(220px, .75fr) minmax(0, 1.5fr)", gap: 18 }}><div><h3 style={h3Style}>Ruleset history</h3>{rulesets.map((item) => <button key={item.id} type="button" onClick={() => selectRuleset(item)} style={ruleVersionButton(item.id === editingId)}><span>Version {item.version_number}</span><Status status={item.status} /><small>{item.effective_from ? new Date(item.effective_from).toLocaleString() : "No effective date"}</small></button>)}{rulesets.length === 0 && <p style={descriptionStyle}>No rulesets yet.</p>}</div><div><h3 style={h3Style}>{editingId ? "Edit draft ruleset" : "New draft ruleset"}</h3><div style={dateGrid}><label style={labelStyle}>Effective from<input type="datetime-local" value={form.effectiveFrom} onChange={(e) => setForm({ ...form, effectiveFrom: e.target.value })} style={inputStyle} /></label><label style={labelStyle}>Effective to<input type="datetime-local" value={form.effectiveTo} onChange={(e) => setForm({ ...form, effectiveTo: e.target.value })} style={inputStyle} /></label></div><JsonField label="Validation rules" value={form.validation} onChange={(value) => setForm({ ...form, validation: value })} /><JsonField label="Hygiene rules" value={form.hygiene} onChange={(value) => setForm({ ...form, hygiene: value })} /><JsonField label="Match-key configuration" value={form.matchKey} onChange={(value) => setForm({ ...form, matchKey: value })} /><JsonField label="Scoring configuration" value={form.scoring} onChange={(value) => setForm({ ...form, scoring: value })} /><div style={{ display: "flex", gap: 8, marginTop: 12 }}><button type="button" onClick={() => void saveRuleset()} style={primaryButtonStyle}>Save draft</button>{editingId && <button type="button" onClick={() => void publishRuleset()} style={publishButtonStyle}>Publish version</button>}</div></div></div></section>
+  </div>;
+}
+
+function JsonField({ label, value, onChange }: { label: string; value: string; onChange: (value: string) => void }) { return <label style={{ ...labelStyle, marginTop: 10 }}>{label}<textarea value={value} onChange={(event) => onChange(event.target.value)} style={jsonInputStyle} /></label>; }
+function Status({ status }: { status: string }) { return <span style={status === "PUBLISHED" ? publishedBadge : status === "VALIDATED" ? validatedBadge : status === "INVALID" ? invalidBadge : draftBadge}>{status}</span>; }
+const REFERENCE_TYPES: { type: ReferenceType; label: string; description: string }[] = [
+  { type: "CASS", label: "CASS reference data", description: "Address, ZIP+4, and DPV simulation data." },
+  { type: "NCOA", label: "NCOA reference data", description: "Mover and new-address simulation data." },
+  { type: "POLICYHOLDERS", label: "Policyholders", description: "People who already hold policies and should not receive acquisition mail." },
+  { type: "DECEASED", label: "Deceased records", description: "Records used to remove deceased people from mailing." },
+  { type: "INACTIVE_BANK_CUSTOMERS", label: "Inactive bank customers", description: "Inactive customer records unlikely to respond." },
+  { type: "DO_NOT_MAIL", label: "Do-not-mail records", description: "People who opted out of postal contact." },
+  { type: "PRIOR_RESPONDERS", label: "Prior responders", description: "People who already responded to an earlier campaign." },
+];
+const panelStyle: React.CSSProperties = { background: "#FFFFFF", border: "1px solid #D5DDD6", borderRadius: 8, padding: 20, boxShadow: "0 1px 2px rgba(15,23,42,0.04)" };
+const sectionHeader: React.CSSProperties = { display: "flex", justifyContent: "space-between", gap: 12, alignItems: "flex-start" };
+const h2Style: React.CSSProperties = { margin: 0, fontSize: 16, color: "#0F172A" };
+const h3Style: React.CSSProperties = { margin: "18px 0 10px", fontSize: 14, color: "#0F172A" };
+const descriptionStyle: React.CSSProperties = { margin: "5px 0 14px", color: "#475569", fontSize: 13, lineHeight: 1.45 };
+const referenceGrid: React.CSSProperties = { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))", gap: 12, margin: "16px 0 20px" };
+const referenceCard: React.CSSProperties = { border: "1px solid #D5DDD6", borderRadius: 6, padding: 14, background: "#F6F4E8" };
+const uploadButton: React.CSSProperties = { display: "inline-flex", alignItems: "center", gap: 6, padding: "7px 10px", borderRadius: 5, background: "#162623", color: "#F6F4E8", fontSize: 12, fontWeight: 600, cursor: "pointer" };
+const tableStyle: React.CSSProperties = { width: "100%", borderCollapse: "collapse", fontSize: 12.5 };
+const headerRow: React.CSSProperties = { background: "#E5EEE4", textAlign: "left" };
+const bodyRow: React.CSSProperties = { borderTop: "1px solid #E2E8F0" };
+const thStyle: React.CSSProperties = { padding: "9px 10px", color: "#334155", fontWeight: 600, whiteSpace: "nowrap" };
+const tdStyle: React.CSSProperties = { padding: "9px 10px", color: "#1E293B", verticalAlign: "top" };
+const emptyCell: React.CSSProperties = { padding: 20, textAlign: "center", color: "#64748B" };
+const labelStyle: React.CSSProperties = { display: "grid", gap: 5, color: "#334155", fontSize: 12, fontWeight: 600 };
+const inputStyle: React.CSSProperties = { padding: "8px 9px", border: "1px solid #CBD5E1", borderRadius: 4, fontSize: 12.5 };
+const jsonInputStyle: React.CSSProperties = { minHeight: 90, padding: 8, border: "1px solid #CBD5E1", borderRadius: 4, fontFamily: "monospace", fontSize: 11.5, resize: "vertical" };
+const dateGrid: React.CSSProperties = { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 10 };
+const buttonBase = { display: "inline-flex", alignItems: "center", gap: 6, padding: "7px 11px", borderRadius: 5, fontSize: 12, fontWeight: 600, cursor: "pointer" };
+const smallButton: React.CSSProperties = { ...buttonBase, border: "1px solid #C0E1D2", background: "#E5EEE4", color: "#162623" };
+const primaryButtonStyle: React.CSSProperties = { ...buttonBase, border: "1px solid #162623", background: "#162623", color: "#F6F4E8" };
+const publishButtonStyle: React.CSSProperties = { ...buttonBase, border: "1px solid #DC9B9B", background: "#FDECEC", color: "#8B2C2C" };
+const statusBase: React.CSSProperties = { display: "inline-block", borderRadius: 10, padding: "3px 7px", fontSize: 10.5, fontWeight: 700 };
+const publishedBadge: React.CSSProperties = { ...statusBase, color: "#166534", background: "#DCFCE7" };
+const validatedBadge: React.CSSProperties = { ...statusBase, color: "#1D4ED8", background: "#DBEAFE" };
+const invalidBadge: React.CSSProperties = { ...statusBase, color: "#991B1B", background: "#FEE2E2" };
+const draftBadge: React.CSSProperties = { ...statusBase, color: "#92400E", background: "#FEF3C7" };
+const smallError: React.CSSProperties = { color: "#991B1B", marginTop: 5, maxWidth: 240 };
+const errorStyle: React.CSSProperties = { padding: 10, background: "#FDECEC", border: "1px solid #DC9B9B", color: "#8B2C2C", borderRadius: 5, fontSize: 12.5 };
+const messageStyle: React.CSSProperties = { padding: 10, background: "#DCFCE7", border: "1px solid #86EFAC", color: "#166534", borderRadius: 5, fontSize: 12.5 };
+function ruleVersionButton(selected: boolean): React.CSSProperties { return { width: "100%", display: "grid", gridTemplateColumns: "1fr auto", gap: 5, textAlign: "left", padding: 10, marginBottom: 7, border: selected ? "1px solid #162623" : "1px solid #D5DDD6", borderRadius: 5, background: selected ? "#E5EEE4" : "#FFFFFF", cursor: "pointer", color: "#0F172A" }; }

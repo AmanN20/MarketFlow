@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
-import { Building2, ClipboardList, Users } from "lucide-react";
+import { Building2, ClipboardList, FileCog, Users } from "lucide-react";
 import RoleLayout from "../components/RoleLayout";
 import UserManagementPanel from "../components/UserManagementPanel";
 import AuditLogPanel from "../components/AuditLogPanel";
 import PartnerManagementPanel from "../components/PartnerManagementPanel";
+import ConfigurationManagementPanel from "../components/ConfigurationManagementPanel";
 
 interface PartnerSummary {
   id: number;
@@ -16,7 +17,7 @@ interface PartnerSummary {
 }
 export default function AdminPage() {
   const [partners, setPartners] = useState<PartnerSummary[]>([]);
-  const [tab, setTab] = useState<"users" | "partners" | "audit">("users");
+  const [tab, setTab] = useState<"users" | "partners" | "configuration" | "audit">("users");
 
   function refreshPartners() {
     const token = localStorage.getItem("mf_token");
@@ -49,6 +50,9 @@ export default function AdminPage() {
             >
               <Users size={15} /> User Management &amp; Access Control
             </button>
+            <button type="button" onClick={() => setTab("configuration")} style={tabBtnStyle(tab === "configuration")}>
+              <FileCog size={15} /> Rules &amp; Reference Data
+            </button>
             <button
               type="button"
               onClick={() => setTab("partners")}
@@ -69,6 +73,8 @@ export default function AdminPage() {
             <UserManagementPanel currentUser={user} partners={partners} />
           ) : tab === "partners" ? (
             <PartnerManagementPanel partners={partners} onPartnersChanged={refreshPartners} />
+          ) : tab === "configuration" ? (
+            <ConfigurationManagementPanel />
           ) : (
             <AuditLogPanel currentUserId={user.id} />
           )}

@@ -109,9 +109,11 @@ class RulesetVersion(Base):
     hygiene_rules_json: Mapped[dict] = mapped_column(JSON, nullable=False)
     match_key_config_json: Mapped[dict] = mapped_column(JSON, nullable=False)
     scoring_config_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="DRAFT", index=True)  # DRAFT, PUBLISHED, RETIRED
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     approved_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -146,8 +148,90 @@ class ReferenceVersion(Base):
     storage_uri: Mapped[str] = mapped_column(String(512), nullable=False)
     checksum_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     record_count: Mapped[int] = mapped_column(Integer, default=0)
+    original_file_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    status: Mapped[str] = mapped_column(String(32), default="DRAFT", index=True)  # DRAFT, VALIDATED, INVALID, PUBLISHED, RETIRED
+    validation_errors_json: Mapped[list] = mapped_column(JSON, default=list)
+    uploaded_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    published_by: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     effective_from: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+
+
+class Policyholder(Base):
+    __tablename__ = "policyholders"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    reference_version_id: Mapped[int] = mapped_column(ForeignKey("reference_versions.id"), nullable=False, index=True)
+    partner_id: Mapped[int | None] = mapped_column(ForeignKey("partners.id"), nullable=True, index=True)
+    policy_number: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    partner_customer_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    first_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    last_name: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    address_std: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
+    zip5: Mapped[str | None] = mapped_column(String(5), nullable=True, index=True)
+    match_key: Mapped[str] = mapped_column(String(512), nullable=False, index=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+
+
+class DeceasedRecord(Base):
+    __tablename__ = "deceased_records"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    reference_version_id: Mapped[int] = mapped_column(ForeignKey("reference_versions.id"), nullable=False, index=True)
+    first_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    last_name: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    address_std: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
+    zip5: Mapped[str | None] = mapped_column(String(5), nullable=True, index=True)
+    date_of_death: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    match_key: Mapped[str] = mapped_column(String(512), nullable=False, index=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+
+
+class InactiveBankCustomer(Base):
+    __tablename__ = "inactive_bank_customers"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    reference_version_id: Mapped[int] = mapped_column(ForeignKey("reference_versions.id"), nullable=False, index=True)
+    partner_id: Mapped[int | None] = mapped_column(ForeignKey("partners.id"), nullable=True, index=True)
+    customer_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    first_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    last_name: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    address_std: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
+    zip5: Mapped[str | None] = mapped_column(String(5), nullable=True, index=True)
+    customer_status: Mapped[str] = mapped_column(String(32), default="INACTIVE")
+    inactive_date: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    match_key: Mapped[str] = mapped_column(String(512), nullable=False, index=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+
+
+class DoNotMailRecord(Base):
+    __tablename__ = "do_not_mail_records"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    reference_version_id: Mapped[int] = mapped_column(ForeignKey("reference_versions.id"), nullable=False, index=True)
+    first_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    last_name: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    address_std: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
+    zip5: Mapped[str | None] = mapped_column(String(5), nullable=True, index=True)
+    requested_date: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    match_key: Mapped[str] = mapped_column(String(512), nullable=False, index=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+
+
+class PriorResponder(Base):
+    __tablename__ = "prior_responders"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    reference_version_id: Mapped[int] = mapped_column(ForeignKey("reference_versions.id"), nullable=False, index=True)
+    first_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    last_name: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    address_std: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
+    zip5: Mapped[str | None] = mapped_column(String(5), nullable=True, index=True)
+    campaign_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    response_date: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    match_key: Mapped[str] = mapped_column(String(512), nullable=False, index=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
 
 
 class Run(Base):
@@ -157,6 +241,7 @@ class Run(Base):
     partner_id: Mapped[int] = mapped_column(ForeignKey("partners.id"), nullable=False, index=True)
     campaign_id: Mapped[int] = mapped_column(ForeignKey("campaigns.id"), nullable=False, index=True)
     ruleset_version_id: Mapped[int] = mapped_column(ForeignKey("ruleset_versions.id"), nullable=False)
+    reference_version_ids: Mapped[dict] = mapped_column(JSON, default=dict)
     status: Mapped[str] = mapped_column(String(32), default="QUEUED", index=True)
     current_step: Mapped[str] = mapped_column(String(64), default="INTAKE")
     raw_file_name: Mapped[str] = mapped_column(String(255), nullable=False)

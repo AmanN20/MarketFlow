@@ -1,0 +1,324 @@
+"""Admin APIs for versioned reference data and business rules."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import io
+import re
+from pathlib import PurePath
+
+import polars as pl
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+from app.core.security import require_roles
+from app.db.models import (
+    DeceasedRecord,
+    DoNotMailRecord,
+    InactiveBankCustomer,
+    Policyholder,
+    PriorResponder,
+    ReferenceVersion,
+    RulesetVersion,
+    User,
+)
+from app.db.session import get_db
+from app.services.audit import log_audit
+from app.services.storage import storage_client
+
+router = APIRouter(prefix="/api/v1", tags=["Rules & Reference Data"])
+
+REFERENCE_REQUIREMENTS = {
+    "CASS": {"address_std", "city_std", "state", "zip5", "zip4", "dpv_status"},
+    "NCOA": {"last_name_std", "old_address_std", "old_zip5", "new_address_std", "new_city_std", "new_state", "new_zip5", "new_zip4", "move_date"},
+    "SUPPRESSION": {"list_type", "first_name_std", "last_name_std", "address_std", "zip5", "added_date"},
+    "POLICYHOLDERS": {"policy_number", "first_name", "last_name", "address_std", "zip5"},
+    "DECEASED": {"first_name", "last_name", "address_std", "zip5", "date_of_death"},
+    "INACTIVE_BANK_CUSTOMERS": {"customer_id", "first_name", "last_name", "address_std", "zip5", "customer_status"},
+    "DO_NOT_MAIL": {"first_name", "last_name", "address_std", "zip5"},
+    "PRIOR_RESPONDERS": {"first_name", "last_name", "address_std", "zip5", "response_date"},
+}
+
+EXCLUSION_TYPES = {"POLICYHOLDERS", "DECEASED", "INACTIVE_BANK_CUSTOMERS", "DO_NOT_MAIL", "PRIOR_RESPONDERS"}
+
+
+class RulesetPayload(BaseModel):
+    validation_rules: dict = Field(default_factory=dict)
+    hygiene_rules: dict = Field(default_factory=dict)
+    match_key_config: dict = Field(default_factory=dict)
+    scoring_config: dict = Field(default_factory=dict)
+    effective_from: datetime | None = None
+    effective_to: datetime | None = None
+
+
+def _serialize_ruleset(item: RulesetVersion) -> dict:
+    return {
+        "id": item.id,
+        "version_number": item.version_number,
+        "status": item.status,
+        "is_active": item.is_active,
+        "effective_from": item.effective_from.isoformat() if item.effective_from else None,
+        "effective_to": item.effective_to.isoformat() if item.effective_to else None,
+        "published_at": item.published_at.isoformat() if item.published_at else None,
+        "created_by": item.created_by,
+        "approved_by": item.approved_by,
+        "validation_rules": item.validation_rules_json,
+        "hygiene_rules": item.hygiene_rules_json,
+        "match_key_config": item.match_key_config_json,
+        "scoring_config": item.scoring_config_json,
+    }
+
+
+def _serialize_reference(item: ReferenceVersion) -> dict:
+    return {
+        "id": item.id,
+        "ref_type": item.ref_type,
+        "version_number": item.version_number,
+        "original_file_name": item.original_file_name,
+        "storage_uri": item.storage_uri,
+        "checksum_sha256": item.checksum_sha256,
+        "record_count": item.record_count,
+        "status": item.status,
+        "validation_errors": item.validation_errors_json or [],
+        "effective_from": item.effective_from.isoformat() if item.effective_from else None,
+        "published_at": item.published_at.isoformat() if item.published_at else None,
+        "uploaded_by": item.uploaded_by,
+        "published_by": item.published_by,
+    }
+
+
+def _read_reference(data: bytes, filename: str) -> pl.DataFrame:
+    extension = PurePath(filename).suffix.lower()
+    if extension == ".csv":
+        return pl.read_csv(io.BytesIO(data), infer_schema_length=100)
+    if extension == ".parquet":
+        return pl.read_parquet(io.BytesIO(data))
+    if extension in {".xlsx", ".xls"}:
+        import openpyxl
+
+        workbook = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+        sheet = workbook.active
+        rows = list(sheet.values)
+        if not rows:
+            return pl.DataFrame()
+        return pl.DataFrame(rows[1:], schema=[str(value) for value in rows[0]])
+    raise ValueError("Only CSV, Parquet, or XLSX reference files are supported")
+
+
+def _validate_reference(ref_type: str, data: bytes, filename: str) -> tuple[int, list[str]]:
+    errors: list[str] = []
+    try:
+        frame = _read_reference(data, filename)
+        columns = set(frame.columns)
+        missing = sorted(REFERENCE_REQUIREMENTS[ref_type] - columns)
+        if missing:
+            errors.append(f"Missing required columns: {', '.join(missing)}")
+        if frame.height == 0:
+            errors.append("Reference file is empty")
+        if "state" in columns:
+            invalid_states = frame.filter(~pl.col("state").cast(pl.Utf8).str.len_chars().is_between(2, 2)).height
+            if invalid_states:
+                errors.append(f"{invalid_states} rows have invalid state values")
+    except Exception as exc:
+        errors.append(f"Unable to read reference file: {type(exc).__name__}: {exc}")
+        frame = None
+    return (frame.height if frame is not None else 0), errors
+
+
+def _normalise(value: object) -> str:
+    return " ".join(str(value or "").upper().strip().split())
+
+
+def _match_key(row: dict) -> str:
+    return "|".join(_normalise(row.get(field)) for field in ("first_name", "last_name", "address_std", "zip5"))
+
+
+def _persist_exclusion_rows(db: Session, ref_type: str, reference_version_id: int, data: bytes, filename: str) -> None:
+    frame = _read_reference(data, filename)
+    rows = frame.to_dicts()
+    if ref_type == "SUPPRESSION":
+        # Legacy combined bundles remain readable for historical metadata, but
+        # new uploads must use one named dataset per reference table.
+        return
+    for row in rows:
+        if ref_type == "POLICYHOLDERS":
+            db.add(Policyholder(reference_version_id=reference_version_id, policy_number=row.get("policy_number"), partner_customer_id=row.get("partner_customer_id"), first_name=row.get("first_name"), last_name=row.get("last_name"), address_std=row.get("address_std"), zip5=str(row.get("zip5") or ""), match_key=_match_key(row), is_active=False))
+        elif ref_type == "DECEASED":
+            db.add(DeceasedRecord(reference_version_id=reference_version_id, first_name=row.get("first_name"), last_name=row.get("last_name"), address_std=row.get("address_std"), zip5=str(row.get("zip5") or ""), date_of_death=row.get("date_of_death"), match_key=_match_key(row), is_active=False))
+        elif ref_type == "INACTIVE_BANK_CUSTOMERS":
+            db.add(InactiveBankCustomer(reference_version_id=reference_version_id, customer_id=row.get("customer_id"), first_name=row.get("first_name"), last_name=row.get("last_name"), address_std=row.get("address_std"), zip5=str(row.get("zip5") or ""), customer_status=row.get("customer_status") or "INACTIVE", inactive_date=row.get("inactive_date"), match_key=_match_key(row), is_active=False))
+        elif ref_type == "DO_NOT_MAIL":
+            db.add(DoNotMailRecord(reference_version_id=reference_version_id, first_name=row.get("first_name"), last_name=row.get("last_name"), address_std=row.get("address_std"), zip5=str(row.get("zip5") or ""), requested_date=row.get("requested_date"), match_key=_match_key(row), is_active=False))
+        elif ref_type == "PRIOR_RESPONDERS":
+            db.add(PriorResponder(reference_version_id=reference_version_id, first_name=row.get("first_name"), last_name=row.get("last_name"), address_std=row.get("address_std"), zip5=str(row.get("zip5") or ""), campaign_id=row.get("campaign_id"), response_date=row.get("response_date"), match_key=_match_key(row), is_active=False))
+
+
+def _set_exclusion_rows_active(db: Session, ref_type: str, reference_version_id: int, active: bool) -> None:
+    model = {"POLICYHOLDERS": Policyholder, "DECEASED": DeceasedRecord, "INACTIVE_BANK_CUSTOMERS": InactiveBankCustomer, "DO_NOT_MAIL": DoNotMailRecord, "PRIOR_RESPONDERS": PriorResponder}.get(ref_type)
+    if model:
+        db.query(model).filter(model.reference_version_id == reference_version_id).update({"is_active": active}, synchronize_session=False)
+
+
+@router.get("/reference-data")
+def list_reference_versions(
+    _: User = Depends(require_roles("ADMIN")),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    versions = db.query(ReferenceVersion).order_by(ReferenceVersion.ref_type, ReferenceVersion.version_number.desc()).all()
+    return [_serialize_reference(item) for item in versions]
+
+
+@router.post("/reference-data/{ref_type}/upload", status_code=status.HTTP_201_CREATED)
+async def upload_reference_data(
+    ref_type: str,
+    file: UploadFile = File(...),
+    effective_from: str | None = Form(default=None),
+    admin: User = Depends(require_roles("ADMIN")),
+    db: Session = Depends(get_db),
+) -> dict:
+    ref_type = ref_type.upper()
+    if ref_type not in REFERENCE_REQUIREMENTS:
+        raise HTTPException(status_code=400, detail=f"Unsupported reference type: {ref_type}")
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="Reference file is empty")
+
+    current = db.query(ReferenceVersion).filter(ReferenceVersion.ref_type == ref_type).order_by(ReferenceVersion.version_number.desc()).first()
+    version = (current.version_number + 1) if current else 1
+    record_count, errors = _validate_reference(ref_type, data, file.filename or "reference.csv")
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]", "_", file.filename or f"{ref_type.lower()}.csv")
+    storage_uri = storage_client.put_bytes(f"reference/{ref_type.lower()}/v{version}_{safe_name}", data)
+    try:
+        effective = datetime.fromisoformat(effective_from) if effective_from else datetime.now(timezone.utc)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="effective_from must be an ISO datetime")
+
+    item = ReferenceVersion(
+        ref_type=ref_type,
+        version_number=version,
+        storage_uri=storage_uri,
+        checksum_sha256=storage_client.sha256_bytes(data),
+        record_count=record_count,
+        original_file_name=file.filename,
+        status="VALIDATED" if not errors else "INVALID",
+        validation_errors_json=errors,
+        uploaded_by=admin.id,
+        effective_from=effective,
+        is_active=False,
+    )
+    db.add(item)
+    db.flush()
+    if not errors and ref_type in EXCLUSION_TYPES:
+        _persist_exclusion_rows(db, ref_type, item.id, data, file.filename or "reference.csv")
+    log_audit(db, user_id=admin.id, action="REFERENCE_DATA_UPLOADED", entity_type="REFERENCE_VERSION", entity_id=item.id, new_value={"ref_type": ref_type, "version": version, "status": item.status, "record_count": record_count})
+    db.commit()
+    return _serialize_reference(item)
+
+
+@router.post("/reference-data/{reference_id}/publish")
+def publish_reference_data(
+    reference_id: int,
+    admin: User = Depends(require_roles("ADMIN")),
+    db: Session = Depends(get_db),
+) -> dict:
+    item = db.query(ReferenceVersion).filter(ReferenceVersion.id == reference_id).first()
+    if not item:
+        raise HTTPException(status_code=404, detail="Reference version not found")
+    if item.status != "VALIDATED":
+        raise HTTPException(status_code=400, detail="Only validated reference versions can be published")
+    previous = db.query(ReferenceVersion).filter(ReferenceVersion.ref_type == item.ref_type, ReferenceVersion.status == "PUBLISHED").all()
+    for version in previous:
+        version.status = "RETIRED"
+        version.is_active = False
+        _set_exclusion_rows_active(db, item.ref_type, version.id, False)
+    item.status = "PUBLISHED"
+    item.is_active = True
+    item.published_by = admin.id
+    item.published_at = datetime.now(timezone.utc)
+    _set_exclusion_rows_active(db, item.ref_type, item.id, True)
+    log_audit(db, user_id=admin.id, action="REFERENCE_DATA_PUBLISHED", entity_type="REFERENCE_VERSION", entity_id=item.id, new_value={"ref_type": item.ref_type, "version": item.version_number})
+    db.commit()
+    return _serialize_reference(item)
+
+
+@router.get("/rulesets")
+def list_rulesets(
+    _: User = Depends(require_roles("ADMIN")),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    return [_serialize_ruleset(item) for item in db.query(RulesetVersion).order_by(RulesetVersion.version_number.desc()).all()]
+
+
+@router.post("/rulesets", status_code=status.HTTP_201_CREATED)
+def create_ruleset(
+    payload: RulesetPayload,
+    admin: User = Depends(require_roles("ADMIN")),
+    db: Session = Depends(get_db),
+) -> dict:
+    latest = db.query(RulesetVersion).order_by(RulesetVersion.version_number.desc()).first()
+    item = RulesetVersion(
+        version_number=(latest.version_number + 1) if latest else 1,
+        effective_from=payload.effective_from or datetime.now(timezone.utc),
+        effective_to=payload.effective_to,
+        validation_rules_json=payload.validation_rules,
+        hygiene_rules_json=payload.hygiene_rules,
+        match_key_config_json=payload.match_key_config,
+        scoring_config_json=payload.scoring_config,
+        status="DRAFT",
+        is_active=False,
+        created_by=admin.id,
+    )
+    db.add(item)
+    db.flush()
+    log_audit(db, user_id=admin.id, action="RULESET_CREATED", entity_type="RULESET_VERSION", entity_id=item.id, new_value={"version": item.version_number, "status": item.status})
+    db.commit()
+    return _serialize_ruleset(item)
+
+
+@router.put("/rulesets/{ruleset_id}")
+def update_ruleset(
+    ruleset_id: int,
+    payload: RulesetPayload,
+    admin: User = Depends(require_roles("ADMIN")),
+    db: Session = Depends(get_db),
+) -> dict:
+    item = db.query(RulesetVersion).filter(RulesetVersion.id == ruleset_id).first()
+    if not item:
+        raise HTTPException(status_code=404, detail="Ruleset not found")
+    if item.status != "DRAFT":
+        raise HTTPException(status_code=400, detail="Published or retired rulesets cannot be edited")
+    item.validation_rules_json = payload.validation_rules
+    item.hygiene_rules_json = payload.hygiene_rules
+    item.match_key_config_json = payload.match_key_config
+    item.scoring_config_json = payload.scoring_config
+    if payload.effective_from is not None:
+        item.effective_from = payload.effective_from
+    item.effective_to = payload.effective_to
+    log_audit(db, user_id=admin.id, action="RULESET_UPDATED", entity_type="RULESET_VERSION", entity_id=item.id, new_value={"version": item.version_number, "status": item.status})
+    db.commit()
+    return _serialize_ruleset(item)
+
+
+@router.post("/rulesets/{ruleset_id}/publish")
+def publish_ruleset(
+    ruleset_id: int,
+    admin: User = Depends(require_roles("ADMIN")),
+    db: Session = Depends(get_db),
+) -> dict:
+    item = db.query(RulesetVersion).filter(RulesetVersion.id == ruleset_id).first()
+    if not item:
+        raise HTTPException(status_code=404, detail="Ruleset not found")
+    if item.status != "DRAFT":
+        raise HTTPException(status_code=400, detail="Only draft rulesets can be published")
+    previous = db.query(RulesetVersion).filter(RulesetVersion.status == "PUBLISHED").all()
+    for version in previous:
+        version.status = "RETIRED"
+        version.is_active = False
+    item.status = "PUBLISHED"
+    item.is_active = True
+    item.approved_by = admin.id
+    item.published_at = datetime.now(timezone.utc)
+    log_audit(db, user_id=admin.id, action="RULESET_PUBLISHED", entity_type="RULESET_VERSION", entity_id=item.id, new_value={"version": item.version_number, "status": item.status})
+    db.commit()
+    return _serialize_ruleset(item)
