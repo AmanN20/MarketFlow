@@ -3,6 +3,7 @@ import PartnerFileUploadPanel from "../components/PartnerFileUploadPanel";
 import PartnerLayoutPanel from "../components/PartnerLayoutPanel";
 import SuppressionManagementPanel from "../components/SuppressionManagementPanel";
 import RunMetricsPanel from "../components/RunMetricsPanel";
+import NotificationHistoryPanel from "../components/NotificationHistoryPanel";
 
 export default function OperationsPage() {
   return (
@@ -46,6 +47,7 @@ export default function OperationsPage() {
           <PartnerLayoutPanel />
           <SuppressionManagementPanel />
           <RunMetricsPanel />
+          <NotificationHistoryPanel />
         </div>
       )}
     </RoleLayout>

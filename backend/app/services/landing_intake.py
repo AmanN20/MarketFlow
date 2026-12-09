@@ -10,8 +10,17 @@ from croniter import croniter
 from sqlalchemy.orm import Session
 
 from app.api.v1.runs import SUPPORTED_EXTENSIONS, _intake_reason
-from app.db.models import Campaign, LandingFile, Partner, PartnerLayout, ReferenceVersion, RulesetVersion, Run
+from app.db.models import (
+    Campaign,
+    LandingFile,
+    Partner,
+    PartnerLayout,
+    ReferenceVersion,
+    RulesetVersion,
+    Run,
+)
 from app.services.audit import log_audit
+from app.services.notifications import notify_run_event
 from app.services.storage import storage_client
 
 
@@ -102,6 +111,8 @@ def _create_run(
             "rejection_reason": rejection_reason,
         },
     )
+    if rejection_reason:
+        notify_run_event(db, run, "RUN_REJECTED")
     return run, rejection_reason
 
 
@@ -114,7 +125,10 @@ def scan_landings(db: Session, *, when: datetime | None = None) -> dict:
     for partner in partners:
         campaigns = db.query(Campaign).filter(Campaign.partner_id == partner.id).all()
         for campaign in campaigns:
-            if not (schedule_is_due(partner.delivery_schedule_cron, when) or schedule_is_due(campaign.run_schedule_cron, when)):
+            if not (
+                schedule_is_due(partner.delivery_schedule_cron, when)
+                or schedule_is_due(campaign.run_schedule_cron, when)
+            ):
                 continue
             prefix = partner_landing_prefix(partner, campaign)
             for object_key in storage_client.list_keys(prefix):
@@ -125,28 +139,38 @@ def scan_landings(db: Session, *, when: datetime | None = None) -> dict:
                 discovered += 1
                 data = storage_client.get_bytes(object_key)
                 checksum = storage_client.sha256_bytes(data)
-                seen = db.query(LandingFile).filter(
-                    LandingFile.partner_id == partner.id,
-                    LandingFile.campaign_id == campaign.id,
-                    LandingFile.checksum_sha256 == checksum,
-                ).first()
-                existing_run = db.query(Run).filter(
-                    Run.partner_id == partner.id,
-                    Run.campaign_id == campaign.id,
-                    Run.raw_checksum_sha256 == checksum,
-                ).first()
+                seen = (
+                    db.query(LandingFile)
+                    .filter(
+                        LandingFile.partner_id == partner.id,
+                        LandingFile.campaign_id == campaign.id,
+                        LandingFile.checksum_sha256 == checksum,
+                    )
+                    .first()
+                )
+                existing_run = (
+                    db.query(Run)
+                    .filter(
+                        Run.partner_id == partner.id,
+                        Run.campaign_id == campaign.id,
+                        Run.raw_checksum_sha256 == checksum,
+                    )
+                    .first()
+                )
                 if seen or existing_run:
                     if not seen:
-                        db.add(LandingFile(
-                            partner_id=partner.id,
-                            campaign_id=campaign.id,
-                            object_key=object_key,
-                            file_name=PurePosixPath(object_key).name,
-                            checksum_sha256=checksum,
-                            status="DUPLICATE",
-                            run_id=existing_run.id if existing_run else None,
-                            processed_at=when,
-                        ))
+                        db.add(
+                            LandingFile(
+                                partner_id=partner.id,
+                                campaign_id=campaign.id,
+                                object_key=object_key,
+                                file_name=PurePosixPath(object_key).name,
+                                checksum_sha256=checksum,
+                                status="DUPLICATE",
+                                run_id=existing_run.id if existing_run else None,
+                                processed_at=when,
+                            )
+                        )
                     duplicates += 1
                     continue
                 landing_file = LandingFile(

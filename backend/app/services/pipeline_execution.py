@@ -26,6 +26,7 @@ from app.services.deduplication import deduplicate_run
 from app.services.hygiene import standardize_records
 from app.services.match_key import generate_match_key
 from app.services.ncoa import process_ncoa_records
+from app.services.notifications import notify_run_event
 from app.services.storage import storage_client
 from app.services.suppression import suppress_run
 from app.services.tolerance import evaluate_run_tolerances
@@ -76,6 +77,10 @@ def _checkpoint(db, run: Run, step: str, *, counts: dict, started: float) -> Non
     metric.duration_ms = int((time.monotonic() - started) * 1000)
     run.current_step = step
     evaluate_run_tolerances(db, run_id=run.id)
+    if metric.tolerance_status == "WARN":
+        notify_run_event(db, run, "TOLERANCE_WARNING", step_name=step)
+    if run.status == "NEEDS_REVIEW":
+        notify_run_event(db, run, "NEEDS_REVIEW", step_name=run.current_step)
     db.flush()
 
 
@@ -533,6 +538,8 @@ def execute_pipeline(run_id: str) -> dict:
             run.status = "COMPLETED"
             run.completed_at = datetime.now(timezone.utc)
             db.commit()
+            notify_run_event(db, run, "RUN_COMPLETED")
+            db.commit()
         return {"run_id": run.id, "status": run.status, "current_step": run.current_step}
     except Exception as exc:
         db.rollback()
@@ -540,6 +547,8 @@ def execute_pipeline(run_id: str) -> dict:
         if run:
             run.status = "FAILED"
             run.failure_reason = str(exc)[:2000]
+            db.commit()
+            notify_run_event(db, run, "RUN_FAILED")
             db.commit()
         raise
     finally:
