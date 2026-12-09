@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, timezone
 import io
 import re
 from uuid import uuid4
 
 import polars as pl
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from pydantic import BaseModel, Field, field_validator
 from openpyxl import load_workbook
 from sqlalchemy.orm import Session
 
 from app.core.security import enforce_partner_scope, get_accessible_partner_ids, require_roles
-from app.db.models import Campaign, Partner, PartnerLayout, ReferenceVersion, RulesetVersion, Run, RunStepMetric, User
+from app.db.models import ApprovalRequest, Campaign, Partner, PartnerLayout, ReferenceVersion, RulesetVersion, Run, RunStepMetric, User
 from app.db.session import get_db
 from app.services.audit import log_audit
 from app.services.deduplication import deduplicate_run
@@ -27,6 +28,32 @@ SUPPORTED_EXTENSIONS = {".csv", ".xlsx"}
 # These are the fixed standard-schema fields needed to map a file into the
 # pipeline. Record-level validation rules remain database-configured in MKT-6.
 INTAKE_REQUIRED_STANDARD_FIELDS = ("first_name", "last_name", "address_1", "city", "state", "zip")
+
+
+class RunDecision(BaseModel):
+    decision: str
+    comment: str = Field(min_length=1, max_length=1000)
+
+    @field_validator("decision")
+    @classmethod
+    def normalize_decision(cls, value: str) -> str:
+        value = value.strip().upper()
+        if value not in {"APPROVE", "REJECT"}:
+            raise ValueError("Decision must be APPROVE or REJECT")
+        return value
+
+
+class ApprovalDecision(BaseModel):
+    decision: str
+    comment: str = Field(min_length=1, max_length=1000)
+
+    @field_validator("decision")
+    @classmethod
+    def normalize_decision(cls, value: str) -> str:
+        value = value.strip().upper()
+        if value not in {"APPROVE", "REJECT"}:
+            raise ValueError("Decision must be APPROVE or REJECT")
+        return value
 
 
 def _inspect_file(data: bytes, extension: str) -> tuple[list[str], int]:
@@ -192,7 +219,7 @@ def run_deduplication(
     if run is None:
         raise HTTPException(status_code=404, detail="Run not found")
     enforce_partner_scope(user, run.partner_id)
-    if run.status in {"REJECTED_INTAKE", "REJECTED_BY_USER", "COMPLETED"}:
+    if run.status in {"REJECTED_INTAKE", "REJECTED_BY_USER", "COMPLETED", "NEEDS_REVIEW"}:
         raise HTTPException(status_code=409, detail=f"Run status {run.status} cannot be deduplicated")
     ruleset = db.query(RulesetVersion).filter(RulesetVersion.id == run.ruleset_version_id).first()
     if ruleset is None:
@@ -225,7 +252,7 @@ def run_suppression(
     if run is None:
         raise HTTPException(status_code=404, detail="Run not found")
     enforce_partner_scope(user, run.partner_id)
-    if run.status in {"REJECTED_INTAKE", "REJECTED_BY_USER", "COMPLETED"}:
+    if run.status in {"REJECTED_INTAKE", "REJECTED_BY_USER", "COMPLETED", "NEEDS_REVIEW"}:
         raise HTTPException(status_code=409, detail=f"Run status {run.status} cannot be suppressed")
     try:
         summary = suppress_run(db, run_id=run_id, partner_id=run.partner_id)
@@ -242,6 +269,98 @@ def run_suppression(
     )
     db.commit()
     return {"run_id": run_id, "step_name": "SUPPRESSION", "in_count": summary.in_count, "passed_count": summary.passed_count, "suppressed_count": summary.suppressed_count, "reason_breakdown": summary.reason_breakdown}
+
+
+@router.post("/{run_id}/decision", status_code=status.HTTP_201_CREATED)
+def submit_run_decision(
+    run_id: str,
+    payload: RunDecision,
+    user: User = Depends(require_roles("ADMIN", "DATA_OPS")),
+    db: Session = Depends(get_db),
+) -> dict:
+    run = db.query(Run).filter(Run.id == run_id).first()
+    if run is None:
+        raise HTTPException(status_code=404, detail="Run not found")
+    enforce_partner_scope(user, run.partner_id)
+    if run.status != "NEEDS_REVIEW":
+        raise HTTPException(status_code=409, detail="Only runs in NEEDS_REVIEW can receive a decision")
+    stop_metric = db.query(RunStepMetric).filter(RunStepMetric.run_id == run_id, RunStepMetric.tolerance_status == "STOP").order_by(RunStepMetric.id).first()
+    if stop_metric is None:
+        raise HTTPException(status_code=409, detail="Run has no recorded stop breach")
+    pending = db.query(ApprovalRequest).filter(ApprovalRequest.entity_type == "RUN_OVERRIDE", ApprovalRequest.entity_id == run_id, ApprovalRequest.status == "PENDING").first()
+    if pending:
+        raise HTTPException(status_code=409, detail="A run decision is already pending Admin approval")
+    request = ApprovalRequest(
+        entity_type="RUN_OVERRIDE",
+        entity_id=run_id,
+        payload_json={"requested_decision": payload.decision, "stop_step": stop_metric.step_name, "comment": payload.comment},
+        status="PENDING",
+        maker_id=user.id,
+    )
+    db.add(request)
+    db.flush()
+    log_audit(db, user_id=user.id, action="RUN_DECISION_SUBMITTED", entity_type="APPROVAL_REQUEST", entity_id=request.id, new_value={"run_id": run_id, "requested_decision": payload.decision, "stop_step": stop_metric.step_name})
+    db.commit()
+    return {"approval_id": request.id, "run_id": run_id, "status": request.status, "requested_decision": payload.decision, "stop_step": stop_metric.step_name}
+
+
+@router.get("/approvals")
+def list_run_approvals(
+    user: User = Depends(require_roles("ADMIN", "DATA_OPS")),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    query = db.query(ApprovalRequest).filter(ApprovalRequest.entity_type == "RUN_OVERRIDE").order_by(ApprovalRequest.created_at.desc())
+    if user.role != "ADMIN":
+        query = query.filter(ApprovalRequest.maker_id == user.id)
+    return [
+        {
+            "id": request.id,
+            "run_id": request.entity_id,
+            "status": request.status,
+            "maker_id": request.maker_id,
+            "checker_id": request.checker_id,
+            "payload": request.payload_json,
+            "comment": request.comment,
+            "created_at": request.created_at.isoformat(),
+            "decided_at": request.decided_at.isoformat() if request.decided_at else None,
+        }
+        for request in query.all()
+    ]
+
+
+@router.post("/approvals/{approval_id}/decide")
+def decide_run_approval(
+    approval_id: int,
+    payload: ApprovalDecision,
+    admin: User = Depends(require_roles("ADMIN")),
+    db: Session = Depends(get_db),
+) -> dict:
+    request = db.query(ApprovalRequest).filter(ApprovalRequest.id == approval_id, ApprovalRequest.entity_type == "RUN_OVERRIDE").first()
+    if request is None:
+        raise HTTPException(status_code=404, detail="Run approval request not found")
+    if request.status != "PENDING":
+        raise HTTPException(status_code=400, detail="Run approval request is already decided")
+    if request.maker_id == admin.id:
+        raise HTTPException(status_code=403, detail="Maker cannot approve their own run decision")
+    run = db.query(Run).filter(Run.id == request.entity_id).first()
+    if run is None:
+        raise HTTPException(status_code=404, detail="Run not found")
+    request.status = "APPROVED" if payload.decision == "APPROVE" else "REJECTED"
+    request.checker_id = admin.id
+    request.comment = payload.comment
+    request.decided_at = datetime.now(timezone.utc)
+    requested_decision = (request.payload_json or {}).get("requested_decision")
+    if payload.decision == "APPROVE":
+        run.reviewed_by = admin.id
+        run.review_comment = payload.comment
+        if requested_decision == "APPROVE":
+            run.status = "RUNNING"
+            run.current_step = (request.payload_json or {}).get("stop_step", run.current_step)
+        else:
+            run.status = "REJECTED_BY_USER"
+    log_audit(db, user_id=admin.id, action="RUN_DECISION_APPROVED" if payload.decision == "APPROVE" else "RUN_DECISION_REJECTED", entity_type="APPROVAL_REQUEST", entity_id=request.id, new_value={"run_id": run.id, "request_status": request.status, "requested_decision": requested_decision, "comment": payload.comment})
+    db.commit()
+    return {"id": request.id, "run_id": run.id, "status": request.status, "run_status": run.status, "checker_id": request.checker_id, "comment": request.comment}
 
 
 @router.post("/{run_id}/evaluate-tolerances")

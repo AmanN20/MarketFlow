@@ -99,6 +99,10 @@ def evaluate_run_tolerances(db: Session, *, run_id: str) -> list[ToleranceResult
             stop_threshold_pct=rule.stop_threshold_pct,
             tolerance_rule_id=rule.id,
         ))
+    stop_result = next((result for result in results if result.tolerance_status == "STOP"), None)
+    if stop_result and run.status not in {"REJECTED_BY_USER", "COMPLETED"}:
+        run.status = "NEEDS_REVIEW"
+        run.current_step = stop_result.step_name
     return results
 
 

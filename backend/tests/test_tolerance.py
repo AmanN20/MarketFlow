@@ -44,5 +44,6 @@ def test_tolerance_evaluation_uses_partner_override_and_persists_status() -> Non
         assert results[0].stop_threshold_pct == 4
         assert results[0].tolerance_rule_id is not None
         assert db.query(RunStepMetric).filter_by(run_id=run.id).one().tolerance_status == "STOP"
+        assert run.status == "NEEDS_REVIEW"
     finally:
         db.close()

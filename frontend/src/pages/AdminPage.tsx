@@ -9,6 +9,7 @@ import RulesSandboxPanel from "../components/RulesSandboxPanel";
 import LayoutApprovalPanel from "../components/LayoutApprovalPanel";
 import SuppressionApprovalPanel from "../components/SuppressionApprovalPanel";
 import SuppressionRulesPanel from "../components/SuppressionRulesPanel";
+import RunApprovalPanel from "../components/RunApprovalPanel";
 
 interface PartnerSummary {
   id: number;
@@ -21,7 +22,7 @@ interface PartnerSummary {
 }
 export default function AdminPage() {
   const [partners, setPartners] = useState<PartnerSummary[]>([]);
-  const [tab, setTab] = useState<"users" | "partners" | "configuration" | "audit" | "sandbox" | "layout-approvals" | "suppression-approvals">("users");
+  const [tab, setTab] = useState<"users" | "partners" | "configuration" | "audit" | "sandbox" | "layout-approvals" | "suppression-approvals" | "run-approvals">("users");
 
   function refreshPartners() {
     const token = localStorage.getItem("mf_token");
@@ -84,6 +85,9 @@ export default function AdminPage() {
             <button type="button" onClick={() => setTab("suppression-approvals")} style={tabBtnStyle(tab === "suppression-approvals")}>
               <FileCog size={15} /> Suppression Approvals
             </button>
+            <button type="button" onClick={() => setTab("run-approvals")} style={tabBtnStyle(tab === "run-approvals")}>
+              <ClipboardList size={15} /> Run Approvals
+            </button>
           </div>
 
           {tab === "users" ? (
@@ -98,8 +102,10 @@ export default function AdminPage() {
             <RulesSandboxPanel />
           ) : tab === "layout-approvals" ? (
             <LayoutApprovalPanel />
-          ) : (
+          ) : tab === "suppression-approvals" ? (
             <SuppressionApprovalPanel />
+          ) : (
+            <RunApprovalPanel />
           )}
         </div>
       )}
