@@ -17,6 +17,7 @@ class PartnerCreate(BaseModel):
     name: str = Field(min_length=2, max_length=200)
     contacts_json: dict = {}
     delivery_schedule_cron: str = "0 6 * * 1"
+    landing_prefix: str | None = None
 
     @field_validator("code", "name")
     @classmethod
@@ -32,6 +33,7 @@ class PartnerUpdate(BaseModel):
     name: str | None = None
     contacts_json: dict | None = None
     delivery_schedule_cron: str | None = None
+    landing_prefix: str | None = None
     is_active: bool | None = None
 
 
@@ -120,6 +122,7 @@ def _serialize_partner(db: Session, partner: Partner, *, include_details: bool) 
         "name": partner.name,
         "contacts": partner.contacts_json or {},
         "delivery_schedule_cron": partner.delivery_schedule_cron,
+        "landing_prefix": partner.landing_prefix or f"landing/{partner.code}",
         "is_active": partner.is_active,
         "created_at": partner.created_at.isoformat(),
         "campaigns": [{"id": c.id, "name": c.name, "product_code": c.product_code} for c in campaigns],
@@ -312,6 +315,7 @@ def create_partner(
         name=payload.name,
         contacts_json=payload.contacts_json,
         delivery_schedule_cron=payload.delivery_schedule_cron,
+        landing_prefix=payload.landing_prefix or f"landing/{payload.code}",
     )
     db.add(partner)
     db.flush()
@@ -356,6 +360,7 @@ def update_partner(
         "code": partner.code,
         "name": partner.name,
         "delivery_schedule_cron": partner.delivery_schedule_cron,
+        "landing_prefix": partner.landing_prefix or f"landing/{partner.code}",
         "is_active": partner.is_active,
         "contacts_configured": bool(partner.contacts_json),
     }
@@ -364,7 +369,7 @@ def update_partner(
         if duplicate:
             raise HTTPException(status_code=400, detail="Partner code already exists")
         partner.code = payload.code.strip()
-    for field in ("name", "contacts_json", "delivery_schedule_cron", "is_active"):
+    for field in ("name", "contacts_json", "delivery_schedule_cron", "landing_prefix", "is_active"):
         value = getattr(payload, field)
         if value is not None:
             setattr(partner, field, value)
@@ -373,6 +378,7 @@ def update_partner(
         "code": partner.code,
         "name": partner.name,
         "delivery_schedule_cron": partner.delivery_schedule_cron,
+        "landing_prefix": partner.landing_prefix or f"landing/{partner.code}",
         "is_active": partner.is_active,
         "contacts_configured": bool(partner.contacts_json),
     }

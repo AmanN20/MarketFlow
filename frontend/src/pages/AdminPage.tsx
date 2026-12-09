@@ -17,6 +17,7 @@ interface PartnerSummary {
   name: string;
   contacts: Record<string, string>;
   delivery_schedule_cron: string;
+  landing_prefix: string;
   is_active: boolean;
   layout?: { id: number; version: number; file_format: string; column_map: Record<string, string> } | null;
 }

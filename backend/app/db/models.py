@@ -29,6 +29,7 @@ class Partner(Base):
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     contacts_json: Mapped[dict] = mapped_column(JSON, default=dict)
     delivery_schedule_cron: Mapped[str] = mapped_column(String(64), default="0 6 * * 1")
+    landing_prefix: Mapped[str] = mapped_column(String(255), default="")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
@@ -95,6 +96,7 @@ class Campaign(Base):
     max_mail_quantity: Mapped[int] = mapped_column(Integer, default=50000)
     control_group_pct: Mapped[float] = mapped_column(Float, default=5.0)
     drop_date: Mapped[str] = mapped_column(String(32), default="2026-12-15")
+    run_schedule_cron: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -258,6 +260,21 @@ class Run(Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class LandingFile(Base):
+    __tablename__ = "landing_files"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    partner_id: Mapped[int] = mapped_column(ForeignKey("partners.id"), nullable=False, index=True)
+    campaign_id: Mapped[int] = mapped_column(ForeignKey("campaigns.id"), nullable=False, index=True)
+    object_key: Mapped[str] = mapped_column(String(512), nullable=False)
+    file_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    checksum_sha256: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    run_id: Mapped[str | None] = mapped_column(ForeignKey("runs.id"), nullable=True, index=True)
+    detected_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class RunStepMetric(Base):

@@ -1,4 +1,5 @@
 from celery import Celery
+from celery.schedules import schedule
 
 from app.core.config import settings
 
@@ -16,6 +17,12 @@ celery_app.conf.update(
     enable_utc=True,
     task_acks_late=True,
     worker_prefetch_multiplier=1,
+    beat_schedule={
+        "scan-partner-landings": {
+            "task": "marketflow.scan_partner_landings",
+            "schedule": schedule(run_every=60.0),
+        },
+    },
 )
 
 
@@ -31,3 +38,16 @@ def process_pipeline(run_id: str) -> dict:
     from app.services.pipeline_execution import execute_pipeline
 
     return execute_pipeline(run_id)
+
+
+@celery_app.task(name="marketflow.scan_partner_landings")
+def scan_partner_landings() -> dict:
+    """Discover due partner files and enqueue their asynchronous runs."""
+    from app.db.session import SessionLocal
+    from app.services.landing_intake import scan_landings
+
+    db = SessionLocal()
+    try:
+        return scan_landings(db)
+    finally:
+        db.close()

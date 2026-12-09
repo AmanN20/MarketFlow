@@ -212,6 +212,17 @@ async def upload_partner_file(
     return _serialize_run(run)
 
 
+@router.post("/scan-landings")
+def scan_partner_landings(
+    user: User = Depends(require_roles("ADMIN", "DATA_OPS")),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Run a due landing scan manually for operational verification."""
+    from app.services.landing_intake import scan_landings
+
+    return scan_landings(db)
+
+
 @router.post("/{run_id}/retry", status_code=status.HTTP_202_ACCEPTED)
 def retry_run(
     run_id: str,
