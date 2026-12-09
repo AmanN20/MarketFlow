@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
-import { Building2, Users } from "lucide-react";
+import { Building2, ClipboardList, Users } from "lucide-react";
 import RoleLayout from "../components/RoleLayout";
 import UserManagementPanel from "../components/UserManagementPanel";
+import AuditLogPanel from "../components/AuditLogPanel";
 
 interface PartnerSummary {
   id: number;
@@ -12,7 +13,7 @@ interface PartnerSummary {
 
 export default function AdminPage() {
   const [partners, setPartners] = useState<PartnerSummary[]>([]);
-  const [tab, setTab] = useState<"users" | "partners">("users");
+  const [tab, setTab] = useState<"users" | "partners" | "audit">("users");
 
   useEffect(() => {
     const token = localStorage.getItem("mf_token");
@@ -48,11 +49,18 @@ export default function AdminPage() {
             >
               <Building2 size={15} /> Partners ({partners.length})
             </button>
+            <button
+              type="button"
+              onClick={() => setTab("audit")}
+              style={tabBtnStyle(tab === "audit")}
+            >
+              <ClipboardList size={15} /> Audit Log
+            </button>
           </div>
 
           {tab === "users" ? (
             <UserManagementPanel currentUser={user} partners={partners} />
-          ) : (
+          ) : tab === "partners" ? (
             <section style={panelStyle}>
               <h2 style={h2Style}>Onboarded Partners</h2>
               <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
@@ -78,6 +86,8 @@ export default function AdminPage() {
                 </tbody>
               </table>
             </section>
+          ) : (
+            <AuditLogPanel currentUserId={user.id} />
           )}
         </div>
       )}
