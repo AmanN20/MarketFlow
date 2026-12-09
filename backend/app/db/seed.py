@@ -19,6 +19,7 @@ from app.db.models import (
     SuppressionRule,
     ToleranceRule,
     User,
+    UserPartnerAccess,
 )
 from app.db.session import Base, SessionLocal, engine
 
@@ -154,6 +155,8 @@ def seed_initial_data(db: Session) -> None:
     ]
     db.add_all(users)
     db.flush()
+    db.add(UserPartnerAccess(user_id=users[2].id, partner_id=partners[0].id))
+    db.add(UserPartnerAccess(user_id=users[3].id, partner_id=partners[0].id))
 
     # 3. Seed Version 1 Ruleset (Config-driven, never hard-coded)
     ruleset = RulesetVersion(

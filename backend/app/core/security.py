@@ -47,6 +47,7 @@ def create_access_token(user: User) -> str:
         "email": user.email,
         "role": user.role,
         "partner_id": user.partner_id,
+        "partner_ids": user.partner_ids,
         "exp": expire,
     }
     return jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
@@ -84,9 +85,20 @@ def require_roles(*allowed_roles: str) -> Callable:
     return _checker
 
 
+def get_accessible_partner_ids(user: User) -> list[int] | None:
+    """Return list of allowed partner IDs, or None for global unrestricted access."""
+    ids = user.partner_ids
+    if ids:
+        return ids
+    if user.role in ("ADMIN", "DATA_OPS"):
+        return None
+    return []
+
+
 def enforce_partner_scope(user: User, target_partner_id: int) -> None:
-    """Enforce partner-level data isolation for partner-scoped users."""
-    if user.partner_id is not None and user.partner_id != target_partner_id:
+    """Enforce multi-partner data isolation for scoped users."""
+    allowed_ids = get_accessible_partner_ids(user)
+    if allowed_ids is not None and target_partner_id not in allowed_ids:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access denied for this partner's resources",

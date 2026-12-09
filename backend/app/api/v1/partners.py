@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app.core.security import enforce_partner_scope, get_current_user, require_roles
+from app.core.security import enforce_partner_scope, get_accessible_partner_ids, get_current_user, require_roles
 from app.db.models import Campaign, Partner, PartnerLayout, ToleranceRule, User
 from app.db.session import get_db
 from app.services.audit import log_audit
@@ -27,10 +27,13 @@ def list_partners(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> list[dict]:
-    """List partners visible to the current user (enforces partner isolation)."""
+    """List partners visible to the current user (enforces multi-partner isolation)."""
     query = db.query(Partner).filter(Partner.is_active.is_(True))
-    if current_user.partner_id is not None:
-        query = query.filter(Partner.id == current_user.partner_id)
+    allowed_ids = get_accessible_partner_ids(current_user)
+    if allowed_ids is not None:
+        if not allowed_ids:
+            return []
+        query = query.filter(Partner.id.in_(allowed_ids))
     partners = query.order_by(Partner.id).all()
 
     results = []

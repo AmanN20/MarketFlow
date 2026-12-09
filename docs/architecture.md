@@ -18,24 +18,43 @@
 
 ## 2. High-Level System & AWS ECS Fargate Architecture
 
-```mermaid
-flowchart LR
-    User["User Browser (Priya / Ops / Admin)"] -->|HTTPS| CF["CloudFront + S3 (React SPA)"]
-    CF -->|"/api/*"| ALB["Application Load Balancer (HTTPS)"]
-    ALB --> API["ECS Fargate: FastAPI Backend"]
-
-    API -->|"Auth / Config / Lineage / Reports"| RDS[("Amazon RDS PostgreSQL")]
-    API -->|"Raw Uploads / Presigned Downloads"| S3[("Amazon S3: Raw, Staging, Mail, Rejects")]
-    API -->|"Enqueue Job"| Redis[("ElastiCache Redis")]
-
-    Redis --> Worker["ECS Fargate: Celery Pipeline Worker"]
-    Worker -->|"Read Config & Ref Data / Write Metrics & Lineage"| RDS
-    Worker -->|"Read Raw & Write Parquet Checkpoints / Outputs"| S3
-
-    SM["AWS Secrets Manager"] -.->|"DB, Redis, JWT Secrets"| API
-    SM -.->|"DB, Redis Secrets"| Worker
-    API -.->|"PII-Free JSON Logs"| CW["CloudWatch Logs & Alarms"]
-    Worker -.->|"PII-Free JSON Logs"| CW
+```text
++-----------------------------------------------------------------------------+
+|                    USER BROWSER (4 Isolated Role URLs)                      |
+|   /login/admin -> /admin   |   /login/operations -> /operations             |
+|   /login/analyst -> /analyst |   /login/readonly -> /readonly               |
++--------------------------------------+--------------------------------------+
+                                       | HTTPS
+                                       v
++-----------------------------------------------------------------------------+
+|                 Amazon CloudFront + S3 (React SPA Hosting)                  |
++--------------------------------------+--------------------------------------+
+                                       | /api/* & /health
+                                       v
++----------------------- AWS ECS Fargate Cluster -----------------------------+
+|                                                                             |
+|  +----------------------------------+    +-------------------------------+  |
+|  | FastAPI Backend (ECS Service)    |    | Celery + Polars Worker (ECS)  |  |
+|  | - JWT Auth & 4-Role RBAC         |    | - 9-Station Pipeline Engine   |  |
+|  | - Multi-Partner Isolation        |    | - Parquet Step Checkpoints    |  |
+|  | - Maker-Checker & OpenAPI /docs  |    | - Bulk COPY Lineage Writer    |  |
+|  +--------+--------------+----------+    +--------+-------------+--------+  |
+|           |              |                        |             |           |
++-----------|--------------|------------------------|-------------|-----------+
+            |              |                        |             |
+            | Enqueue      v                        |             |
+            |     +------------------+              |             |
+            |     | ElastiCache Redis|--------------+             |
+            |     | (Job Queue)      |                            |
+            |     +------------------+                            |
+            v                                                     v
++------------------------+     +------------------------+     +---------------+
+| Amazon RDS PostgreSQL  |     | Amazon S3 (AES-256)    |     | AWS Secrets   |
+| - Users & PartnerAccess|     | - Raw Partner Files    |     | Manager &     |
+| - Rulesets & Tolerances|     | - Parquet Checkpoints  |     | CloudWatch    |
+| - Run Metrics & Lineage|     | - CASS / NCOA / Supp   |     | (Zero-PII     |
+| - Immutable Audit Logs |     | - Mail & Rejects CSVs  |     |  JSON Logs)   |
++------------------------+     +------------------------+     +---------------+
 ```
 
 ### Local Development Parity (Docker Compose)
@@ -52,24 +71,35 @@ flowchart LR
 
 Each run executes sequentially through discrete, checkpointed stations. Between stations, intermediate datasets are persisted as **Parquet** files in S3/storage (`s3://<bucket>/runs/<run_id>/step_<n>.parquet`).
 
-```mermaid
-flowchart TD
-    S1["1. Intake & Layout Mapping (Raw CSV/XLSX -> Standard Parquet)"] --> S2["2. Validation (Required Fields, Formats, Junk -> Reason Codes)"]
-    S2 --> T2{"Tolerance Check"}
-    T2 -->|STOP| REV["Pause: NEEDS_REVIEW (Maker-Checker Approve / Reject)"]
-    T2 -->|OK / WARN| S3["3. Hygiene + Simulated CASS/DPV + Simulated NCOA"]
-    S3 --> T3{"Tolerance Check"}
-    T3 -->|STOP| REV
-    T3 -->|OK / WARN| S4["4. Deduplication (Match Key: Intra & Cross-File)"]
-    S4 --> T4{"Tolerance Check"}
-    T4 -->|STOP| REV
-    T4 -->|OK / WARN| S5["5. Suppression (Lists, State/Product, Contact Freq)"]
-    S5 --> T5{"Tolerance Check"}
-    T5 -->|STOP| REV
-    T5 -->|OK / WARN| S6["6. Selection & Scoring (DBM Score, Deciles, Cap, Key Code)"]
-    S6 --> S7["7. Output & Reporting (Mail CSV, Rejects CSV, Waterfall)"]
-    REV -->|"Approved -> Resume"| S3
-    REV -->|"Rejected"| REJ["Run Status: REJECTED_BY_USER"]
+```text
+[1. Intake & Layout Map] ---> [2. Validation] ---> [3. Hygiene + CASS + NCOA]
+  - CSV / XLSX check           - Required fields    - Standardise names/addr
+  - SHA-256 raw archive        - ZIP, State, DOB    - CASS ZIP+4 & DPV flag
+  - Map to standard Parquet    - Junk -> ReasonCode - NCOA movers (keep old)
+                                      |                      |
+                                      v                      v
+                            +---------------------------------------+
+                            |   6. Error-Rate Tolerance Gate        |
+                            |   (Config-driven Warn / Stop limits)  |
+                            +---------+-------------------+---------+
+                                      |                   |
+                             OK / WARN|              STOP |
+                                      v                   v
+[4. Deduplication] <--- (continues) --+         [Pause: NEEDS_REVIEW]
+  - Match key (intra & cross)                     - Data Ops investigates
+  - Keep survivor, log dupes                      - Admin Approves -> Resume
+        |                                         - Or Rejects -> REJECTED
+        v
+[5. Suppression] ---> [Tolerance Gate] ---> [7. Selection & DBM Scoring]
+  - Do-Not-Mail, Deceased                     - Propensity score & deciles
+  - Existing Cust, Prior Resp                 - Control group holdout
+  - State/Product & Freq rules                - Mail cap & key_code
+                                                        |
+                                                        v
+                                            [8. Output & Reporting]
+                                              - Final Mail CSV
+                                              - Rejects CSV w/ reasons
+                                              - Reconciled Waterfall
 ```
 
 ### Station Responsibilities
@@ -89,7 +119,8 @@ flowchart TD
 ## 4. PostgreSQL Data Model (SQLAlchemy)
 
 ### Core Configuration & Security Tables
-* `users`: `id`, `email`, `password_hash`, `role` (`ADMIN`, `DATA_OPS`, `ANALYST`, `READ_ONLY`), `partner_id` (nullable; non-null enforces partner isolation), `is_active`, `created_at`
+* `users`: `id`, `email`, `full_name`, `password_hash`, `role` (`ADMIN`, `DATA_OPS`, `ANALYST`, `READ_ONLY`), `partner_id` (primary), `is_active`, `created_at`
+* `user_partner_access`: `id`, `user_id`, `partner_id`, `created_at` (supports assigning one or more partners to any user for multi-partner isolation)
 * `partners`: `id`, `code`, `name`, `contacts_json`, `delivery_schedule_cron`, `is_active`
 * `partner_layouts`: `id`, `partner_id`, `version`, `column_map_json` (source → standard field), `file_format` (`CSV`, `XLSX`, `FIXED`), `is_active`
 * `campaigns`: `id`, `partner_id`, `name`, `product_code`, `max_mail_quantity`, `control_group_pct`, `drop_date`
@@ -135,7 +166,7 @@ flowchart TD
 
 ## 6. FastAPI Endpoint Map (OpenAPI `/docs`)
 
-* **Auth:** `POST /api/v1/auth/login`, `GET /api/v1/auth/me`
+* **Auth & Admin Users:** `POST /api/v1/auth/login` (with `expected_role`), `POST /api/v1/auth/register`, `GET /api/v1/auth/me`, `GET/POST /api/v1/users`, `PUT /api/v1/users/{id}`, `PATCH /api/v1/users/{id}/status`, `PUT /api/v1/users/{id}/partners`
 * **Partners & Layouts:** `GET/POST /api/v1/partners`, `GET/PUT /api/v1/partners/{id}/layout`, `GET/PUT /api/v1/partners/{id}/tolerances`
 * **Runs & Intake:** `POST /api/v1/runs/upload`, `GET /api/v1/runs`, `GET /api/v1/runs/{run_id}`, `POST /api/v1/runs/{run_id}/retry`, `GET /api/v1/runs/{run_id}/download/mail`, `GET /api/v1/runs/{run_id}/download/rejects`
 * **Run Review & Maker-Checker:** `POST /api/v1/runs/{run_id}/decision` (`APPROVE` / `REJECT` + comment), `GET /api/v1/approvals`, `POST /api/v1/approvals/{id}/decide`
@@ -172,7 +203,7 @@ MarketFlow/
 │   ├── Dockerfile
 │   └── package.json
 ├── infra/terraform/
-│   ├── modules/               # vpc, rds, redis, s3, ecr, ecs_fargate, alb, cloudfront, secrets
+│   ├── modules/               # vpc, rds, redis, s3, ecr, ecs_fargate, cloudfront, secrets
 │   └── environments/          # dev/, qa/, prod/
 ├── scripts/
 │   └── generate_synthetic_data.py   # Faker 1M+ records across 5+ partners + defect manifest
@@ -190,7 +221,7 @@ MarketFlow/
 
 ## 8. Environment & Deployment Strategy (`dev` / `qa` / `prod`)
 
-* **Terraform (`infra/terraform/`):** Provisions isolated `dev`, `qa`, and `prod` stacks (VPC, private-subnet RDS PostgreSQL + ElastiCache Redis, S3 buckets, ECR, ECS Fargate Cluster + FastAPI/Celery Services, HTTPS ALB, S3 + CloudFront for React, Secrets Manager, CloudWatch).
+* **Terraform (`infra/terraform/`):** Provisions isolated `dev`, `qa`, and `prod` stacks (VPC, private-subnet RDS PostgreSQL + ElastiCache Redis, S3 buckets, ECR, ECS Fargate Cluster + FastAPI/Celery Services, S3 + CloudFront for React, Secrets Manager, CloudWatch).
 * **GitHub Actions (`.github/workflows/`):**
   1. **On Pull Request:** Lint (`ruff`), run `pytest` (≥80% pipeline/rules coverage) + integration tests, build Docker images.
   2. **On Merge to `main`:** Push Docker images to ECR → update `qa` ECS Fargate services → build React & sync to `qa` S3 + CloudFront invalidation.
