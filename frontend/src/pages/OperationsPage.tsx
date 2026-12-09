@@ -1,4 +1,5 @@
 import RoleLayout from "../components/RoleLayout";
+import PartnerFileUploadPanel from "../components/PartnerFileUploadPanel";
 
 export default function OperationsPage() {
   return (
@@ -37,6 +38,8 @@ export default function OperationsPage() {
               monitoring/retrying failed runs, and downloading final mail &amp; reject files.
             </p>
           </section>
+
+          <PartnerFileUploadPanel />
         </div>
       )}
     </RoleLayout>
