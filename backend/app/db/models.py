@@ -10,6 +10,7 @@ from sqlalchemy import (
     JSON,
     String,
     Text,
+    event,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -254,3 +255,13 @@ class AuditLog(Base):
     old_value_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     new_value_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     checker_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+
+
+@event.listens_for(AuditLog, "before_update")
+def prevent_audit_update(_, __, ___) -> None:
+    raise RuntimeError("Audit logs are append-only and cannot be updated")
+
+
+@event.listens_for(AuditLog, "before_delete")
+def prevent_audit_delete(_, __) -> None:
+    raise RuntimeError("Audit logs are append-only and cannot be deleted")

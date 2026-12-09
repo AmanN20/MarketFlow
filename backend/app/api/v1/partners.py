@@ -17,6 +17,13 @@ class PartnerCreate(BaseModel):
     delivery_schedule_cron: str = "0 6 * * 1"
 
 
+class PartnerUpdate(BaseModel):
+    name: str | None = None
+    contacts_json: dict | None = None
+    delivery_schedule_cron: str | None = None
+    is_active: bool | None = None
+
+
 class LayoutUpdate(BaseModel):
     file_format: str = "CSV"
     column_map_json: dict[str, str]
@@ -78,6 +85,51 @@ def create_partner(
     )
     db.commit()
     return {"id": partner.id, "code": partner.code, "name": partner.name}
+
+
+@router.put("/{partner_id}")
+def update_partner(
+    partner_id: int,
+    payload: PartnerUpdate,
+    current_user: User = Depends(require_roles("ADMIN")),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Update partner configuration and record a non-PII change snapshot."""
+    partner = db.query(Partner).filter(Partner.id == partner_id).first()
+    if not partner:
+        raise HTTPException(status_code=404, detail="Partner not found")
+
+    old_value = {
+        "name": partner.name,
+        "delivery_schedule_cron": partner.delivery_schedule_cron,
+        "is_active": partner.is_active,
+    }
+    for field in ("name", "contacts_json", "delivery_schedule_cron", "is_active"):
+        value = getattr(payload, field)
+        if value is not None:
+            setattr(partner, field, value)
+
+    new_value = {
+        "name": partner.name,
+        "delivery_schedule_cron": partner.delivery_schedule_cron,
+        "is_active": partner.is_active,
+    }
+    log_audit(
+        db,
+        user_id=current_user.id,
+        action="PARTNER_UPDATED",
+        entity_type="PARTNER",
+        entity_id=partner.id,
+        old_value=old_value,
+        new_value=new_value,
+    )
+    db.commit()
+    return {
+        "id": partner.id,
+        "code": partner.code,
+        "name": partner.name,
+        "is_active": partner.is_active,
+    }
 
 
 @router.get("/{partner_id}/layout")

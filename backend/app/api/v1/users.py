@@ -121,7 +121,7 @@ def create_user(
         action="USER_CREATED",
         entity_type="USER",
         entity_id=user.id,
-        new_value={"email": user.email, "role": user.role, "partner_ids": partner_ids, "is_active": user.is_active},
+        new_value={"role": user.role, "partner_ids": partner_ids, "is_active": user.is_active},
     )
     db.commit()
     return serialized
@@ -140,7 +140,6 @@ def update_user(
         raise HTTPException(status_code=404, detail="User not found")
 
     old_snapshot = {
-        "email": user.email,
         "full_name": user.full_name,
         "role": user.role,
         "is_active": user.is_active,
@@ -180,7 +179,6 @@ def update_user(
     db.flush()
     db.refresh(user)
     new_snapshot = {
-        "email": user.email,
         "full_name": user.full_name,
         "role": user.role,
         "is_active": user.is_active,
@@ -195,6 +193,26 @@ def update_user(
         old_value=old_snapshot,
         new_value=new_snapshot,
     )
+    if old_snapshot["role"] != new_snapshot["role"]:
+        log_audit(
+            db,
+            user_id=admin.id,
+            action="USER_ROLE_CHANGED",
+            entity_type="USER",
+            entity_id=user.id,
+            old_value={"role": old_snapshot["role"]},
+            new_value={"role": new_snapshot["role"]},
+        )
+    if old_snapshot["partner_ids"] != new_snapshot["partner_ids"]:
+        log_audit(
+            db,
+            user_id=admin.id,
+            action="USER_PARTNERS_UPDATED",
+            entity_type="USER",
+            entity_id=user.id,
+            old_value={"partner_ids": old_snapshot["partner_ids"]},
+            new_value={"partner_ids": new_snapshot["partner_ids"]},
+        )
     db.commit()
     return _serialize_user(db, user)
 
