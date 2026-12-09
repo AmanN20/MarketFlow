@@ -7,6 +7,10 @@ from datetime import date, datetime
 import re
 from typing import Mapping
 
+from sqlalchemy.orm import Session
+
+from app.db.models import ProspectRecord, RecordLineage
+
 
 DEFAULT_REQUIRED_FIELDS = ("first_name", "last_name", "address_1", "city", "state", "zip")
 DEFAULT_STATE_CODES = frozenset(
@@ -23,6 +27,61 @@ class ValidationResult:
     @property
     def passed(self) -> bool:
         return self.status == "PASSED"
+
+
+def validation_storage_payload(record: Mapping[str, object], result: ValidationResult) -> dict:
+    """Return the persistence fields needed by record and lineage writers."""
+    return {
+        "status": result.status,
+        "final_step": "VALIDATION",
+        "reason_code": result.reason_codes[0] if result.reason_codes else None,
+        "reason_codes_json": list(result.reason_codes),
+        "after_snapshot_json": {"status": result.status, "reason_codes": list(result.reason_codes)},
+    }
+
+
+def persist_validation_result(
+    db: Session,
+    *,
+    run_id: str,
+    partner_id: int,
+    raw_row_num: int,
+    record: Mapping[str, object],
+    result: ValidationResult,
+) -> ProspectRecord:
+    """Persist a validation outcome and its reason-code lineage entry."""
+    payload = validation_storage_payload(record, result)
+    prospect = ProspectRecord(
+        run_id=run_id,
+        partner_id=partner_id,
+        raw_row_num=raw_row_num,
+        status=payload["status"],
+        final_step=payload["final_step"],
+        reason_code=payload["reason_code"],
+        reason_codes_json=payload["reason_codes_json"],
+        first_name=_text(record.get("first_name")) or None,
+        last_name=_text(record.get("last_name")) or None,
+        address_1=_text(record.get("address_1")) or None,
+        city=_text(record.get("city")) or None,
+        state=_text(record.get("state")) or None,
+        zip_code=_text(record.get("zip")) or None,
+        dob=_text(record.get("dob")) or None,
+    )
+    db.add(prospect)
+    db.flush()
+    db.add(
+        RecordLineage(
+            record_id=prospect.id,
+            run_id=run_id,
+            step_name="VALIDATION",
+            status=result.status,
+            reason_code=payload["reason_code"],
+            reason_codes_json=payload["reason_codes_json"],
+            before_snapshot_json={"raw_row_num": raw_row_num},
+            after_snapshot_json=payload["after_snapshot_json"],
+        )
+    )
+    return prospect
 
 
 def _text(value: object) -> str:
