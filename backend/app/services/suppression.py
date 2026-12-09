@@ -9,6 +9,7 @@ from datetime import date
 from sqlalchemy.orm import Session
 
 from app.db.models import Campaign, DeceasedRecord, DoNotMailRecord, InactiveBankCustomer, Policyholder, PriorResponder, ProspectRecord, RecordLineage, Run, RunStepMetric, SuppressionRule
+from app.services.tolerance import evaluate_run_tolerances
 
 
 @dataclass(frozen=True)
@@ -179,6 +180,8 @@ def suppress_run(db: Session, *, run_id: str, partner_id: int) -> SuppressionSum
         tolerance_status="OK",
         reason_breakdown_json=summary.reason_breakdown,
     ))
+    db.flush()
+    evaluate_run_tolerances(db, run_id=run_id)
     run.current_step = "SUPPRESSION"
     if run.status == "QUEUED":
         run.status = "RUNNING"

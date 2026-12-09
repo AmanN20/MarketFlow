@@ -12,12 +12,13 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, s
 from openpyxl import load_workbook
 from sqlalchemy.orm import Session
 
-from app.core.security import enforce_partner_scope, require_roles
-from app.db.models import Campaign, Partner, PartnerLayout, ReferenceVersion, RulesetVersion, Run, User
+from app.core.security import enforce_partner_scope, get_accessible_partner_ids, require_roles
+from app.db.models import Campaign, Partner, PartnerLayout, ReferenceVersion, RulesetVersion, Run, RunStepMetric, User
 from app.db.session import get_db
 from app.services.audit import log_audit
 from app.services.deduplication import deduplicate_run
 from app.services.suppression import suppress_run
+from app.services.tolerance import evaluate_run_tolerances, serialize_tolerance_result
 from app.services.storage import storage_client
 
 router = APIRouter(prefix="/api/v1/runs", tags=["Pipeline Runs"])
@@ -90,6 +91,21 @@ def _serialize_deduplication(summary) -> dict:
         "rejected_count": summary.duplicate_count,
         "duplicate_count": summary.duplicate_count,
         "survivor_count": summary.survivor_count,
+    }
+
+
+def _serialize_run_metric(metric) -> dict:
+    return {
+        "id": metric.id,
+        "step_name": metric.step_name,
+        "metric_name": metric.metric_name,
+        "in_count": metric.in_count,
+        "passed_count": metric.passed_count,
+        "changed_count": metric.changed_count,
+        "rejected_count": metric.rejected_count,
+        "tolerance_status": metric.tolerance_status,
+        "reason_breakdown": metric.reason_breakdown_json or {},
+        "created_at": metric.created_at.isoformat() if metric.created_at else None,
     }
 
 
@@ -226,3 +242,47 @@ def run_suppression(
     )
     db.commit()
     return {"run_id": run_id, "step_name": "SUPPRESSION", "in_count": summary.in_count, "passed_count": summary.passed_count, "suppressed_count": summary.suppressed_count, "reason_breakdown": summary.reason_breakdown}
+
+
+@router.post("/{run_id}/evaluate-tolerances")
+def evaluate_tolerances(
+    run_id: str,
+    user: User = Depends(require_roles("ADMIN", "DATA_OPS")),
+    db: Session = Depends(get_db),
+) -> dict:
+    run = db.query(Run).filter(Run.id == run_id).first()
+    if run is None:
+        raise HTTPException(status_code=404, detail="Run not found")
+    enforce_partner_scope(user, run.partner_id)
+    try:
+        results = evaluate_run_tolerances(db, run_id=run_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    db.commit()
+    return {"run_id": run_id, "metrics": [serialize_tolerance_result(result) for result in results]}
+
+
+@router.get("")
+def list_runs(
+    user: User = Depends(require_roles("ADMIN", "DATA_OPS", "ANALYST", "READ_ONLY")),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    query = db.query(Run).order_by(Run.created_at.desc())
+    allowed = get_accessible_partner_ids(user)
+    if allowed is not None:
+        query = query.filter(Run.partner_id.in_(allowed)) if allowed else query.filter(Run.id == "__none__")
+    return [_serialize_run(run) for run in query.limit(100).all()]
+
+
+@router.get("/{run_id}/metrics")
+def get_run_metrics(
+    run_id: str,
+    user: User = Depends(require_roles("ADMIN", "DATA_OPS", "ANALYST", "READ_ONLY")),
+    db: Session = Depends(get_db),
+) -> dict:
+    run = db.query(Run).filter(Run.id == run_id).first()
+    if run is None:
+        raise HTTPException(status_code=404, detail="Run not found")
+    enforce_partner_scope(user, run.partner_id)
+    metrics = db.query(RunStepMetric).filter(RunStepMetric.run_id == run_id).order_by(RunStepMetric.id).all()
+    return {"run_id": run_id, "metrics": [_serialize_run_metric(metric) for metric in metrics]}
