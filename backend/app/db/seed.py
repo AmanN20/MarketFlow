@@ -5,13 +5,20 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
+import polars as pl
 from sqlalchemy.orm import Session
+from sqlalchemy import inspect, text
 
 from app.core.config import settings
 from app.core.logging import logger
 from app.core.security import hash_password
 from app.db.models import (
     Campaign,
+    DeceasedRecord,
+    DoNotMailRecord,
+    InactiveBankCustomer,
+    Policyholder,
+    PriorResponder,
     Partner,
     PartnerLayout,
     ReferenceVersion,
@@ -27,11 +34,50 @@ from app.db.session import Base, SessionLocal, engine
 def init_db() -> None:
     """Create database tables and seed initial data if empty."""
     Base.metadata.create_all(bind=engine)
+    ensure_configuration_schema()
     db = SessionLocal()
     try:
         seed_initial_data(db)
+        seed_named_exclusion_data(db)
     finally:
         db.close()
+
+
+def ensure_configuration_schema() -> None:
+    """Apply additive configuration columns for existing local databases.
+
+    Production deployments should run the equivalent Alembic migration before
+    starting the service. This keeps the existing Docker development database
+    compatible while the repository is being built incrementally.
+    """
+    additions = {
+        "ruleset_versions": {
+            "status": "VARCHAR(32) DEFAULT 'DRAFT'",
+            "published_at": "TIMESTAMP WITH TIME ZONE",
+        },
+        "reference_versions": {
+            "original_file_name": "VARCHAR(255)",
+            "status": "VARCHAR(32) DEFAULT 'DRAFT'",
+            "validation_errors_json": "JSON DEFAULT '[]'::json",
+            "uploaded_by": "INTEGER",
+            "published_by": "INTEGER",
+            "published_at": "TIMESTAMP WITH TIME ZONE",
+        },
+        "runs": {
+            "reference_version_ids": "JSON DEFAULT '{}'::json",
+        },
+    }
+    with engine.begin() as connection:
+        inspector = inspect(connection)
+        for table, columns in additions.items():
+            existing = {column["name"] for column in inspector.get_columns(table)}
+            for column, definition in columns.items():
+                if column not in existing:
+                    connection.execute(text(f'ALTER TABLE "{table}" ADD COLUMN "{column}" {definition}'))
+        # Rows created by the original seed predates lifecycle columns. Their
+        # existing active flag identifies them as the published baseline.
+        connection.execute(text("UPDATE ruleset_versions SET status = 'PUBLISHED' WHERE is_active = TRUE AND status = 'DRAFT'"))
+        connection.execute(text("UPDATE reference_versions SET status = 'PUBLISHED' WHERE is_active = TRUE AND status = 'DRAFT'"))
 
 
 def seed_initial_data(db: Session) -> None:
@@ -175,6 +221,7 @@ def seed_initial_data(db: Session) -> None:
         match_key_config_json={"fields": ["last_name", "address_1", "zip5"], "level": "INDIVIDUAL"},
         scoring_config_json={"base_score": 50, "preferred_states": ["IL", "OH", "MI", "WI"], "state_boost": 20},
         is_active=True,
+        status="PUBLISHED",
         created_by=users[0].id,
         approved_by=users[1].id,
     )
@@ -217,9 +264,64 @@ def seed_initial_data(db: Session) -> None:
                     storage_uri=str(path),
                     checksum_sha256=checksum,
                     record_count=0,
+                    original_file_name=path.name,
+                    status="PUBLISHED",
                     is_active=True,
                 )
             )
 
     db.commit()
     logger.info("initial_database_seeded", partners=len(partners), users=len(users))
+
+
+def seed_named_exclusion_data(db: Session) -> None:
+    """Migrate the original synthetic bundle into named exclusion datasets."""
+    source = Path(settings.local_storage_path) / "reference" / "suppression_lists.parquet"
+    if not source.exists():
+        return
+
+    frame = pl.read_parquet(source)
+    checksum = hashlib.sha256(source.read_bytes()).hexdigest()
+    existing_types = {row[0] for row in db.query(ReferenceVersion.ref_type).all()}
+    type_map = {
+        "DO_NOT_MAIL": "DO_NOT_MAIL",
+        "DECEASED": "DECEASED",
+        "EXISTING_CUSTOMER": "POLICYHOLDERS",
+        "PRIOR_RESPONDER": "PRIOR_RESPONDERS",
+    }
+    for source_type, ref_type in type_map.items():
+        if ref_type in existing_types:
+            continue
+        subset = frame.filter(pl.col("list_type") == source_type)
+        if subset.height == 0:
+            continue
+        version = ReferenceVersion(
+            ref_type=ref_type,
+            version_number=1,
+            storage_uri=str(source),
+            checksum_sha256=checksum,
+            record_count=subset.height,
+            original_file_name=source.name,
+            status="PUBLISHED",
+            validation_errors_json=[],
+            is_active=True,
+        )
+        db.add(version)
+        db.flush()
+        for index, row in enumerate(subset.to_dicts()):
+            first = row.get("first_name_std")
+            last = row.get("last_name_std")
+            address = row.get("address_std")
+            zip5 = str(row.get("zip5") or "")
+            match_key = "|".join(str(value or "").upper().strip() for value in (first, last, address, zip5))
+            common = {"reference_version_id": version.id, "first_name": first, "last_name": last, "address_std": address, "zip5": zip5, "match_key": match_key, "is_active": True}
+            if ref_type == "DO_NOT_MAIL":
+                db.add(DoNotMailRecord(**common, requested_date=row.get("added_date")))
+            elif ref_type == "DECEASED":
+                db.add(DeceasedRecord(**common, date_of_death=row.get("added_date")))
+            elif ref_type == "POLICYHOLDERS":
+                db.add(Policyholder(**common, policy_number=f"LEGACY-{index + 1:08d}"))
+            else:
+                db.add(PriorResponder(**common, response_date=row.get("added_date")))
+    db.commit()
+    logger.info("named_exclusion_data_seeded")

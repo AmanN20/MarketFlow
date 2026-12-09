@@ -139,6 +139,42 @@ def generate_reference_tables(
     supp_df.write_csv(ref_dir / "suppression_lists.csv")
     print(f"Generated Suppression lists: {supp_df.height:,} rows -> {ref_dir / 'suppression_lists.parquet'}")
 
+    # Publish named exclusion datasets as separate reusable inputs. The
+    # combined file is retained for backwards compatibility with older runs.
+    standard = supp_df.select([
+        pl.col("first_name_std").alias("first_name"),
+        pl.col("last_name_std").alias("last_name"),
+        "address_std",
+        "zip5",
+        "added_date",
+    ])
+    for source_type, output_name in [
+        ("DO_NOT_MAIL", "do_not_mail_records"),
+        ("DECEASED", "deceased_records"),
+        ("EXISTING_CUSTOMER", "policyholders"),
+        ("PRIOR_RESPONDER", "prior_responders"),
+    ]:
+        named = standard.filter(supp_df.get_column("list_type") == source_type)
+        if source_type == "DECEASED":
+            named = named.rename({"added_date": "date_of_death"})
+        elif source_type == "EXISTING_CUSTOMER":
+            named = named.with_columns(pl.Series("policy_number", [f"POLICY-{i:08d}" for i in range(1, named.height + 1)]))
+        elif source_type == "PRIOR_RESPONDER":
+            named = named.rename({"added_date": "response_date"})
+        else:
+            named = named.rename({"added_date": "requested_date"})
+        named.write_parquet(ref_dir / f"{output_name}.parquet")
+        named.write_csv(ref_dir / f"{output_name}.csv")
+        print(f"Generated named exclusion data: {output_name} -> {ref_dir / (output_name + '.parquet')}")
+
+    policyholders = pl.read_parquet(ref_dir / "policyholders.parquet")
+    inactive = policyholders.select([
+        pl.col("policy_number").alias("customer_id"),
+        "first_name", "last_name", "address_std", "zip5",
+    ]).with_columns(pl.lit("INACTIVE").alias("customer_status"), pl.lit("2026-11-01").alias("inactive_date"))
+    inactive.write_parquet(ref_dir / "inactive_bank_customers.parquet")
+    inactive.write_csv(ref_dir / "inactive_bank_customers.csv")
+
     return {"cass_df": cass_df, "ncoa_df": ncoa_df, "supp_df": supp_df}
 
 
