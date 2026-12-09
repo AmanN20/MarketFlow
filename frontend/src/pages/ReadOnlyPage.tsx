@@ -1,4 +1,5 @@
 import RoleLayout from "../components/RoleLayout";
+import NotificationHistoryPanel from "../components/NotificationHistoryPanel";
 
 export default function ReadOnlyPage() {
   return (
@@ -37,6 +38,8 @@ export default function ReadOnlyPage() {
               Personal information remains masked.
             </p>
           </section>
+
+          <NotificationHistoryPanel />
         </div>
       )}
     </RoleLayout>

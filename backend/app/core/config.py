@@ -21,6 +21,7 @@ class Settings(BaseSettings):
     sftp_password: str = ""
     sftp_private_key: str = ""
     sftp_port: int = 22
+    notification_webhook_url: str = ""
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

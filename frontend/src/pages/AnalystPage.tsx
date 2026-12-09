@@ -1,6 +1,7 @@
 import RoleLayout from "../components/RoleLayout";
 import RulesSandboxPanel from "../components/RulesSandboxPanel";
 import PartnerTrendsPanel from "../components/PartnerTrendsPanel";
+import NotificationHistoryPanel from "../components/NotificationHistoryPanel";
 
 export default function AnalystPage() {
   return (
@@ -41,6 +42,8 @@ export default function AnalystPage() {
           </section>
 
           <PartnerTrendsPanel />
+
+          <NotificationHistoryPanel />
 
           <RulesSandboxPanel />
         </div>

@@ -21,6 +21,7 @@ from app.services.deduplication import deduplicate_run
 from app.services.suppression import suppress_run
 from app.services.tolerance import evaluate_run_tolerances, serialize_tolerance_result
 from app.services.storage import storage_client
+from app.services.notifications import notify_run_event
 from app.worker.celery_app import process_pipeline
 
 router = APIRouter(prefix="/api/v1/runs", tags=["Pipeline Runs"])
@@ -207,6 +208,9 @@ async def upload_partner_file(
         new_value={"partner_id": partner_id, "campaign_id": campaign_id, "file_name": original_name, "checksum_sha256": checksum, "status": run.status, "rejection_reason": rejection_reason},
     )
     db.commit()
+    if rejection_reason:
+        notify_run_event(db, run, "RUN_REJECTED")
+        db.commit()
     if not rejection_reason:
         process_pipeline.delay(run.id)
     return _serialize_run(run)
@@ -396,6 +400,9 @@ def decide_run_approval(
     db.commit()
     if payload.decision == "APPROVE" and requested_decision == "APPROVE":
         process_pipeline.delay(run.id)
+    if run.status == "REJECTED_BY_USER":
+        notify_run_event(db, run, "RUN_REJECTED")
+        db.commit()
     return {"id": request.id, "run_id": run.id, "status": request.status, "run_status": run.status, "checker_id": request.checker_id, "comment": request.comment}
 
 
