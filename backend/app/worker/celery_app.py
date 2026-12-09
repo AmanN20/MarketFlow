@@ -23,3 +23,11 @@ celery_app.conf.update(
 def ping() -> str:
     """Health-check task for Celery worker verification."""
     return "pong"
+
+
+@celery_app.task(name="marketflow.process_pipeline", acks_late=True)
+def process_pipeline(run_id: str) -> dict:
+    """Execute a run in a worker and resume from persisted checkpoints."""
+    from app.services.pipeline_execution import execute_pipeline
+
+    return execute_pipeline(run_id)

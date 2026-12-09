@@ -1,0 +1,546 @@
+"""Asynchronous, checkpointed execution of the MarketFlow processing line."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import io
+import json
+import time
+
+import polars as pl
+from openpyxl import load_workbook
+
+from app.db.models import (
+    Campaign,
+    PartnerLayout,
+    ProspectRecord,
+    RecordLineage,
+    ReferenceVersion,
+    RulesetVersion,
+    Run,
+    RunStepMetric,
+)
+from app.db.session import SessionLocal
+from app.services.cass import process_cass_records
+from app.services.deduplication import deduplicate_run
+from app.services.hygiene import standardize_records
+from app.services.match_key import generate_match_key
+from app.services.ncoa import process_ncoa_records
+from app.services.storage import storage_client
+from app.services.suppression import suppress_run
+from app.services.tolerance import evaluate_run_tolerances
+from app.services.validation import persist_validation_result, validate_records
+
+
+PIPELINE_STEPS = (
+    "INTAKE",
+    "VALIDATION",
+    "HYGIENE",
+    "CASS",
+    "NCOA",
+    "MATCH_KEY",
+    "DEDUPLICATION",
+    "SUPPRESSION",
+    "SELECTION",
+    "OUTPUT",
+)
+
+
+def _checkpoint(db, run: Run, step: str, *, counts: dict, started: float) -> None:
+    payload = {
+        "run_id": run.id,
+        "step_name": step,
+        "counts": counts,
+        "completed_at": datetime.now(timezone.utc).isoformat(),
+    }
+    uri = storage_client.put_bytes(
+        f"runs/{run.id}/checkpoints/{step.lower()}.json", json.dumps(payload).encode()
+    )
+    metric = (
+        db.query(RunStepMetric)
+        .filter(RunStepMetric.run_id == run.id, RunStepMetric.step_name == step)
+        .order_by(RunStepMetric.id.desc())
+        .first()
+    )
+    if metric is None:
+        metric = RunStepMetric(
+            run_id=run.id,
+            step_name=step,
+            in_count=counts.get("in_count", 0),
+            passed_count=counts.get("passed_count", 0),
+            changed_count=counts.get("changed_count", 0),
+            rejected_count=counts.get("rejected_count", 0),
+        )
+        db.add(metric)
+    metric.checkpoint_uri = uri
+    metric.duration_ms = int((time.monotonic() - started) * 1000)
+    run.current_step = step
+    evaluate_run_tolerances(db, run_id=run.id)
+    db.flush()
+
+
+def _is_checkpointed(db, run_id: str, step: str) -> bool:
+    return (
+        db.query(RunStepMetric)
+        .filter(
+            RunStepMetric.run_id == run_id,
+            RunStepMetric.step_name == step,
+            RunStepMetric.checkpoint_uri.is_not(None),
+        )
+        .first()
+        is not None
+    )
+
+
+def _load_input(run: Run, layout: PartnerLayout) -> list[dict]:
+    data = storage_client.get_bytes(run.raw_file_uri)
+    if run.raw_file_name.lower().endswith(".csv"):
+        frame = pl.read_csv(io.BytesIO(data), infer_schema_length=0)
+    else:
+        workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+        rows = list(workbook.active.values)
+        frame = (
+            pl.DataFrame(rows[1:], schema=[str(value) for value in rows[0]])
+            if rows
+            else pl.DataFrame()
+        )
+    mapping = layout.column_map_json if layout else {}
+    return [
+        {standard: row.get(source) for source, standard in mapping.items()}
+        for row in frame.to_dicts()
+    ]
+
+
+def _passed_records(db, run_id: str) -> list[ProspectRecord]:
+    return (
+        db.query(ProspectRecord)
+        .filter(ProspectRecord.run_id == run_id, ProspectRecord.status == "PASSED")
+        .order_by(ProspectRecord.raw_row_num)
+        .all()
+    )
+
+
+def _record_dict(record: ProspectRecord) -> dict:
+    return {
+        "first_name": record.first_name,
+        "last_name": record.last_name,
+        "address_1": record.address_1,
+        "city": record.city,
+        "state": record.state,
+        "zip": record.zip_code,
+        "dob": record.dob,
+        "last_mailed_date": record.last_mailed_date,
+    }
+
+
+def _update_record(record: ProspectRecord, values: dict) -> None:
+    for field in (
+        "first_name",
+        "last_name",
+        "address_1",
+        "city",
+        "state",
+        "zip",
+        "zip_code",
+        "dob",
+        "last_mailed_date",
+    ):
+        if field == "zip":
+            if "zip" in values:
+                record.zip_code = str(values["zip"])
+        elif hasattr(record, field) and field in values:
+            setattr(record, field, values[field])
+    if "zip_code" in values:
+        record.zip_code = str(values["zip_code"])
+
+
+def _lineage(
+    db,
+    record: ProspectRecord,
+    step: str,
+    before: dict,
+    after: dict,
+    *,
+    status: str = "PASSED",
+    reason: str | None = None,
+) -> None:
+    db.add(
+        RecordLineage(
+            record_id=record.id,
+            run_id=record.run_id,
+            step_name=step,
+            status=status,
+            reason_code=reason,
+            reason_codes_json=[reason] if reason else [],
+            before_snapshot_json=before,
+            after_snapshot_json=after,
+        )
+    )
+
+
+def _run_selection(db, run: Run, campaign: Campaign, ruleset: RulesetVersion) -> dict:
+    records = _passed_records(db, run.id)
+    config = ruleset.scoring_config_json or {}
+    preferred_states = {str(value).upper() for value in config.get("preferred_states", [])}
+    base_score = float(config.get("base_score", 0))
+    state_boost = float(config.get("state_boost", 0))
+    for record in records:
+        score = base_score + (
+            state_boost if (record.state or "").upper() in preferred_states else 0
+        )
+        record.propensity_score = score
+    ranked = sorted(records, key=lambda item: (item.propensity_score or 0, item.id), reverse=True)
+    for index, record in enumerate(ranked):
+        record.decile = min((index * 10 // max(len(ranked), 1)) + 1, 10)
+        record.status = "MAILED" if index < campaign.max_mail_quantity else "OVER_CAP"
+        record.final_step = "SELECTION"
+        _lineage(
+            db,
+            record,
+            "SELECTION",
+            {"status": "PASSED"},
+            {
+                "status": record.status,
+                "propensity_score": record.propensity_score,
+                "decile": record.decile,
+            },
+        )
+    return {
+        "in_count": len(records),
+        "passed_count": min(len(records), campaign.max_mail_quantity),
+        "changed_count": len(records),
+        "rejected_count": max(0, len(records) - campaign.max_mail_quantity),
+    }
+
+
+def _write_outputs(db, run: Run) -> dict:
+    records = (
+        db.query(ProspectRecord)
+        .filter(ProspectRecord.run_id == run.id)
+        .order_by(ProspectRecord.raw_row_num)
+        .all()
+    )
+    rows = [
+        {
+            "record_id": record.id,
+            "status": record.status,
+            "first_name": record.first_name,
+            "last_name": record.last_name,
+            "address_1": record.address_1,
+            "city": record.city,
+            "state": record.state,
+            "zip": record.zip_code,
+            "reason_code": record.reason_code,
+            "match_key": record.match_key,
+            "propensity_score": record.propensity_score,
+            "decile": record.decile,
+        }
+        for record in records
+    ]
+    mail = pl.DataFrame([row for row in rows if row["status"] == "MAILED"]).write_csv()
+    rejects = pl.DataFrame([row for row in rows if row["status"] != "MAILED"]).write_csv()
+    run.mail_file_uri = storage_client.put_bytes(f"runs/{run.id}/mail.csv", mail.encode())
+    run.rejects_file_uri = storage_client.put_bytes(f"runs/{run.id}/rejects.csv", rejects.encode())
+    return {
+        "in_count": len(rows),
+        "passed_count": len([row for row in rows if row["status"] == "MAILED"]),
+        "changed_count": 0,
+        "rejected_count": len([row for row in rows if row["status"] != "MAILED"]),
+    }
+
+
+def execute_pipeline(run_id: str) -> dict:
+    db = SessionLocal()
+    try:
+        run = db.query(Run).filter(Run.id == run_id).first()
+        if run is None:
+            return {"run_id": run_id, "status": "MISSING"}
+        if run.status in {"COMPLETED", "REJECTED_BY_USER", "REJECTED_INTAKE"}:
+            return {"run_id": run.id, "status": run.status}
+        ruleset = (
+            db.query(RulesetVersion).filter(RulesetVersion.id == run.ruleset_version_id).first()
+        )
+        campaign = db.query(Campaign).filter(Campaign.id == run.campaign_id).first()
+        layout = (
+            db.query(PartnerLayout)
+            .filter(PartnerLayout.partner_id == run.partner_id, PartnerLayout.is_active.is_(True))
+            .order_by(PartnerLayout.version.desc())
+            .first()
+        )
+        if not ruleset or not campaign:
+            raise ValueError("Run configuration is unavailable")
+        run.status = "RUNNING"
+        run.started_at = run.started_at or datetime.now(timezone.utc)
+        run.failure_reason = None
+        db.commit()
+
+        if not _is_checkpointed(db, run.id, "INTAKE"):
+            started = time.monotonic()
+            rows = _load_input(run, layout)
+            _checkpoint(
+                db,
+                run,
+                "INTAKE",
+                counts={
+                    "in_count": len(rows),
+                    "passed_count": len(rows),
+                    "changed_count": 0,
+                    "rejected_count": 0,
+                },
+                started=started,
+            )
+            db.commit()
+        if run.status == "NEEDS_REVIEW":
+            return {"run_id": run.id, "status": run.status, "current_step": run.current_step}
+        if not _is_checkpointed(db, run.id, "VALIDATION"):
+            started = time.monotonic()
+            rows = _load_input(run, layout)
+            results = validate_records(rows, ruleset.validation_rules_json or {})
+            [
+                persist_validation_result(
+                    db,
+                    run_id=run.id,
+                    partner_id=run.partner_id,
+                    raw_row_num=index + 1,
+                    record=row,
+                    result=result,
+                )
+                for index, (row, result) in enumerate(zip(rows, results))
+            ]
+            _checkpoint(
+                db,
+                run,
+                "VALIDATION",
+                counts={
+                    "in_count": len(results),
+                    "passed_count": sum(result.passed for result in results),
+                    "changed_count": 0,
+                    "rejected_count": sum(not result.passed for result in results),
+                },
+                started=started,
+            )
+            db.commit()
+        if run.status == "NEEDS_REVIEW":
+            return {"run_id": run.id, "status": run.status, "current_step": run.current_step}
+        if not _is_checkpointed(db, run.id, "HYGIENE"):
+            started = time.monotonic()
+            records = _passed_records(db, run.id)
+            results = standardize_records(
+                [_record_dict(record) for record in records], ruleset.hygiene_rules_json or {}
+            )
+            changed = 0
+            for record, result in zip(records, results):
+                before = _record_dict(record)
+                _update_record(record, result.standardized_record)
+                changed += bool(result.changed_fields)
+                _lineage(db, record, "HYGIENE", before, result.standardized_record)
+            _checkpoint(
+                db,
+                run,
+                "HYGIENE",
+                counts={
+                    "in_count": len(records),
+                    "passed_count": len(records),
+                    "changed_count": changed,
+                    "rejected_count": 0,
+                },
+                started=started,
+            )
+            db.commit()
+        if run.status == "NEEDS_REVIEW":
+            return {"run_id": run.id, "status": run.status, "current_step": run.current_step}
+        if not _is_checkpointed(db, run.id, "CASS"):
+            started = time.monotonic()
+            records = _passed_records(db, run.id)
+            version_id = int((run.reference_version_ids or {}).get("CASS", 0))
+            reference_version = (
+                db.query(ReferenceVersion).filter(ReferenceVersion.id == version_id).first()
+            )
+            reference = (
+                pl.read_parquet(io.BytesIO(storage_client.get_bytes(reference_version.storage_uri)))
+                if reference_version and reference_version.storage_uri.endswith(".parquet")
+                else pl.read_csv(
+                    io.BytesIO(storage_client.get_bytes(reference_version.storage_uri)),
+                    infer_schema_length=100,
+                )
+                if reference_version
+                else pl.DataFrame()
+            )
+            results = process_cass_records(
+                [_record_dict(record) for record in records],
+                reference,
+                reference_version_id=version_id,
+            )
+            rejected = 0
+            changed = 0
+            for record, result in zip(records, results):
+                before = _record_dict(record)
+                _update_record(record, result.processed_record)
+                changed += result.changed
+                if result.dpv_status == "NOT_DELIVERABLE":
+                    record.status = "FAILED_CASS"
+                    record.final_step = "CASS"
+                    record.reason_code = result.reason_code
+                    record.reason_codes_json = [result.reason_code] if result.reason_code else []
+                    rejected += 1
+                _lineage(
+                    db,
+                    record,
+                    "CASS",
+                    before,
+                    result.processed_record,
+                    status=record.status,
+                    reason=result.reason_code,
+                )
+            _checkpoint(
+                db,
+                run,
+                "CASS",
+                counts={
+                    "in_count": len(records),
+                    "passed_count": len(records) - rejected,
+                    "changed_count": changed,
+                    "rejected_count": rejected,
+                },
+                started=started,
+            )
+            db.commit()
+        if run.status == "NEEDS_REVIEW":
+            return {"run_id": run.id, "status": run.status, "current_step": run.current_step}
+        if not _is_checkpointed(db, run.id, "NCOA"):
+            started = time.monotonic()
+            records = _passed_records(db, run.id)
+            version_id = int((run.reference_version_ids or {}).get("NCOA", 0))
+            reference_version = (
+                db.query(ReferenceVersion).filter(ReferenceVersion.id == version_id).first()
+            )
+            reference = (
+                pl.read_parquet(io.BytesIO(storage_client.get_bytes(reference_version.storage_uri)))
+                if reference_version and reference_version.storage_uri.endswith(".parquet")
+                else pl.read_csv(
+                    io.BytesIO(storage_client.get_bytes(reference_version.storage_uri)),
+                    infer_schema_length=100,
+                )
+                if reference_version
+                else pl.DataFrame()
+            )
+            results = process_ncoa_records(
+                [_record_dict(record) for record in records],
+                reference,
+                reference_version_id=version_id,
+            )
+            changed = 0
+            for record, result in zip(records, results):
+                before = _record_dict(record)
+                _update_record(record, result.processed_record)
+                changed += result.changed
+                _lineage(
+                    db, record, "NCOA", before, result.processed_record, reason=result.reason_code
+                )
+            _checkpoint(
+                db,
+                run,
+                "NCOA",
+                counts={
+                    "in_count": len(records),
+                    "passed_count": len(records),
+                    "changed_count": changed,
+                    "rejected_count": 0,
+                },
+                started=started,
+            )
+            db.commit()
+        if run.status == "NEEDS_REVIEW":
+            return {"run_id": run.id, "status": run.status, "current_step": run.current_step}
+        if not _is_checkpointed(db, run.id, "MATCH_KEY"):
+            started = time.monotonic()
+            records = _passed_records(db, run.id)
+            changed = 0
+            for record in records:
+                result = generate_match_key(
+                    _record_dict(record), ruleset.match_key_config_json or {}
+                )
+                before = record.match_key
+                record.match_key = result.match_key
+                changed += before != result.match_key
+                _lineage(
+                    db, record, "MATCH_KEY", {"match_key": before}, {"match_key": result.match_key}
+                )
+            _checkpoint(
+                db,
+                run,
+                "MATCH_KEY",
+                counts={
+                    "in_count": len(records),
+                    "passed_count": len(records),
+                    "changed_count": changed,
+                    "rejected_count": 0,
+                },
+                started=started,
+            )
+            db.commit()
+        if run.status == "NEEDS_REVIEW":
+            return {"run_id": run.id, "status": run.status, "current_step": run.current_step}
+        if not _is_checkpointed(db, run.id, "DEDUPLICATION"):
+            started = time.monotonic()
+            summary = deduplicate_run(
+                db, run_id=run.id, match_key_config=ruleset.match_key_config_json or {}
+            )
+            _checkpoint(
+                db,
+                run,
+                "DEDUPLICATION",
+                counts={
+                    "in_count": summary.in_count,
+                    "passed_count": summary.survivor_count,
+                    "changed_count": 0,
+                    "rejected_count": summary.duplicate_count,
+                },
+                started=started,
+            )
+            db.commit()
+        if run.status == "NEEDS_REVIEW":
+            return {"run_id": run.id, "status": run.status, "current_step": run.current_step}
+        if not _is_checkpointed(db, run.id, "SUPPRESSION"):
+            started = time.monotonic()
+            summary = suppress_run(db, run_id=run.id, partner_id=run.partner_id)
+            _checkpoint(
+                db,
+                run,
+                "SUPPRESSION",
+                counts={
+                    "in_count": summary.in_count,
+                    "passed_count": summary.passed_count,
+                    "changed_count": 0,
+                    "rejected_count": summary.suppressed_count,
+                },
+                started=started,
+            )
+            db.commit()
+        if run.status == "NEEDS_REVIEW":
+            return {"run_id": run.id, "status": run.status, "current_step": run.current_step}
+        if not _is_checkpointed(db, run.id, "SELECTION"):
+            started = time.monotonic()
+            counts = _run_selection(db, run, campaign, ruleset)
+            _checkpoint(db, run, "SELECTION", counts=counts, started=started)
+            db.commit()
+        if run.status == "NEEDS_REVIEW":
+            return {"run_id": run.id, "status": run.status, "current_step": run.current_step}
+        if not _is_checkpointed(db, run.id, "OUTPUT"):
+            started = time.monotonic()
+            counts = _write_outputs(db, run)
+            _checkpoint(db, run, "OUTPUT", counts=counts, started=started)
+            run.status = "COMPLETED"
+            run.completed_at = datetime.now(timezone.utc)
+            db.commit()
+        return {"run_id": run.id, "status": run.status, "current_step": run.current_step}
+    except Exception as exc:
+        db.rollback()
+        run = db.query(Run).filter(Run.id == run_id).first()
+        if run:
+            run.status = "FAILED"
+            run.failure_reason = str(exc)[:2000]
+            db.commit()
+        raise
+    finally:
+        db.close()

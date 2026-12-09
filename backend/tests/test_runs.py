@@ -27,7 +27,6 @@ def test_data_ops_upload_archives_raw_file_and_creates_run() -> None:
         headers = _login(client, "ops@marketflow.local")
         partner, mapping = _partner_with_complete_layout(client, headers)
         campaign = partner["campaigns"][0]
-        source_by_standard = {standard: source for source, standard in mapping.items()}
         columns = list(mapping.keys())
         values = {"first_name": "Ava", "last_name": "Stone", "address_1": "1 Main St", "city": "Chicago", "state": "IL", "zip": "60601"}
         content = (",".join(columns) + "\n" + ",".join(values.get(mapping[column], "") for column in columns) + "\n").encode()
@@ -40,7 +39,7 @@ def test_data_ops_upload_archives_raw_file_and_creates_run() -> None:
             files={"file": (filename, content, "text/csv")},
         )
 
-        assert response.status_code == 201, response.text
+        assert response.status_code == 202, response.text
         run = response.json()
         assert run["status"] == "QUEUED"
         assert run["raw_file_name"] == filename
@@ -57,7 +56,7 @@ def test_empty_file_is_archived_as_rejected_intake() -> None:
             data={"partner_id": "1", "campaign_id": "1", "received_date": "2026-12-09"},
             files={"file": ("empty.csv", b"", "text/csv")},
         )
-        assert response.status_code == 201, response.text
+        assert response.status_code == 202, response.text
         assert response.json()["status"] == "REJECTED_INTAKE"
         assert response.json()["intake_rejection_reason"] == "Uploaded file is empty"
 
@@ -75,7 +74,7 @@ def test_missing_mapped_column_is_rejected_with_exact_reason() -> None:
             data={"partner_id": str(partner["id"]), "campaign_id": str(partner["campaigns"][0]["id"]), "received_date": "2026-12-09"},
             files={"file": ("missing-column.csv", content, "text/csv")},
         )
-        assert response.status_code == 201, response.text
+        assert response.status_code == 202, response.text
         assert response.json()["status"] == "REJECTED_INTAKE"
         assert response.json()["intake_rejection_reason"] == f"Missing mandatory column: {zip_source}"
 
@@ -89,7 +88,7 @@ def test_corrupt_xlsx_is_rejected_as_unreadable() -> None:
             data={"partner_id": "1", "campaign_id": "1", "received_date": "2026-12-09"},
             files={"file": ("corrupt.xlsx", b"not-an-xlsx-workbook", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
         )
-        assert response.status_code == 201, response.text
+        assert response.status_code == 202, response.text
         assert response.json()["status"] == "REJECTED_INTAKE"
         assert response.json()["intake_rejection_reason"] == "File is corrupt or unreadable"
 

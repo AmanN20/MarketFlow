@@ -21,6 +21,7 @@ from app.services.deduplication import deduplicate_run
 from app.services.suppression import suppress_run
 from app.services.tolerance import evaluate_run_tolerances, serialize_tolerance_result
 from app.services.storage import storage_client
+from app.worker.celery_app import process_pipeline
 
 router = APIRouter(prefix="/api/v1/runs", tags=["Pipeline Runs"])
 
@@ -106,6 +107,7 @@ def _serialize_run(run: Run) -> dict:
         "ruleset_version_id": run.ruleset_version_id,
         "reference_version_ids": run.reference_version_ids or {},
         "intake_rejection_reason": run.intake_rejection_reason,
+        "failure_reason": run.failure_reason,
         "created_at": run.created_at.isoformat() if run.created_at else None,
     }
 
@@ -136,7 +138,7 @@ def _serialize_run_metric(metric) -> dict:
     }
 
 
-@router.post("/upload", status_code=status.HTTP_201_CREATED)
+@router.post("/upload", status_code=status.HTTP_202_ACCEPTED)
 async def upload_partner_file(
     file: UploadFile = File(...),
     partner_id: int = Form(...),
@@ -205,7 +207,28 @@ async def upload_partner_file(
         new_value={"partner_id": partner_id, "campaign_id": campaign_id, "file_name": original_name, "checksum_sha256": checksum, "status": run.status, "rejection_reason": rejection_reason},
     )
     db.commit()
+    if not rejection_reason:
+        process_pipeline.delay(run.id)
     return _serialize_run(run)
+
+
+@router.post("/{run_id}/retry", status_code=status.HTTP_202_ACCEPTED)
+def retry_run(
+    run_id: str,
+    user: User = Depends(require_roles("ADMIN", "DATA_OPS")),
+    db: Session = Depends(get_db),
+) -> dict:
+    run = db.query(Run).filter(Run.id == run_id).first()
+    if run is None:
+        raise HTTPException(status_code=404, detail="Run not found")
+    enforce_partner_scope(user, run.partner_id)
+    if run.status != "FAILED":
+        raise HTTPException(status_code=409, detail="Only failed runs can be retried")
+    run.status = "QUEUED"
+    run.failure_reason = None
+    db.commit()
+    process_pipeline.delay(run.id)
+    return {"run_id": run.id, "status": run.status, "current_step": run.current_step, "message": "Run queued from its last incomplete checkpoint"}
 
 
 @router.post("/{run_id}/deduplicate")
@@ -360,6 +383,8 @@ def decide_run_approval(
             run.status = "REJECTED_BY_USER"
     log_audit(db, user_id=admin.id, action="RUN_DECISION_APPROVED" if payload.decision == "APPROVE" else "RUN_DECISION_REJECTED", entity_type="APPROVAL_REQUEST", entity_id=request.id, new_value={"run_id": run.id, "request_status": request.status, "requested_decision": requested_decision, "comment": payload.comment})
     db.commit()
+    if payload.decision == "APPROVE" and requested_decision == "APPROVE":
+        process_pipeline.delay(run.id)
     return {"id": request.id, "run_id": run.id, "status": request.status, "run_status": run.status, "checker_id": request.checker_id, "comment": request.comment}
 
 
