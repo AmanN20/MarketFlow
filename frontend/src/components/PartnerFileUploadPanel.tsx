@@ -83,7 +83,8 @@ export default function PartnerFileUploadPanel() {
         <div><button type="submit" disabled={busy} style={primaryButtonStyle}><Upload size={14} /> {busy ? "Uploading..." : "Upload and create run"}</button></div>
       </form>
       {error && <p style={errorStyle}>{error}</p>}
-      {run && <div style={successStyle}><strong>File accepted.</strong><br />Run ID: <code>{run.run_id}</code><br />Status: {run.status}<br />SHA-256: <code>{run.raw_checksum_sha256}</code></div>}
+      {run && run.status === "REJECTED_INTAKE" && <div style={rejectedStyle}><strong>File rejected at intake.</strong><br />Reason: {run.intake_rejection_reason}<br />Run ID: <code>{run.run_id}</code></div>}
+      {run && run.status !== "REJECTED_INTAKE" && <div style={successStyle}><strong>File accepted.</strong><br />Run ID: <code>{run.run_id}</code><br />Status: {run.status}<br />SHA-256: <code>{run.raw_checksum_sha256}</code></div>}
     </section>
   );
 }
@@ -100,4 +101,5 @@ const inputStyle: React.CSSProperties = { width: "100%", boxSizing: "border-box"
 const buttonBase = { display: "inline-flex", alignItems: "center", gap: 6, borderRadius: 5, padding: "7px 11px", fontSize: 12, fontWeight: 600, cursor: "pointer" };
 const primaryButtonStyle: React.CSSProperties = { ...buttonBase, border: "1px solid #162623", background: "#162623", color: "#F6F4E8" };
 const errorStyle: React.CSSProperties = { margin: "14px 0 0", color: "#A33A3A", background: "#FFF1F1", padding: 10, borderRadius: 5, fontSize: 13 };
+const rejectedStyle: React.CSSProperties = { marginTop: 14, color: "#8B2C2C", background: "#FDECEC", border: "1px solid #DC9B9B", padding: 10, borderRadius: 5, fontSize: 13, lineHeight: 1.6 };
 const successStyle: React.CSSProperties = { marginTop: 14, color: "#137333", background: "#E5F7E9", padding: 10, borderRadius: 5, fontSize: 13, lineHeight: 1.6 };
