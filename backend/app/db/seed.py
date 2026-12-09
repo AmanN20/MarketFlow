@@ -16,7 +16,6 @@ from app.db.models import (
     Campaign,
     DeceasedRecord,
     DoNotMailRecord,
-    InactiveBankCustomer,
     Policyholder,
     PriorResponder,
     Partner,
@@ -69,10 +68,12 @@ def ensure_configuration_schema() -> None:
         },
         "prospect_records": {
             "reason_codes_json": "JSON DEFAULT '[]'::json",
+            "last_mailed_date": "VARCHAR(32)",
         },
         "record_lineage": {
             "reason_codes_json": "JSON DEFAULT '[]'::json",
             "match_key": "VARCHAR(64)",
+            "suppression_rule_id": "INTEGER",
         },
     }
     with engine.begin() as connection:

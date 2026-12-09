@@ -2,7 +2,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app.db.models import Campaign, DeceasedRecord, Partner, ProspectRecord, ReferenceVersion, Run, RulesetVersion, RunStepMetric
+from app.db.models import Campaign, DeceasedRecord, Partner, ProspectRecord, ReferenceVersion, Run, RulesetVersion, RunStepMetric, SuppressionRule
 from app.db.session import Base
 from app.services.suppression import find_suppression_reasons, suppress_run
 
@@ -37,6 +37,7 @@ def test_suppression_stage_marks_records_and_is_idempotent() -> None:
         )
         db.add(run)
         db.flush()
+        db.add(SuppressionRule(ruleset_version_id=ruleset.id, product_code="TEST", excluded_states_json=["NY"], contact_frequency_days=30))
         reference = ReferenceVersion(ref_type="DECEASED", storage_uri="reference/deceased.csv", checksum_sha256="d" * 64, status="PUBLISHED", is_active=True)
         db.add(reference)
         db.flush()
@@ -59,7 +60,11 @@ def test_suppression_stage_marks_records_and_is_idempotent() -> None:
             id="mailable-record", run_id=run.id, partner_id=partner.id, raw_row_num=2,
             status="PASSED", final_step="DEDUPLICATION", first_name="John", last_name="Smith", address_1="9 OAK ST", zip_code="60602",
         )
-        db.add_all([suppressed, mailable])
+        configured = ProspectRecord(
+            id="configured-record", run_id=run.id, partner_id=partner.id, raw_row_num=3,
+            status="PASSED", final_step="DEDUPLICATION", first_name="Alex", last_name="West", address_1="7 PINE ST", state="NY", zip_code="60603", last_mailed_date="2026-12-01",
+        )
+        db.add_all([suppressed, mailable, configured])
         db.commit()
 
         reasons = find_suppression_reasons(db, {"first_name": "Jane", "last_name": "Doe", "address_1": "123 MAIN ST", "zip": "60601"})
@@ -67,16 +72,20 @@ def test_suppression_stage_marks_records_and_is_idempotent() -> None:
         summary = suppress_run(db, run_id=run.id, partner_id=partner.id)
         db.commit()
 
-        assert summary.in_count == 2
+        assert summary.in_count == 3
         assert summary.passed_count == 1
-        assert summary.suppressed_count == 1
+        assert summary.suppressed_count == 2
         assert suppressed.status == "SUPPRESSED"
         assert suppressed.reason_code == "SUPP_DECEASED"
         assert mailable.status == "PASSED"
+        assert configured.status == "SUPPRESSED"
+        assert configured.reason_codes_json == ["SUPP_STATE_EXCLUDED", "SUPP_CONTACT_FREQ"]
+        assert summary.reason_breakdown["SUPP_STATE_EXCLUDED"] == 1
+        assert summary.reason_breakdown["SUPP_CONTACT_FREQ"] == 1
         assert db.query(RunStepMetric).filter_by(run_id=run.id, step_name="SUPPRESSION").count() == 1
 
         repeated = suppress_run(db, run_id=run.id, partner_id=partner.id)
-        assert repeated.suppressed_count == 1
+        assert repeated.suppressed_count == 2
         assert db.query(RunStepMetric).filter_by(run_id=run.id, step_name="SUPPRESSION").count() == 1
     finally:
         db.close()

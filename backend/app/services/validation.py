@@ -66,6 +66,7 @@ def persist_validation_result(
         state=_text(record.get("state")) or None,
         zip_code=_text(record.get("zip")) or None,
         dob=_text(record.get("dob")) or None,
+        last_mailed_date=_text(record.get("last_mailed_date")) or None,
     )
     db.add(prospect)
     db.flush()

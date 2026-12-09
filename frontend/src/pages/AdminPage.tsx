@@ -8,6 +8,7 @@ import ConfigurationManagementPanel from "../components/ConfigurationManagementP
 import RulesSandboxPanel from "../components/RulesSandboxPanel";
 import LayoutApprovalPanel from "../components/LayoutApprovalPanel";
 import SuppressionApprovalPanel from "../components/SuppressionApprovalPanel";
+import SuppressionRulesPanel from "../components/SuppressionRulesPanel";
 
 interface PartnerSummary {
   id: number;
@@ -90,7 +91,7 @@ export default function AdminPage() {
           ) : tab === "partners" ? (
             <PartnerManagementPanel partners={partners} onPartnersChanged={refreshPartners} />
           ) : tab === "configuration" ? (
-            <ConfigurationManagementPanel />
+            <div style={{ display: "grid", gap: 20 }}><ConfigurationManagementPanel /><SuppressionRulesPanel /></div>
           ) : tab === "audit" ? (
             <AuditLogPanel currentUserId={user.id} />
           ) : tab === "sandbox" ? (
