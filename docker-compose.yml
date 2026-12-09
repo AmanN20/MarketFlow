@@ -65,6 +65,24 @@ services:
       redis:
         condition: service_healthy
 
+  scheduler:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: marketflow-scheduler
+    command: celery -A app.worker.celery_app beat --loglevel=info
+    env_file:
+      - .env.example
+    volumes:
+      - ./backend:/app
+      - ./storage:/app/storage
+      - ./scripts:/app/scripts
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
   frontend:
     build:
       context: ./frontend

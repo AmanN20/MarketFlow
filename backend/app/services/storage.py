@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+from stat import S_ISREG
+from urllib.parse import urlsplit
 
 import boto3
+import paramiko
 
 from app.core.config import settings
 
@@ -43,6 +46,11 @@ class StorageClient:
         return str(dest)
 
     def get_bytes(self, uri_or_key: str) -> bytes:
+        if uri_or_key.startswith("sftp://"):
+            parsed = urlsplit(uri_or_key)
+            with self._sftp_client(parsed.hostname or "", parsed.port or settings.sftp_port) as sftp:
+                with sftp.open(parsed.path, "rb") as source:
+                    return source.read()
         if uri_or_key.startswith("s3://"):
             _, _, rest = uri_or_key.partition("s3://")
             bucket, _, key = rest.partition("/")
@@ -64,6 +72,44 @@ class StorageClient:
             return tmp_path
         path = Path(uri_or_key)
         return path if path.is_absolute() else (self.local_root / uri_or_key)
+
+    def list_keys(self, prefix: str) -> list[str]:
+        """List objects below a landing prefix for local or S3 storage."""
+        if prefix.startswith("sftp://"):
+            parsed = urlsplit(prefix)
+            directory = parsed.path.rstrip("/")
+            with self._sftp_client(parsed.hostname or "", parsed.port or settings.sftp_port) as sftp:
+                return [
+                    f"sftp://{parsed.hostname}:{parsed.port or settings.sftp_port}{directory}/{entry.filename}"
+                    for entry in sftp.listdir_attr(directory)
+                    if S_ISREG(entry.st_mode)
+                ]
+        clean_prefix = prefix.strip("/")
+        if self.backend == "s3":
+            keys: list[str] = []
+            paginator = self.s3.get_paginator("list_objects_v2")
+            for page in paginator.paginate(Bucket=self.bucket, Prefix=clean_prefix + "/"):
+                keys.extend(item["Key"] for item in page.get("Contents", []))
+            return keys
+
+        root = self.local_root / clean_prefix
+        if not root.exists():
+            return []
+        return [str(path.relative_to(self.local_root)).replace("\\", "/") for path in root.rglob("*") if path.is_file()]
+
+    @staticmethod
+    def _sftp_client(host: str, port: int) -> paramiko.SFTPClient:
+        transport = paramiko.Transport((host, port))
+        if settings.sftp_private_key:
+            key = paramiko.RSAKey.from_private_key_file(settings.sftp_private_key)
+            transport.connect(username=settings.sftp_username, pkey=key)
+        else:
+            transport.connect(username=settings.sftp_username, password=settings.sftp_password)
+        client = paramiko.SFTPClient.from_transport(transport)
+        if client is None:
+            transport.close()
+            raise OSError("Unable to open SFTP client")
+        return client
 
 
 storage_client = StorageClient()

@@ -79,6 +79,12 @@ def ensure_configuration_schema() -> None:
         "run_step_metrics": {
             "metric_name": "VARCHAR(64) DEFAULT 'reject_rate'",
         },
+        "partners": {
+            "landing_prefix": "VARCHAR(255) DEFAULT ''",
+        },
+        "campaigns": {
+            "run_schedule_cron": "VARCHAR(64)",
+        },
     }
     with engine.begin() as connection:
         inspector = inspect(connection)
@@ -187,10 +193,14 @@ def seed_initial_data(db: Session) -> None:
                 name=name,
                 contacts_json={"primary_email": f"ops@{code.lower()}.example.com"},
                 delivery_schedule_cron="0 6 * * 1",
+                landing_prefix=f"landing/{code}",
             )
             db.add(p)
             db.flush()
         partners.append(p)
+
+        if not p.landing_prefix:
+            p.landing_prefix = f"landing/{code}"
 
         if db.query(PartnerLayout).filter(PartnerLayout.partner_id == p.id).count() == 0:
             db.add(PartnerLayout(partner_id=p.id, version=1, file_format=fmt, column_map_json=col_map, is_active=True))
@@ -203,6 +213,7 @@ def seed_initial_data(db: Session) -> None:
                     max_mail_quantity=50000,
                     control_group_pct=5.0,
                     drop_date="2026-12-15",
+                    run_schedule_cron=None,
                 )
             )
 

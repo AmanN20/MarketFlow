@@ -17,6 +17,10 @@ class Settings(BaseSettings):
     local_storage_path: str = "/app/storage"
     s3_bucket_name: str = ""
     aws_region: str = "us-east-1"
+    sftp_username: str = ""
+    sftp_password: str = ""
+    sftp_private_key: str = ""
+    sftp_port: int = 22
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
