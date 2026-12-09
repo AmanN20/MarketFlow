@@ -88,10 +88,8 @@ def ensure_configuration_schema() -> None:
 
 
 def seed_initial_data(db: Session) -> None:
-    if db.query(Partner).count() > 0:
-        return
-
-    logger.info("seeding_initial_database")
+    """Create baseline records by natural key without overwriting user data."""
+    logger.info("ensuring_initial_database")
 
     # 1. Seed 5 Synthetic Partners + Layouts + Default Campaigns
     partner_defs = [
@@ -176,83 +174,91 @@ def seed_initial_data(db: Session) -> None:
 
     partners: list[Partner] = []
     for code, name, fmt, col_map in partner_defs:
-        p = Partner(
-            code=code,
-            name=name,
-            contacts_json={"primary_email": f"ops@{code.lower()}.example.com"},
-            delivery_schedule_cron="0 6 * * 1",
-        )
-        db.add(p)
-        db.flush()
+        p = db.query(Partner).filter(Partner.code == code).first()
+        if p is None:
+            p = Partner(
+                code=code,
+                name=name,
+                contacts_json={"primary_email": f"ops@{code.lower()}.example.com"},
+                delivery_schedule_cron="0 6 * * 1",
+            )
+            db.add(p)
+            db.flush()
         partners.append(p)
 
-        db.add(PartnerLayout(partner_id=p.id, version=1, file_format=fmt, column_map_json=col_map, is_active=True))
-        db.add(
-            Campaign(
-                partner_id=p.id,
-                name=f"{name} Term Life Q4",
-                product_code="TERM_LIFE_2026",
-                max_mail_quantity=50000,
-                control_group_pct=5.0,
-                drop_date="2026-12-15",
+        if db.query(PartnerLayout).filter(PartnerLayout.partner_id == p.id).count() == 0:
+            db.add(PartnerLayout(partner_id=p.id, version=1, file_format=fmt, column_map_json=col_map, is_active=True))
+        if db.query(Campaign).filter(Campaign.partner_id == p.id, Campaign.name == f"{name} Term Life Q4").first() is None:
+            db.add(
+                Campaign(
+                    partner_id=p.id,
+                    name=f"{name} Term Life Q4",
+                    product_code="TERM_LIFE_2026",
+                    max_mail_quantity=50000,
+                    control_group_pct=5.0,
+                    drop_date="2026-12-15",
+                )
             )
-        )
 
     # 2. Seed 4 RBAC Users (Partner-isolated Analyst scoped to Partner 1)
     default_pw = hash_password("MarketFlow!2026")
-    users = [
-        User(email="admin@marketflow.local", full_name="System Admin", password_hash=default_pw, role="ADMIN", partner_id=None),
-        User(email="ops@marketflow.local", full_name="Data Ops Lead", password_hash=default_pw, role="DATA_OPS", partner_id=None),
-        User(email="analyst@marketflow.local", full_name="Priya Analyst", password_hash=default_pw, role="ANALYST", partner_id=partners[0].id),
-        User(email="viewer@marketflow.local", full_name="Audit ReadOnly", password_hash=default_pw, role="READ_ONLY", partner_id=partners[0].id),
+    user_defs = [
+        ("admin@marketflow.local", "System Admin", "ADMIN", None),
+        ("ops@marketflow.local", "Data Ops Lead", "DATA_OPS", None),
+        ("analyst@marketflow.local", "Priya Analyst", "ANALYST", partners[0].id),
+        ("viewer@marketflow.local", "Audit ReadOnly", "READ_ONLY", partners[0].id),
     ]
-    db.add_all(users)
-    db.flush()
-    db.add(UserPartnerAccess(user_id=users[2].id, partner_id=partners[0].id))
-    db.add(UserPartnerAccess(user_id=users[3].id, partner_id=partners[0].id))
+    users: list[User] = []
+    for email, full_name, role, partner_id in user_defs:
+        user = db.query(User).filter(User.email == email).first()
+        if user is None:
+            user = User(email=email, full_name=full_name, password_hash=default_pw, role=role, partner_id=partner_id)
+            db.add(user)
+            db.flush()
+        users.append(user)
+        if partner_id is not None and db.query(UserPartnerAccess).filter(UserPartnerAccess.user_id == user.id, UserPartnerAccess.partner_id == partner_id).first() is None:
+            db.add(UserPartnerAccess(user_id=user.id, partner_id=partner_id))
 
     # 3. Seed Version 1 Ruleset (Config-driven, never hard-coded)
-    ruleset = RulesetVersion(
-        version_number=1,
-        validation_rules_json={
-            "required_fields": ["first_name", "last_name", "address_1", "city", "state", "zip"],
-            "min_age": 18,
-            "max_age": 95,
-            "junk_values": ["TEST", "N/A", "NA", "UNKNOWN", "NONE", "99999"],
-        },
-        hygiene_rules_json={
-            "street_abbreviations": {"STREET": "ST", "AVENUE": "AVE", "ROAD": "RD", "BOULEVARD": "BLVD", "DRIVE": "DR", "LANE": "LN"},
-            "directionals": {"NORTH": "N", "SOUTH": "S", "EAST": "E", "WEST": "W"},
-            "unit_designators": {"APARTMENT": "APT", "SUITE": "STE", "UNIT": "UNIT", "#": "APT"},
-        },
-        match_key_config_json={"fields": ["last_name", "address_1", "zip5"], "level": "INDIVIDUAL"},
-        scoring_config_json={"base_score": 50, "preferred_states": ["IL", "OH", "MI", "WI"], "state_boost": 20},
-        is_active=True,
-        status="PUBLISHED",
-        created_by=users[0].id,
-        approved_by=users[1].id,
-    )
-    db.add(ruleset)
-    db.flush()
+    ruleset = db.query(RulesetVersion).filter(RulesetVersion.version_number == 1).first()
+    if ruleset is None:
+        ruleset = RulesetVersion(
+            version_number=1,
+            validation_rules_json={
+                "required_fields": ["first_name", "last_name", "address_1", "city", "state", "zip"],
+                "min_age": 18,
+                "max_age": 95,
+                "junk_values": ["TEST", "N/A", "NA", "UNKNOWN", "NONE", "99999"],
+            },
+            hygiene_rules_json={
+                "street_abbreviations": {"STREET": "ST", "AVENUE": "AVE", "ROAD": "RD", "BOULEVARD": "BLVD", "DRIVE": "DR", "LANE": "LN"},
+                "directionals": {"NORTH": "N", "SOUTH": "S", "EAST": "E", "WEST": "W"},
+                "unit_designators": {"APARTMENT": "APT", "SUITE": "STE", "UNIT": "UNIT", "#": "APT"},
+            },
+            match_key_config_json={"fields": ["last_name", "address_1", "zip5"], "level": "INDIVIDUAL"},
+            scoring_config_json={"base_score": 50, "preferred_states": ["IL", "OH", "MI", "WI"], "state_boost": 20},
+            is_active=True,
+            status="PUBLISHED",
+            created_by=users[0].id,
+            approved_by=users[1].id,
+        )
+        db.add(ruleset)
+        db.flush()
 
     # 4. Seed Default Tolerance Rules
-    tolerances = [
-        ToleranceRule(ruleset_version_id=ruleset.id, partner_id=None, step_name="VALIDATION", metric_name="reject_rate", warn_threshold_pct=5.0, stop_threshold_pct=10.0),
-        ToleranceRule(ruleset_version_id=ruleset.id, partner_id=None, step_name="CASS", metric_name="reject_rate", warn_threshold_pct=5.0, stop_threshold_pct=8.0),
-        ToleranceRule(ruleset_version_id=ruleset.id, partner_id=None, step_name="DEDUPLICATION", metric_name="reject_rate", warn_threshold_pct=5.0, stop_threshold_pct=15.0),
-        ToleranceRule(ruleset_version_id=ruleset.id, partner_id=None, step_name="SUPPRESSION", metric_name="reject_rate", warn_threshold_pct=10.0, stop_threshold_pct=25.0),
+    tolerance_defs = [
+        ("VALIDATION", 5.0, 10.0),
+        ("CASS", 5.0, 8.0),
+        ("DEDUPLICATION", 5.0, 15.0),
+        ("SUPPRESSION", 10.0, 25.0),
     ]
-    db.add_all(tolerances)
+    for step_name, warn, stop in tolerance_defs:
+        if db.query(ToleranceRule).filter(ToleranceRule.ruleset_version_id == ruleset.id, ToleranceRule.partner_id.is_(None), ToleranceRule.step_name == step_name, ToleranceRule.metric_name == "reject_rate").first() is None:
+            db.add(ToleranceRule(ruleset_version_id=ruleset.id, partner_id=None, step_name=step_name, metric_name="reject_rate", warn_threshold_pct=warn, stop_threshold_pct=stop))
 
     # 5. Seed Regulatory / Frequency Suppression Rules
-    db.add(
-        SuppressionRule(
-            ruleset_version_id=ruleset.id,
-            product_code="TERM_LIFE_2026",
-            excluded_states_json=["NY", "CA"],
-            contact_frequency_days=30,
-        )
-    )
+    if db.query(SuppressionRule).filter(SuppressionRule.ruleset_version_id == ruleset.id, SuppressionRule.product_code == "TERM_LIFE_2026").first() is None:
+        db.add(SuppressionRule(ruleset_version_id=ruleset.id, product_code="TERM_LIFE_2026", excluded_states_json=["NY", "CA"], contact_frequency_days=30))
 
     # 6. Register Synthetic Reference Files if present in storage/reference
     ref_dir = Path(settings.local_storage_path) / "reference"
@@ -264,21 +270,11 @@ def seed_initial_data(db: Session) -> None:
     for ref_type, path in ref_files:
         if path.exists():
             checksum = hashlib.sha256(path.read_bytes()).hexdigest()
-            db.add(
-                ReferenceVersion(
-                    ref_type=ref_type,
-                    version_number=1,
-                    storage_uri=str(path),
-                    checksum_sha256=checksum,
-                    record_count=0,
-                    original_file_name=path.name,
-                    status="PUBLISHED",
-                    is_active=True,
-                )
-            )
+            if db.query(ReferenceVersion).filter(ReferenceVersion.ref_type == ref_type, ReferenceVersion.version_number == 1).first() is None:
+                db.add(ReferenceVersion(ref_type=ref_type, version_number=1, storage_uri=str(path), checksum_sha256=checksum, record_count=0, original_file_name=path.name, status="PUBLISHED", is_active=True))
 
     db.commit()
-    logger.info("initial_database_seeded", partners=len(partners), users=len(users))
+    logger.info("initial_database_verified", partners=len(partners), users=len(users))
 
 
 def seed_named_exclusion_data(db: Session) -> None:
