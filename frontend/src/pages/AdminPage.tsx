@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
+import { Building2, Users } from "lucide-react";
 import RoleLayout from "../components/RoleLayout";
+import UserManagementPanel from "../components/UserManagementPanel";
 
 interface PartnerSummary {
   id: number;
@@ -10,6 +12,7 @@ interface PartnerSummary {
 
 export default function AdminPage() {
   const [partners, setPartners] = useState<PartnerSummary[]>([]);
+  const [tab, setTab] = useState<"users" | "partners">("users");
 
   useEffect(() => {
     const token = localStorage.getItem("mf_token");
@@ -24,52 +27,78 @@ export default function AdminPage() {
     <RoleLayout
       expectedRole="ADMIN"
       title="Platform Administration"
-      subtitle="Users, partner onboarding, rulesets, tolerances & Maker-Checker approvals"
+      subtitle="Users, partner access control, onboarding, rulesets & Maker-Checker approvals"
       accentColor="#DC9B9B"
     >
-      {() => (
+      {(user) => (
         <div style={{ display: "grid", gap: 20 }}>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 14 }}>
-            <StatCard label="Onboarded Partners" value={String(partners.length)} note="Active schedules & layouts" />
-            <StatCard label="Maker-Checker Queue" value="0 Pending" note="Self-approval blocked" />
-            <StatCard label="Active Ruleset" value="v1" note="Config-driven tolerances" />
+          {/* Admin Section Tabs */}
+          <div style={{ display: "flex", gap: 8, borderBottom: "1px solid #D5DDD6", paddingBottom: 10 }}>
+            <button
+              type="button"
+              onClick={() => setTab("users")}
+              style={tabBtnStyle(tab === "users")}
+            >
+              <Users size={15} /> User Management &amp; Access Control
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab("partners")}
+              style={tabBtnStyle(tab === "partners")}
+            >
+              <Building2 size={15} /> Partners ({partners.length})
+            </button>
           </div>
 
-          <section style={panelStyle}>
-            <h2 style={h2Style}>Onboarded Partners</h2>
-            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
-              <thead>
-                <tr style={{ background: "#E5EEE4", textAlign: "left" }}>
-                  <th style={thStyle}>Code</th>
-                  <th style={thStyle}>Partner Name</th>
-                  <th style={thStyle}>Schedule (Cron)</th>
-                </tr>
-              </thead>
-              <tbody>
-                {partners.map((p) => (
-                  <tr key={p.id} style={{ borderTop: "1px solid #E2E8F0" }}>
-                    <td style={tdStyle}><code>{p.code}</code></td>
-                    <td style={tdStyle}>{p.name}</td>
-                    <td style={tdStyle}><code>{p.delivery_schedule_cron}</code></td>
+          {tab === "users" ? (
+            <UserManagementPanel currentUser={user} partners={partners} />
+          ) : (
+            <section style={panelStyle}>
+              <h2 style={h2Style}>Onboarded Partners</h2>
+              <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
+                <thead>
+                  <tr style={{ background: "#E5EEE4", textAlign: "left" }}>
+                    <th style={thStyle}>Code</th>
+                    <th style={thStyle}>Partner Name</th>
+                    <th style={thStyle}>Schedule (Cron)</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </section>
+                </thead>
+                <tbody>
+                  {partners.map((p) => (
+                    <tr key={p.id} style={{ borderTop: "1px solid #E2E8F0" }}>
+                      <td style={tdStyle}>
+                        <code>{p.code}</code>
+                      </td>
+                      <td style={tdStyle}>{p.name}</td>
+                      <td style={tdStyle}>
+                        <code>{p.delivery_schedule_cron}</code>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </section>
+          )}
         </div>
       )}
     </RoleLayout>
   );
 }
 
-function StatCard({ label, value, note }: { label: string; value: string; note: string }) {
-  return (
-    <div style={panelStyle}>
-      <div style={{ fontSize: 12, color: "#64748B", fontWeight: 600 }}>{label}</div>
-      <div style={{ fontSize: 24, fontWeight: 700, color: "#0F172A", margin: "6px 0 4px" }}>{value}</div>
-      <div style={{ fontSize: 12, color: "#475569" }}>{note}</div>
-    </div>
-  );
+function tabBtnStyle(active: boolean): React.CSSProperties {
+  return {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: 6,
+    padding: "8px 14px",
+    borderRadius: 6,
+    border: active ? "1px solid #162623" : "1px solid #D5DDD6",
+    background: active ? "#C0E1D2" : "#FFFFFF",
+    color: "#0F172A",
+    fontSize: 13,
+    fontWeight: 600,
+    cursor: "pointer",
+  };
 }
 
 const panelStyle: React.CSSProperties = {
