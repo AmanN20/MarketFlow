@@ -72,6 +72,7 @@ def ensure_configuration_schema() -> None:
         },
         "record_lineage": {
             "reason_codes_json": "JSON DEFAULT '[]'::json",
+            "match_key": "VARCHAR(64)",
         },
     }
     with engine.begin() as connection:
