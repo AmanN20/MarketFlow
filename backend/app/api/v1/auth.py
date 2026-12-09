@@ -9,7 +9,7 @@ from app.core.security import (
     hash_password,
     verify_password,
 )
-from app.db.models import Partner, User
+from app.db.models import Partner, User, UserPartnerAccess
 from app.db.session import get_db
 from app.services.audit import log_audit
 
@@ -36,6 +36,7 @@ class UserResponse(BaseModel):
     full_name: str
     role: str
     partner_id: int | None
+    partner_ids: list[int] = []
 
 
 class TokenResponse(BaseModel):
@@ -80,6 +81,9 @@ def register(payload: RegisterRequest, db: Session = Depends(get_db)) -> TokenRe
     )
     db.add(user)
     db.flush()
+    if partner_id is not None:
+        db.add(UserPartnerAccess(user_id=user.id, partner_id=partner_id))
+        db.flush()
     log_audit(
         db,
         user_id=user.id,
@@ -98,16 +102,23 @@ def register(payload: RegisterRequest, db: Session = Depends(get_db)) -> TokenRe
             full_name=user.full_name,
             role=user.role,
             partner_id=user.partner_id,
+            partner_ids=user.partner_ids,
         ),
     )
 
 
 @router.post("/login", response_model=TokenResponse)
 def login(payload: LoginRequest, db: Session = Depends(get_db)) -> TokenResponse:
-    """Authenticate user and enforce optional role-portal check."""
-    user = db.query(User).filter(User.email == payload.email, User.is_active.is_(True)).first()
+    """Authenticate user and enforce active status + optional role-portal check."""
+    user = db.query(User).filter(User.email == payload.email).first()
     if user is None or not verify_password(payload.password, user.password_hash):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
+
+    if not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="User account is deactivated. Contact an Admin.",
+        )
 
     if payload.expected_role and user.role != payload.expected_role.upper():
         raise HTTPException(
@@ -125,6 +136,7 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)) -> TokenResponse
             full_name=user.full_name,
             role=user.role,
             partner_id=user.partner_id,
+            partner_ids=user.partner_ids,
         ),
     )
 
@@ -138,4 +150,5 @@ def me(current_user: User = Depends(get_current_user)) -> UserResponse:
         full_name=current_user.full_name,
         role=current_user.role,
         partner_id=current_user.partner_id,
+        partner_ids=current_user.partner_ids,
     )

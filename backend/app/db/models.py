@@ -46,6 +46,29 @@ class User(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
+    partner_accesses: Mapped[list["UserPartnerAccess"]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
+
+    @property
+    def partner_ids(self) -> list[int]:
+        ids = sorted({pa.partner_id for pa in self.partner_accesses})
+        if not ids and self.partner_id is not None:
+            return [self.partner_id]
+        return ids
+
+
+class UserPartnerAccess(Base):
+    __tablename__ = "user_partner_access"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    partner_id: Mapped[int] = mapped_column(ForeignKey("partners.id", ondelete="CASCADE"), nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    user: Mapped["User"] = relationship(back_populates="partner_accesses")
+
 
 class PartnerLayout(Base):
     __tablename__ = "partner_layouts"
