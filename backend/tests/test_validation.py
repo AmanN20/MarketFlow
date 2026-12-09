@@ -1,6 +1,6 @@
 from datetime import date
 
-from app.services.validation import validate_record, validate_records
+from app.services.validation import validate_record, validate_records, validation_storage_payload
 
 
 def test_valid_record_passes_with_configured_rules() -> None:
@@ -46,3 +46,15 @@ def test_batch_validation_continues_after_failed_record() -> None:
         {},
     )
     assert [result.status for result in results] == ["PASSED", "FAILED_VALIDATION"]
+
+
+def test_storage_payload_preserves_all_reason_codes_for_lineage() -> None:
+    result = validate_record(
+        {"first_name": "TEST", "last_name": "", "address_1": "1 Main St", "city": "Chicago", "state": "ZZ", "zip": "123"},
+        {"junk_values": ["TEST"]},
+    )
+    payload = validation_storage_payload({}, result)
+    assert payload["status"] == "FAILED_VALIDATION"
+    assert payload["reason_code"] == "VAL_JUNK_VALUE"
+    assert payload["reason_codes_json"] == ["VAL_JUNK_VALUE", "VAL_MISSING_FIELD", "VAL_INVALID_ZIP", "VAL_INVALID_STATE"]
+    assert payload["after_snapshot_json"]["reason_codes"] == payload["reason_codes_json"]

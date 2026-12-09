@@ -67,6 +67,12 @@ def ensure_configuration_schema() -> None:
             "reference_version_ids": "JSON DEFAULT '{}'::json",
             "intake_rejection_reason": "TEXT",
         },
+        "prospect_records": {
+            "reason_codes_json": "JSON DEFAULT '[]'::json",
+        },
+        "record_lineage": {
+            "reason_codes_json": "JSON DEFAULT '[]'::json",
+        },
     }
     with engine.begin() as connection:
         inspector = inspect(connection)
