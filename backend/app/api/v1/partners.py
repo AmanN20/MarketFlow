@@ -1,9 +1,11 @@
+from datetime import datetime, timezone
+
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 
 from app.core.security import enforce_partner_scope, get_accessible_partner_ids, get_current_user, require_roles
-from app.db.models import Campaign, Partner, PartnerLayout, RulesetVersion, ToleranceRule, User
+from app.db.models import ApprovalRequest, Campaign, Partner, PartnerLayout, RulesetVersion, ToleranceRule, User
 from app.db.session import get_db
 from app.services.audit import log_audit
 
@@ -64,6 +66,22 @@ class LayoutUpdate(BaseModel):
     file_format: str = "CSV"
     column_map_json: dict[str, str] = {}
     source_layout_id: int | None = None
+
+
+class LayoutDecision(BaseModel):
+    decision: str
+    comment: str = Field(min_length=1, max_length=1000)
+
+    @field_validator("decision")
+    @classmethod
+    def valid_decision(cls, value: str) -> str:
+        value = value.strip().upper()
+        if value not in {"APPROVE", "REJECT"}:
+            raise ValueError("Decision must be APPROVE or REJECT")
+        return value
+
+
+DEFAULT_LAYOUT_REQUIRED_FIELDS = {"first_name", "last_name", "address_1", "city", "state", "zip"}
 
 
 @router.get("")
@@ -142,17 +160,20 @@ def _get_tolerance_rows(db: Session, partner_id: int) -> list[dict]:
 
 @router.get("/layouts")
 def list_reusable_layouts(
-    _: User = Depends(require_roles("ADMIN")),
+    current_user: User = Depends(require_roles("ADMIN", "DATA_OPS")),
     db: Session = Depends(get_db),
 ) -> list[dict]:
-    """List active layouts that an Admin can reuse during partner onboarding."""
-    layouts = (
+    """List approved active layouts available for reuse by the current user."""
+    query = (
         db.query(PartnerLayout, Partner)
         .join(Partner, Partner.id == PartnerLayout.partner_id)
         .filter(PartnerLayout.is_active.is_(True))
         .order_by(Partner.code, PartnerLayout.version.desc())
-        .all()
     )
+    allowed = get_accessible_partner_ids(current_user)
+    if allowed is not None:
+        query = query.filter(PartnerLayout.partner_id.in_(allowed)) if allowed else query.filter(PartnerLayout.id == -1)
+    layouts = query.all()
     return [
         {
             "id": layout.id,
@@ -165,6 +186,115 @@ def list_reusable_layouts(
         }
         for layout, partner in layouts
     ]
+
+
+def _validate_layout_payload(payload: LayoutUpdate, required_fields: set[str] | None = None) -> None:
+    if payload.file_format.upper() not in {"CSV", "XLSX", "FIXED"}:
+        raise HTTPException(status_code=400, detail="file_format must be CSV, XLSX, or FIXED")
+    if payload.source_layout_id is None and not payload.column_map_json:
+        raise HTTPException(status_code=400, detail="Provide a source_layout_id or a custom column_map_json")
+    if any(not source.strip() or not target.strip() for source, target in payload.column_map_json.items()):
+        raise HTTPException(status_code=400, detail="Layout source and standard field names cannot be blank")
+    targets = list(payload.column_map_json.values())
+    if len(targets) != len(set(targets)):
+        raise HTTPException(status_code=400, detail="Each standard field may have only one source column")
+    if payload.source_layout_id is None:
+        missing = sorted((required_fields or DEFAULT_LAYOUT_REQUIRED_FIELDS) - set(targets))
+        if missing:
+            raise HTTPException(status_code=400, detail=f"Layout is missing mandatory standard fields: {', '.join(missing)}")
+
+
+def _required_layout_fields(db: Session) -> set[str]:
+    ruleset = db.query(RulesetVersion).filter(RulesetVersion.status == "PUBLISHED", RulesetVersion.is_active.is_(True)).order_by(RulesetVersion.version_number.desc()).first()
+    configured = (ruleset.validation_rules_json or {}).get("required_fields") if ruleset else None
+    return set(configured or DEFAULT_LAYOUT_REQUIRED_FIELDS)
+
+
+def _get_source_layout(db: Session, user: User, source_layout_id: int | None) -> PartnerLayout | None:
+    if source_layout_id is None:
+        return None
+    source = db.query(PartnerLayout).filter(PartnerLayout.id == source_layout_id, PartnerLayout.is_active.is_(True)).first()
+    if not source:
+        raise HTTPException(status_code=400, detail="Approved reusable layout not found")
+    enforce_partner_scope(user, source.partner_id)
+    return source
+
+
+def _apply_layout(db: Session, partner: Partner, payload: LayoutUpdate, user: User) -> PartnerLayout:
+    source = _get_source_layout(db, user, payload.source_layout_id)
+    previous = db.query(PartnerLayout).filter(PartnerLayout.partner_id == partner.id, PartnerLayout.is_active.is_(True)).first()
+    next_version = (previous.version + 1) if previous else 1
+    if previous:
+        previous.is_active = False
+    new_layout = PartnerLayout(
+        partner_id=partner.id,
+        version=next_version,
+        file_format=source.file_format if source else payload.file_format.upper(),
+        column_map_json=source.column_map_json if source else payload.column_map_json,
+        is_active=True,
+    )
+    db.add(new_layout)
+    db.flush()
+    log_audit(
+        db,
+        user_id=user.id,
+        action="LAYOUT_ACTIVATED",
+        entity_type="PARTNER_LAYOUT",
+        entity_id=new_layout.id,
+        old_value={"layout_id": previous.id, "version": previous.version} if previous else None,
+        new_value={"partner_id": partner.id, "version": next_version, "source_layout_id": payload.source_layout_id, "column_map": new_layout.column_map_json},
+    )
+    return new_layout
+
+
+@router.get("/layout-requests")
+def list_layout_requests(
+    current_user: User = Depends(require_roles("ADMIN", "DATA_OPS")),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    query = db.query(ApprovalRequest).filter(ApprovalRequest.entity_type == "PARTNER_LAYOUT").order_by(ApprovalRequest.created_at.desc())
+    if current_user.role != "ADMIN":
+        query = query.filter(ApprovalRequest.maker_id == current_user.id)
+    results = []
+    for request in query.all():
+        payload = request.payload_json or {}
+        partner_id = int(request.entity_id)
+        allowed = get_accessible_partner_ids(current_user)
+        if allowed is not None and partner_id not in allowed:
+            continue
+        results.append({"id": request.id, "partner_id": partner_id, "payload": payload, "status": request.status, "maker_id": request.maker_id, "checker_id": request.checker_id, "comment": request.comment, "created_at": request.created_at.isoformat(), "decided_at": request.decided_at.isoformat() if request.decided_at else None})
+    return results
+
+
+@router.post("/layout-requests/{request_id}/decide")
+def decide_layout_request(
+    request_id: int,
+    payload: LayoutDecision,
+    admin: User = Depends(require_roles("ADMIN")),
+    db: Session = Depends(get_db),
+) -> dict:
+    request = db.query(ApprovalRequest).filter(ApprovalRequest.id == request_id, ApprovalRequest.entity_type == "PARTNER_LAYOUT").first()
+    if not request:
+        raise HTTPException(status_code=404, detail="Layout approval request not found")
+    if request.status != "PENDING":
+        raise HTTPException(status_code=400, detail="Layout approval request is already decided")
+    if request.maker_id == admin.id:
+        raise HTTPException(status_code=403, detail="Maker cannot approve their own layout request")
+    partner = db.query(Partner).filter(Partner.id == int(request.entity_id)).first()
+    if not partner:
+        raise HTTPException(status_code=404, detail="Partner not found")
+    request.status = "APPROVED" if payload.decision == "APPROVE" else "REJECTED"
+    request.checker_id = admin.id
+    request.comment = payload.comment
+    request.decided_at = datetime.now(timezone.utc)
+    if payload.decision == "APPROVE":
+        request_payload = request.payload_json or {}
+        layout_payload = LayoutUpdate(**request_payload)
+        _validate_layout_payload(layout_payload, _required_layout_fields(db))
+        _apply_layout(db, partner, layout_payload, admin)
+    log_audit(db, user_id=admin.id, action="LAYOUT_REQUEST_DECIDED", entity_type="APPROVAL_REQUEST", entity_id=request.id, new_value={"decision": request.status, "comment": payload.comment, "maker_id": request.maker_id})
+    db.commit()
+    return {"id": request.id, "status": request.status, "checker_id": request.checker_id, "comment": request.comment}
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
@@ -295,48 +425,33 @@ def update_partner_layout(
     db: Session = Depends(get_db),
 ) -> dict:
     enforce_partner_scope(current_user, partner_id)
-    if not db.query(Partner).filter(Partner.id == partner_id).first():
+    partner = db.query(Partner).filter(Partner.id == partner_id).first()
+    if not partner:
         raise HTTPException(status_code=404, detail="Partner not found")
-    source = None
-    if payload.source_layout_id is not None:
-        source = db.query(PartnerLayout).filter(
-            PartnerLayout.id == payload.source_layout_id,
-            PartnerLayout.is_active.is_(True),
-        ).first()
-        if not source:
-            raise HTTPException(status_code=400, detail="Reusable layout not found")
-    prev = (
-        db.query(PartnerLayout)
-        .filter(PartnerLayout.partner_id == partner_id, PartnerLayout.is_active.is_(True))
-        .first()
-    )
-    next_version = (prev.version + 1) if prev else 1
-    if prev:
-        prev.is_active = False
+    _validate_layout_payload(payload, _required_layout_fields(db))
+    if current_user.role == "DATA_OPS":
+        request = ApprovalRequest(
+            entity_type="PARTNER_LAYOUT",
+            entity_id=str(partner_id),
+            payload_json=payload.model_dump(),
+            status="PENDING",
+            maker_id=current_user.id,
+        )
+        db.add(request)
+        db.flush()
+        log_audit(db, user_id=current_user.id, action="LAYOUT_REQUEST_SUBMITTED", entity_type="APPROVAL_REQUEST", entity_id=request.id, new_value={"partner_id": partner_id, "source_layout_id": payload.source_layout_id})
+        db.commit()
+        return {"request_id": request.id, "partner_id": partner_id, "status": request.status, "message": "Layout submitted for Admin approval"}
 
-    new_layout = PartnerLayout(
-        partner_id=partner_id,
-        version=next_version,
-        file_format=source.file_format if source else payload.file_format,
-        column_map_json=source.column_map_json if source else payload.column_map_json,
-        is_active=True,
-    )
-    db.add(new_layout)
-    log_audit(
-        db,
-        user_id=current_user.id,
-        action="LAYOUT_UPDATED",
-        entity_type="PARTNER_LAYOUT",
-        entity_id=partner_id,
-        old_value=prev.column_map_json if prev else None,
-        new_value={"source_layout_id": payload.source_layout_id, "column_map": new_layout.column_map_json},
-    )
+    new_layout = _apply_layout(db, partner, payload, current_user)
     db.commit()
     return {
         "partner_id": partner_id,
-        "version": next_version,
+        "layout_id": new_layout.id,
+        "version": new_layout.version,
         "file_format": new_layout.file_format,
         "column_map": new_layout.column_map_json,
+        "status": "ACTIVE",
     }
 
 

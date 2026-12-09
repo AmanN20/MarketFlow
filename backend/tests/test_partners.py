@@ -87,3 +87,49 @@ def test_non_admin_cannot_manage_partners() -> None:
             json={"code": "NOT_ALLOWED", "name": "Not Allowed"},
         )
         assert response.status_code == 403
+
+
+def test_data_ops_layout_submission_requires_admin_approval() -> None:
+    with TestClient(app) as client:
+        ops_headers = {"Authorization": f"Bearer {_login(client, 'ops@marketflow.local')['access_token']}"}
+        mapping = {
+            "FNAME_NEW": "first_name",
+            "LNAME_NEW": "last_name",
+            "ADDR_NEW": "address_1",
+            "CITY_NEW": "city",
+            "STATE_NEW": "state",
+            "ZIP_NEW": "zip",
+        }
+        submitted = client.put(
+            "/api/v1/partners/1/layout",
+            headers=ops_headers,
+            json={
+                "file_format": "CSV",
+                "column_map_json": mapping,
+            },
+        )
+        assert submitted.status_code == 200, submitted.text
+        request = submitted.json()
+        assert request["status"] == "PENDING"
+
+        active = client.get("/api/v1/partners/1/layout", headers=ops_headers)
+        assert active.status_code == 200
+        initial_version = active.json()["version"]
+
+        admin_headers = {"Authorization": f"Bearer {_login(client, 'admin@marketflow.local')['access_token']}"}
+        requests = client.get("/api/v1/partners/layout-requests", headers=admin_headers)
+        assert requests.status_code == 200
+        assert any(item["id"] == request["request_id"] and item["status"] == "PENDING" for item in requests.json())
+
+        decided = client.post(
+            f"/api/v1/partners/layout-requests/{request['request_id']}/decide",
+            headers=admin_headers,
+            json={"decision": "APPROVE", "comment": "Mapping reviewed and approved."},
+        )
+        assert decided.status_code == 200, decided.text
+        assert decided.json()["status"] == "APPROVED"
+
+        active_after_approval = client.get("/api/v1/partners/1/layout", headers=admin_headers)
+        assert active_after_approval.status_code == 200
+        assert active_after_approval.json()["version"] == initial_version + 1
+        assert active_after_approval.json()["column_map"] == mapping

@@ -6,6 +6,7 @@ import AuditLogPanel from "../components/AuditLogPanel";
 import PartnerManagementPanel from "../components/PartnerManagementPanel";
 import ConfigurationManagementPanel from "../components/ConfigurationManagementPanel";
 import RulesSandboxPanel from "../components/RulesSandboxPanel";
+import LayoutApprovalPanel from "../components/LayoutApprovalPanel";
 
 interface PartnerSummary {
   id: number;
@@ -18,7 +19,7 @@ interface PartnerSummary {
 }
 export default function AdminPage() {
   const [partners, setPartners] = useState<PartnerSummary[]>([]);
-  const [tab, setTab] = useState<"users" | "partners" | "configuration" | "audit" | "sandbox">("users");
+  const [tab, setTab] = useState<"users" | "partners" | "configuration" | "audit" | "sandbox" | "layout-approvals">("users");
 
   function refreshPartners() {
     const token = localStorage.getItem("mf_token");
@@ -75,6 +76,9 @@ export default function AdminPage() {
             >
               <PlayCircle size={15} /> Rules Sandbox
             </button>
+            <button type="button" onClick={() => setTab("layout-approvals")} style={tabBtnStyle(tab === "layout-approvals")}>
+              <FileCog size={15} /> Layout Approvals
+            </button>
           </div>
 
           {tab === "users" ? (
@@ -85,8 +89,10 @@ export default function AdminPage() {
             <ConfigurationManagementPanel />
           ) : tab === "audit" ? (
             <AuditLogPanel currentUserId={user.id} />
-          ) : (
+          ) : tab === "sandbox" ? (
             <RulesSandboxPanel />
+          ) : (
+            <LayoutApprovalPanel />
           )}
         </div>
       )}

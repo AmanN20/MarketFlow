@@ -12,14 +12,25 @@ def _login(client: TestClient, email: str) -> dict:
     return {"Authorization": f"Bearer {response.json()['access_token']}"}
 
 
+def _partner_with_complete_layout(client: TestClient, headers: dict) -> tuple[dict, dict]:
+    partners = client.get("/api/v1/partners", headers=headers).json()
+    required = {"first_name", "last_name", "address_1", "city", "state", "zip"}
+    for partner in partners:
+        mapping = (partner.get("layout") or {}).get("column_map", {})
+        if required.issubset(set(mapping.values())) and partner["campaigns"]:
+            return partner, mapping
+    raise AssertionError("No seeded partner has a complete active layout")
+
+
 def test_data_ops_upload_archives_raw_file_and_creates_run() -> None:
     with TestClient(app) as client:
         headers = _login(client, "ops@marketflow.local")
-        partners = client.get("/api/v1/partners", headers=headers)
-        assert partners.status_code == 200
-        partner = partners.json()[0]
+        partner, mapping = _partner_with_complete_layout(client, headers)
         campaign = partner["campaigns"][0]
-        content = b"FNAME,LNAME,ADDR_LINE1,CITY_NAME,ST,POSTAL\nAva,Stone,1 Main St,Chicago,IL,60601\n"
+        source_by_standard = {standard: source for source, standard in mapping.items()}
+        columns = list(mapping.keys())
+        values = {"first_name": "Ava", "last_name": "Stone", "address_1": "1 Main St", "city": "Chicago", "state": "IL", "zip": "60601"}
+        content = (",".join(columns) + "\n" + ",".join(values.get(mapping[column], "") for column in columns) + "\n").encode()
         filename = f"upload-test-{uuid.uuid4().hex}.csv"
 
         response = client.post(
@@ -54,16 +65,19 @@ def test_empty_file_is_archived_as_rejected_intake() -> None:
 def test_missing_mapped_column_is_rejected_with_exact_reason() -> None:
     with TestClient(app) as client:
         headers = _login(client, "ops@marketflow.local")
-        content = b"FNAME,LNAME,ADDR_LINE1,CITY_NAME,ST\nAva,Stone,1 Main St,Chicago,IL\n"
+        partner, mapping = _partner_with_complete_layout(client, headers)
+        zip_source = next(source for source, standard in mapping.items() if standard == "zip")
+        columns = [column for column in mapping if column != zip_source]
+        content = (",".join(columns) + "\n" + ",".join("value" for _ in columns) + "\n").encode()
         response = client.post(
             "/api/v1/runs/upload",
             headers=headers,
-            data={"partner_id": "1", "campaign_id": "1", "received_date": "2026-12-09"},
+            data={"partner_id": str(partner["id"]), "campaign_id": str(partner["campaigns"][0]["id"]), "received_date": "2026-12-09"},
             files={"file": ("missing-column.csv", content, "text/csv")},
         )
         assert response.status_code == 201, response.text
         assert response.json()["status"] == "REJECTED_INTAKE"
-        assert response.json()["intake_rejection_reason"] == "Missing mandatory column: POSTAL"
+        assert response.json()["intake_rejection_reason"] == f"Missing mandatory column: {zip_source}"
 
 
 def test_corrupt_xlsx_is_rejected_as_unreadable() -> None:
