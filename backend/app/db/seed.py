@@ -75,6 +75,9 @@ def ensure_configuration_schema() -> None:
             "match_key": "VARCHAR(64)",
             "suppression_rule_id": "INTEGER",
         },
+        "run_step_metrics": {
+            "metric_name": "VARCHAR(64) DEFAULT 'reject_rate'",
+        },
     }
     with engine.begin() as connection:
         inspector = inspect(connection)

@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.db.models import ProspectRecord, RecordLineage, Run, RunStepMetric
 from app.services.match_key import generate_match_key
+from app.services.tolerance import evaluate_run_tolerances
 
 
 DEDUPLICATION_STEP = "DEDUPLICATION"
@@ -214,6 +215,8 @@ def deduplicate_run(db: Session, *, run_id: str, match_key_config: Mapping[str, 
         tolerance_status="OK",
         reason_breakdown_json={DUPLICATE_REASON: summary.duplicate_count} if summary.duplicate_count else {},
     ))
+    db.flush()
+    evaluate_run_tolerances(db, run_id=run_id)
     run.current_step = DEDUPLICATION_STEP
     if run.status == "QUEUED":
         run.status = "RUNNING"
