@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from collections.abc import Mapping
+from datetime import date
 
 from sqlalchemy.orm import Session
 
-from app.db.models import DeceasedRecord, DoNotMailRecord, InactiveBankCustomer, Policyholder, PriorResponder, ProspectRecord, RecordLineage, Run, RunStepMetric
+from app.db.models import Campaign, DeceasedRecord, DoNotMailRecord, InactiveBankCustomer, Policyholder, PriorResponder, ProspectRecord, RecordLineage, Run, RunStepMetric, SuppressionRule
 
 
 @dataclass(frozen=True)
@@ -16,6 +17,13 @@ class SuppressionSummary:
     passed_count: int
     suppressed_count: int
     reason_breakdown: dict[str, int]
+
+
+def _parse_date(value: object) -> date | None:
+    try:
+        return date.fromisoformat(str(value)[:10])
+    except (TypeError, ValueError):
+        return None
 
 
 def build_match_key(record: Mapping[str, object]) -> str:
@@ -50,12 +58,42 @@ def find_suppression_reasons(db: Session, record: Mapping[str, object], *, partn
     return reasons
 
 
+def find_configured_exclusions(
+    db: Session,
+    record: Mapping[str, object],
+    *,
+    ruleset_version_id: int,
+    product_code: str,
+    as_of: str,
+) -> list[tuple[str, int]]:
+    """Return configured state/product/cooldown reasons with rule IDs."""
+    rules = db.query(SuppressionRule).filter(
+        SuppressionRule.ruleset_version_id == ruleset_version_id,
+        SuppressionRule.product_code == product_code,
+    ).all()
+    state = str(record.get("state") or "").strip().upper()
+    run_date = _parse_date(as_of)
+    last_mailed = _parse_date(record.get("last_mailed_date"))
+    reasons: list[tuple[str, int]] = []
+    for rule in rules:
+        excluded_states = {str(value).strip().upper() for value in (rule.excluded_states_json or [])}
+        if state and state in excluded_states:
+            reasons.append(("SUPP_STATE_EXCLUDED", rule.id))
+        if run_date and last_mailed:
+            days_since_mail = (run_date - last_mailed).days
+            if 0 <= days_since_mail < rule.contact_frequency_days:
+                reasons.append(("SUPP_CONTACT_FREQ", rule.id))
+    return reasons
+
+
 def _record_values(record: ProspectRecord) -> dict[str, object]:
     return {
         "first_name": record.first_name,
         "last_name": record.last_name,
         "address_1": record.address_1,
         "zip_code": record.zip_code,
+        "state": record.state,
+        "last_mailed_date": record.last_mailed_date,
     }
 
 
@@ -81,6 +119,9 @@ def suppress_run(db: Session, *, run_id: str, partner_id: int) -> SuppressionSum
     run = db.query(Run).filter(Run.id == run_id, Run.partner_id == partner_id).first()
     if run is None:
         raise ValueError("Run was not found")
+    campaign = db.query(Campaign).filter(Campaign.id == run.campaign_id).first()
+    if campaign is None:
+        raise ValueError("Campaign was not found")
     records = db.query(ProspectRecord).filter(
         ProspectRecord.run_id == run_id,
         ProspectRecord.status == "PASSED",
@@ -88,7 +129,17 @@ def suppress_run(db: Session, *, run_id: str, partner_id: int) -> SuppressionSum
     reason_breakdown: dict[str, int] = {}
     suppressed_count = 0
     for record in records:
-        reasons = find_suppression_reasons(db, _record_values(record), partner_id=partner_id)
+        record_values = _record_values(record)
+        list_reasons = find_suppression_reasons(db, record_values, partner_id=partner_id)
+        configured_reasons = find_configured_exclusions(
+            db,
+            record_values,
+            ruleset_version_id=run.ruleset_version_id,
+            product_code=campaign.product_code,
+            as_of=run.received_date,
+        )
+        reasons = list_reasons + [reason for reason, _ in configured_reasons]
+        rule_ids = [rule_id for _, rule_id in configured_reasons]
         record.final_step = "SUPPRESSION"
         if reasons:
             suppressed_count += 1
@@ -109,6 +160,7 @@ def suppress_run(db: Session, *, run_id: str, partner_id: int) -> SuppressionSum
             reason_codes_json=reasons,
             before_snapshot_json={"status": "PASSED"},
             after_snapshot_json={"status": lineage_status, "suppression_reasons": reasons},
+            suppression_rule_id=rule_ids[0] if rule_ids else None,
         ))
 
     summary = SuppressionSummary(

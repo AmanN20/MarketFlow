@@ -312,6 +312,7 @@ class ProspectRecord(Base):
     state: Mapped[str | None] = mapped_column(String(16), nullable=True)
     zip_code: Mapped[str | None] = mapped_column(String(16), nullable=True)
     dob: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    last_mailed_date: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
 
 class RecordLineage(Base):
@@ -325,6 +326,7 @@ class RecordLineage(Base):
     reason_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     reason_codes_json: Mapped[list] = mapped_column(JSON, default=list)
     match_key: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    suppression_rule_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     before_snapshot_json: Mapped[dict] = mapped_column(JSON, default=dict)
     after_snapshot_json: Mapped[dict] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

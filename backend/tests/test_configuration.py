@@ -151,3 +151,30 @@ def test_data_ops_suppression_upload_requires_admin_approval() -> None:
             assert active.is_active is True
         finally:
             db.close()
+
+
+def test_admin_can_configure_product_state_and_cooldown_rule() -> None:
+    with TestClient(app) as client:
+        headers = {"Authorization": f"Bearer {_login(client)['access_token']}"}
+        response = client.post(
+            "/api/v1/suppression-rules",
+            headers=headers,
+            json={"product_code": "CONFIG_TEST_PRODUCT", "excluded_states": ["NY", "CA"], "contact_frequency_days": 45},
+        )
+        assert response.status_code == 201, response.text
+        rule = response.json()
+        assert rule["excluded_states"] == ["NY", "CA"]
+        assert rule["contact_frequency_days"] == 45
+
+        listed = client.get("/api/v1/suppression-rules", headers=headers)
+        assert listed.status_code == 200
+        assert any(item["id"] == rule["id"] for item in listed.json())
+
+        updated = client.put(
+            f"/api/v1/suppression-rules/{rule['id']}",
+            headers=headers,
+            json={"product_code": "CONFIG_TEST_PRODUCT", "excluded_states": ["TX"], "contact_frequency_days": 60},
+        )
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["excluded_states"] == ["TX"]
+        assert updated.json()["contact_frequency_days"] == 60

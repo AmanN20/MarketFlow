@@ -22,6 +22,8 @@ from app.db.models import (
     PriorResponder,
     ReferenceVersion,
     RulesetVersion,
+    SuppressionRule,
+    ToleranceRule,
     User,
 )
 from app.db.session import get_db
@@ -64,6 +66,28 @@ class SuppressionDecision(BaseModel):
         if value not in {"APPROVE", "REJECT"}:
             raise ValueError("Decision must be APPROVE or REJECT")
         return value
+
+
+class SuppressionRulePayload(BaseModel):
+    product_code: str = Field(min_length=1, max_length=64)
+    excluded_states: list[str] = Field(default_factory=list)
+    contact_frequency_days: int = Field(default=30, ge=0, le=3650)
+
+    @field_validator("product_code")
+    @classmethod
+    def normalize_product_code(cls, value: str) -> str:
+        value = value.strip().upper()
+        if not value:
+            raise ValueError("product_code cannot be blank")
+        return value
+
+    @field_validator("excluded_states")
+    @classmethod
+    def normalize_states(cls, values: list[str]) -> list[str]:
+        normalized = [value.strip().upper() for value in values if value.strip()]
+        if any(len(value) != 2 for value in normalized):
+            raise ValueError("excluded_states must contain two-letter state codes")
+        return list(dict.fromkeys(normalized))
 
 
 def _serialize_ruleset(item: RulesetVersion) -> dict:
@@ -340,6 +364,139 @@ def decide_suppression_request(
     log_audit(db, user_id=admin.id, action="SUPPRESSION_REQUEST_DECIDED", entity_type="APPROVAL_REQUEST", entity_id=request.id, new_value={"decision": request.status, "comment": payload.comment, "reference_version_id": item.id, "maker_id": request.maker_id})
     db.commit()
     return {"id": request.id, "status": request.status, "checker_id": request.checker_id, "comment": request.comment}
+
+
+def _active_ruleset(db: Session) -> RulesetVersion | None:
+    return db.query(RulesetVersion).filter(RulesetVersion.status == "PUBLISHED", RulesetVersion.is_active.is_(True)).order_by(RulesetVersion.version_number.desc()).first()
+
+
+def _clone_ruleset(
+    db: Session,
+    source: RulesetVersion,
+    admin: User,
+    *,
+    replace_product_code: str | None = None,
+    replacement: SuppressionRulePayload | None = None,
+) -> RulesetVersion:
+    latest = db.query(RulesetVersion).order_by(RulesetVersion.version_number.desc()).first()
+    ruleset = RulesetVersion(
+        version_number=(latest.version_number + 1) if latest else 1,
+        effective_from=datetime.now(timezone.utc),
+        validation_rules_json=dict(source.validation_rules_json or {}),
+        hygiene_rules_json=dict(source.hygiene_rules_json or {}),
+        match_key_config_json=dict(source.match_key_config_json or {}),
+        scoring_config_json=dict(source.scoring_config_json or {}),
+        status="PUBLISHED",
+        is_active=True,
+        created_by=admin.id,
+        approved_by=admin.id,
+        published_at=datetime.now(timezone.utc),
+    )
+    db.add(ruleset)
+    db.flush()
+    for old_rule in db.query(SuppressionRule).filter(SuppressionRule.ruleset_version_id == source.id).all():
+        if replace_product_code == old_rule.product_code and replacement is not None:
+            continue
+        db.add(SuppressionRule(
+            ruleset_version_id=ruleset.id,
+            product_code=old_rule.product_code,
+            excluded_states_json=list(old_rule.excluded_states_json or []),
+            contact_frequency_days=old_rule.contact_frequency_days,
+        ))
+    if replacement is not None:
+        _add_suppression_rule(db, ruleset, replacement)
+    elif replace_product_code is None:
+        pass
+    for tolerance in db.query(ToleranceRule).filter(ToleranceRule.ruleset_version_id == source.id).all():
+        db.add(ToleranceRule(
+            ruleset_version_id=ruleset.id,
+            partner_id=tolerance.partner_id,
+            step_name=tolerance.step_name,
+            metric_name=tolerance.metric_name,
+            warn_threshold_pct=tolerance.warn_threshold_pct,
+            stop_threshold_pct=tolerance.stop_threshold_pct,
+        ))
+    for published in db.query(RulesetVersion).filter(RulesetVersion.status == "PUBLISHED", RulesetVersion.id != ruleset.id).all():
+        published.status = "RETIRED"
+        published.is_active = False
+    db.flush()
+    return ruleset
+
+
+def _add_suppression_rule(db: Session, ruleset: RulesetVersion, payload: SuppressionRulePayload) -> SuppressionRule:
+    rule = SuppressionRule(
+        ruleset_version_id=ruleset.id,
+        product_code=payload.product_code,
+        excluded_states_json=payload.excluded_states,
+        contact_frequency_days=payload.contact_frequency_days,
+    )
+    db.add(rule)
+    return rule
+
+
+@router.get("/suppression-rules")
+def list_suppression_rules(
+    _: User = Depends(require_roles("ADMIN", "DATA_OPS", "ANALYST", "READ_ONLY")),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    rules = db.query(SuppressionRule).order_by(SuppressionRule.product_code, SuppressionRule.id).all()
+    return [
+        {
+            "id": rule.id,
+            "ruleset_version_id": rule.ruleset_version_id,
+            "product_code": rule.product_code,
+            "excluded_states": rule.excluded_states_json or [],
+            "contact_frequency_days": rule.contact_frequency_days,
+        }
+        for rule in rules
+    ]
+
+
+@router.post("/suppression-rules", status_code=status.HTTP_201_CREATED)
+def create_suppression_rule(
+    payload: SuppressionRulePayload,
+    admin: User = Depends(require_roles("ADMIN")),
+    db: Session = Depends(get_db),
+) -> dict:
+    source = _active_ruleset(db)
+    if not source:
+        raise HTTPException(status_code=409, detail="No published ruleset is available")
+    if db.query(SuppressionRule).filter(SuppressionRule.ruleset_version_id == source.id, SuppressionRule.product_code == payload.product_code).first():
+        raise HTTPException(status_code=409, detail="A suppression rule already exists for this product and ruleset")
+    ruleset = _clone_ruleset(db, source, admin)
+    rule = _add_suppression_rule(db, ruleset, payload)
+    db.flush()
+    log_audit(db, user_id=admin.id, action="SUPPRESSION_RULE_CREATED", entity_type="SUPPRESSION_RULE", entity_id=rule.id, new_value={"ruleset_version_id": ruleset.id, "product_code": rule.product_code, "excluded_states": rule.excluded_states_json, "contact_frequency_days": rule.contact_frequency_days})
+    db.commit()
+    return {"id": rule.id, "ruleset_version_id": rule.ruleset_version_id, "product_code": rule.product_code, "excluded_states": rule.excluded_states_json, "contact_frequency_days": rule.contact_frequency_days}
+
+
+@router.put("/suppression-rules/{rule_id}")
+def update_suppression_rule(
+    rule_id: int,
+    payload: SuppressionRulePayload,
+    admin: User = Depends(require_roles("ADMIN")),
+    db: Session = Depends(get_db),
+) -> dict:
+    requested_rule = db.query(SuppressionRule).filter(SuppressionRule.id == rule_id).first()
+    if not requested_rule:
+        raise HTTPException(status_code=404, detail="Suppression rule not found")
+    source = _active_ruleset(db)
+    if not source:
+        raise HTTPException(status_code=409, detail="No published ruleset is available")
+    current_rule = db.query(SuppressionRule).filter(SuppressionRule.ruleset_version_id == source.id, SuppressionRule.product_code == requested_rule.product_code).first()
+    if not current_rule:
+        raise HTTPException(status_code=404, detail="Active suppression rule not found")
+    old_value = {"ruleset_version_id": source.id, "product_code": current_rule.product_code, "excluded_states": current_rule.excluded_states_json or [], "contact_frequency_days": current_rule.contact_frequency_days}
+    duplicate = db.query(SuppressionRule).filter(SuppressionRule.ruleset_version_id == source.id, SuppressionRule.product_code == payload.product_code, SuppressionRule.id != current_rule.id).first()
+    if duplicate:
+        raise HTTPException(status_code=409, detail="A suppression rule already exists for this product and ruleset")
+    ruleset = _clone_ruleset(db, source, admin, replace_product_code=current_rule.product_code, replacement=payload)
+    rule = db.query(SuppressionRule).filter(SuppressionRule.ruleset_version_id == ruleset.id, SuppressionRule.product_code == payload.product_code).first()
+    db.flush()
+    log_audit(db, user_id=admin.id, action="SUPPRESSION_RULE_UPDATED", entity_type="SUPPRESSION_RULE", entity_id=rule.id, old_value=old_value, new_value={"ruleset_version_id": ruleset.id, "product_code": rule.product_code, "excluded_states": rule.excluded_states_json, "contact_frequency_days": rule.contact_frequency_days})
+    db.commit()
+    return {"id": rule.id, "ruleset_version_id": rule.ruleset_version_id, "product_code": rule.product_code, "excluded_states": rule.excluded_states_json, "contact_frequency_days": rule.contact_frequency_days}
 
 
 @router.get("/rulesets")
