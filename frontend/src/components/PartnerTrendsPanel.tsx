@@ -1,0 +1,73 @@
+import { useEffect, useMemo, useState } from "react";
+
+type Metric = { error_rate_pct: number; tolerance_status: string; in_count: number; rejected_count: number; changed_count: number };
+type Point = { run_id: string; received_date: string; status: string; overall_error_rate_pct: number; tolerance_breaches: string[]; metrics: Record<string, Metric> };
+type PartnerTrend = { partner_id: number; partner_code: string; partner_name: string; points: Point[] };
+type TrendResponse = { steps: string[]; partners: PartnerTrend[] };
+
+export default function PartnerTrendsPanel() {
+  const [data, setData] = useState<TrendResponse>({ steps: [], partners: [] });
+  const [partnerId, setPartnerId] = useState("");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
+  const [error, setError] = useState("");
+
+  async function refresh() {
+    const params = new URLSearchParams();
+    if (partnerId) params.set("partner_id", partnerId);
+    if (dateFrom) params.set("date_from", dateFrom);
+    if (dateTo) params.set("date_to", dateTo);
+    const response = await fetch(`/api/v1/analytics/partner-trends?${params}`, { headers: { Authorization: `Bearer ${localStorage.getItem("mf_token") || ""}` } });
+    if (!response.ok) { setError(await response.text()); return; }
+    setError(""); setData(await response.json());
+  }
+
+  useEffect(() => { void refresh(); }, [partnerId, dateFrom, dateTo]);
+  const partnerOptions = useMemo(() => data.partners.map((partner) => ({ id: partner.partner_id, label: `${partner.partner_name} (${partner.partner_code})` })), [data.partners]);
+
+  return <section style={panelStyle}>
+    <div style={headerStyle}><div><h2 style={headingStyle}>Partner Error-Rate Trends</h2><p style={descriptionStyle}>Compare configured pipeline quality metrics across historical runs. Partner isolation is enforced by the API.</p></div><button type="button" onClick={() => void refresh()} style={buttonStyle}>Refresh</button></div>
+    <div style={filtersStyle}>
+      <label style={labelStyle}>Partner<select value={partnerId} onChange={(event) => setPartnerId(event.target.value)} style={inputStyle}><option value="">All authorised partners</option>{partnerOptions.map((partner) => <option key={partner.id} value={partner.id}>{partner.label}</option>)}</select></label>
+      <label style={labelStyle}>From<input type="date" value={dateFrom} onChange={(event) => setDateFrom(event.target.value)} style={inputStyle} /></label>
+      <label style={labelStyle}>To<input type="date" value={dateTo} onChange={(event) => setDateTo(event.target.value)} style={inputStyle} /></label>
+    </div>
+    {error && <div style={errorStyle}>{error}</div>}
+    {data.partners.length === 0 && !error && <div style={emptyStyle}>No historical run metrics are available for the selected filters.</div>}
+    <div style={{ display: "grid", gap: 16, marginTop: 16 }}>{data.partners.map((partner) => <PartnerTrendCard key={partner.partner_id} partner={partner} steps={data.steps} />)}</div>
+  </section>;
+}
+
+function PartnerTrendCard({ partner, steps }: { partner: PartnerTrend; steps: string[] }) {
+  return <div style={cardStyle}><div style={cardHeader}><div><strong>{partner.partner_name}</strong><code style={{ marginLeft: 8 }}>{partner.partner_code}</code></div><span style={mutedStyle}>{partner.points.length} run{partner.points.length === 1 ? "" : "s"}</span></div>
+    {steps.map((step) => <TrendLine key={step} label={step} points={partner.points} />)}
+    <div style={{ overflowX: "auto", marginTop: 12 }}><table style={tableStyle}><thead><tr><th style={thStyle}>Date</th><th style={thStyle}>Run</th><th style={thStyle}>Overall max error</th><th style={thStyle}>Tolerance</th><th style={thStyle}>Status</th></tr></thead><tbody>{partner.points.map((point) => <tr key={point.run_id}><td style={tdStyle}>{point.received_date}</td><td style={tdStyle}><code>{point.run_id.slice(0, 8)}</code></td><td style={tdStyle}>{point.overall_error_rate_pct.toFixed(2)}%</td><td style={tdStyle}>{point.tolerance_breaches.length ? point.tolerance_breaches.join(", ") : "OK"}</td><td style={tdStyle}>{point.status}</td></tr>)}</tbody></table></div>
+  </div>;
+}
+
+function TrendLine({ label, points }: { label: string; points: Point[] }) {
+  const width = 560; const height = 54; const max = Math.max(10, ...points.map((point) => point.metrics[label]?.error_rate_pct || 0));
+  const coords = points.map((point, index) => { const x = points.length === 1 ? width / 2 : (index / (points.length - 1)) * width; const y = height - ((point.metrics[label]?.error_rate_pct || 0) / max) * (height - 8); return `${x},${y}`; });
+  return <div style={trendRow}><div style={trendLabel}>{label}</div><svg viewBox={`0 0 ${width} ${height}`} style={svgStyle} role="img" aria-label={`${label} error rate trend`}>{coords.length > 1 && <polyline points={coords.join(" ")} fill="none" stroke="#236B55" strokeWidth="2" />}{coords.map((coord, index) => { const [x, y] = coord.split(","); return <circle key={`${coord}-${index}`} cx={x} cy={y} r="3" fill={points[index].metrics[label]?.tolerance_status === "STOP" ? "#B42318" : "#236B55"} />; })}</svg><span style={rateLabel}>{(points[points.length - 1]?.metrics[label]?.error_rate_pct || 0).toFixed(2)}%</span></div>;
+}
+
+const panelStyle: React.CSSProperties = { background: "#FFFFFF", border: "1px solid #D5DDD6", borderRadius: 8, padding: 20, boxShadow: "0 1px 2px rgba(15,23,42,0.04)" };
+const cardStyle: React.CSSProperties = { border: "1px solid #D5DDD6", borderRadius: 7, padding: 14, background: "#FBFCF8" };
+const headerStyle: React.CSSProperties = { display: "flex", justifyContent: "space-between", gap: 12, alignItems: "flex-start" };
+const cardHeader: React.CSSProperties = { display: "flex", justifyContent: "space-between", gap: 12, alignItems: "center", marginBottom: 8 };
+const headingStyle: React.CSSProperties = { margin: 0, fontSize: 17, color: "#0F172A" };
+const descriptionStyle: React.CSSProperties = { margin: "5px 0 0", color: "#475569", fontSize: 13 };
+const filtersStyle: React.CSSProperties = { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 10, marginTop: 16 };
+const labelStyle: React.CSSProperties = { display: "grid", gap: 5, color: "#334155", fontSize: 12, fontWeight: 600 };
+const inputStyle: React.CSSProperties = { border: "1px solid #B8C6BD", borderRadius: 5, padding: "8px 9px", color: "#0F172A", background: "#FFFFFF" };
+const buttonStyle: React.CSSProperties = { border: "1px solid #162623", background: "#162623", color: "#F6F4E8", borderRadius: 5, padding: "7px 11px", fontSize: 12, fontWeight: 600, cursor: "pointer" };
+const trendRow: React.CSSProperties = { display: "grid", gridTemplateColumns: "130px minmax(240px, 1fr) 60px", alignItems: "center", gap: 8, borderTop: "1px solid #E2E8F0", padding: "7px 0" };
+const trendLabel: React.CSSProperties = { fontSize: 11, color: "#334155", fontWeight: 700 };
+const svgStyle: React.CSSProperties = { width: "100%", height: 42, background: "#F1F6F0", borderRadius: 4 };
+const rateLabel: React.CSSProperties = { textAlign: "right", color: "#236B55", fontSize: 12, fontWeight: 700 };
+const tableStyle: React.CSSProperties = { width: "100%", borderCollapse: "collapse", fontSize: 12 };
+const thStyle: React.CSSProperties = { padding: "8px 10px", textAlign: "left", background: "#E5EEE4", color: "#334155" };
+const tdStyle: React.CSSProperties = { padding: "8px 10px", borderTop: "1px solid #E2E8F0", color: "#1E293B" };
+const mutedStyle: React.CSSProperties = { color: "#64748B", fontSize: 12 };
+const emptyStyle: React.CSSProperties = { marginTop: 16, padding: 16, color: "#64748B", background: "#F8FAFC", borderRadius: 5 };
+const errorStyle: React.CSSProperties = { marginTop: 12, color: "#991B1B", background: "#FEE2E2", padding: 10, borderRadius: 5, fontSize: 12 };
