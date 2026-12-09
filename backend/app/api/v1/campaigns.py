@@ -1,0 +1,144 @@
+"""Campaign configuration management for the campaign-creator workspace."""
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy.orm import Session
+
+from app.core.security import require_roles
+from app.db.models import Campaign, Partner, User
+from app.db.session import get_db
+from app.services.audit import log_audit
+
+router = APIRouter(prefix="/api/v1/campaigns", tags=["Campaigns"])
+
+
+class CampaignCreate(BaseModel):
+    partner_id: int = Field(gt=0)
+    name: str = Field(min_length=2, max_length=200)
+    product_code: str = Field(min_length=2, max_length=64)
+    max_mail_quantity: int = Field(gt=0)
+    control_group_pct: float = Field(ge=0, le=100)
+    drop_date: str = Field(min_length=8, max_length=32)
+    run_schedule_cron: str | None = Field(default=None, max_length=64)
+
+    @field_validator("name", "product_code", "drop_date")
+    @classmethod
+    def trim_text(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Value cannot be blank")
+        return value
+
+
+class CampaignUpdate(BaseModel):
+    partner_id: int | None = Field(default=None, gt=0)
+    name: str | None = Field(default=None, min_length=2, max_length=200)
+    product_code: str | None = Field(default=None, min_length=2, max_length=64)
+    max_mail_quantity: int | None = Field(default=None, gt=0)
+    control_group_pct: float | None = Field(default=None, ge=0, le=100)
+    drop_date: str | None = Field(default=None, min_length=8, max_length=32)
+    run_schedule_cron: str | None = Field(default=None, max_length=64)
+
+    @field_validator("name", "product_code", "drop_date")
+    @classmethod
+    def trim_optional_text(cls, value: str | None) -> str | None:
+        if value is None:
+            return value
+        value = value.strip()
+        if not value:
+            raise ValueError("Value cannot be blank")
+        return value
+
+
+def _serialize(campaign: Campaign, partner: Partner) -> dict:
+    return {
+        "id": campaign.id,
+        "partner_id": partner.id,
+        "partner_code": partner.code,
+        "partner_name": partner.name,
+        "name": campaign.name,
+        "product_code": campaign.product_code,
+        "max_mail_quantity": campaign.max_mail_quantity,
+        "control_group_pct": campaign.control_group_pct,
+        "drop_date": campaign.drop_date,
+        "run_schedule_cron": campaign.run_schedule_cron,
+        "created_at": campaign.created_at.isoformat() if campaign.created_at else None,
+    }
+
+
+def _get_partner(db: Session, partner_id: int) -> Partner:
+    partner = db.query(Partner).filter(Partner.id == partner_id, Partner.is_active.is_(True)).first()
+    if not partner:
+        raise HTTPException(status_code=400, detail="Active partner not found")
+    return partner
+
+
+@router.get("")
+def list_campaigns(
+    current_user: User = Depends(require_roles("ADMIN", "CAMPAIGN_CREATOR")),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    rows = db.query(Campaign, Partner).join(Partner, Partner.id == Campaign.partner_id).order_by(Campaign.id.desc()).all()
+    return [_serialize(campaign, partner) for campaign, partner in rows]
+
+
+@router.post("", status_code=status.HTTP_201_CREATED)
+def create_campaign(
+    payload: CampaignCreate,
+    current_user: User = Depends(require_roles("ADMIN", "CAMPAIGN_CREATOR")),
+    db: Session = Depends(get_db),
+) -> dict:
+    partner = _get_partner(db, payload.partner_id)
+    campaign = Campaign(**payload.model_dump())
+    db.add(campaign)
+    db.flush()
+    log_audit(
+        db,
+        user_id=current_user.id,
+        action="CAMPAIGN_CREATED",
+        entity_type="CAMPAIGN",
+        entity_id=campaign.id,
+        new_value={"partner_id": partner.id, "name": campaign.name, "product_code": campaign.product_code},
+    )
+    db.commit()
+    return _serialize(campaign, partner)
+
+
+@router.put("/{campaign_id}")
+def update_campaign(
+    campaign_id: int,
+    payload: CampaignUpdate,
+    current_user: User = Depends(require_roles("ADMIN", "CAMPAIGN_CREATOR")),
+    db: Session = Depends(get_db),
+) -> dict:
+    campaign = db.query(Campaign).filter(Campaign.id == campaign_id).first()
+    if not campaign:
+        raise HTTPException(status_code=404, detail="Campaign not found")
+    old_value = {
+        "partner_id": campaign.partner_id,
+        "name": campaign.name,
+        "product_code": campaign.product_code,
+        "max_mail_quantity": campaign.max_mail_quantity,
+        "control_group_pct": campaign.control_group_pct,
+        "drop_date": campaign.drop_date,
+        "run_schedule_cron": campaign.run_schedule_cron,
+    }
+    changes = payload.model_dump(exclude_unset=True)
+    if "partner_id" in changes:
+        _get_partner(db, changes["partner_id"])
+    for field, value in changes.items():
+        setattr(campaign, field, value)
+    db.flush()
+    partner = _get_partner(db, campaign.partner_id)
+    new_value = {
+        "partner_id": campaign.partner_id,
+        "name": campaign.name,
+        "product_code": campaign.product_code,
+        "max_mail_quantity": campaign.max_mail_quantity,
+        "control_group_pct": campaign.control_group_pct,
+        "drop_date": campaign.drop_date,
+        "run_schedule_cron": campaign.run_schedule_cron,
+    }
+    log_audit(db, user_id=current_user.id, action="CAMPAIGN_UPDATED", entity_type="CAMPAIGN", entity_id=campaign.id, old_value=old_value, new_value=new_value)
+    db.commit()
+    return _serialize(campaign, partner)

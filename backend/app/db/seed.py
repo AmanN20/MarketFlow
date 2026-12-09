@@ -31,13 +31,12 @@ from app.db.session import Base, SessionLocal, engine
 
 
 def init_db() -> None:
-    """Create database tables and seed initial data if empty."""
+    """Create database tables and seed only the required system accounts."""
     Base.metadata.create_all(bind=engine)
     ensure_configuration_schema()
     db = SessionLocal()
     try:
-        seed_initial_data(db)
-        seed_named_exclusion_data(db)
+        seed_system_users(db)
     finally:
         db.close()
 
@@ -97,6 +96,34 @@ def ensure_configuration_schema() -> None:
         # existing active flag identifies them as the published baseline.
         connection.execute(text("UPDATE ruleset_versions SET status = 'PUBLISHED' WHERE is_active = TRUE AND status = 'DRAFT'"))
         connection.execute(text("UPDATE reference_versions SET status = 'PUBLISHED' WHERE is_active = TRUE AND status = 'DRAFT'"))
+
+
+def seed_system_users(db: Session) -> None:
+    """Ensure local development login accounts exist without demo domain data.
+
+    Partners, campaigns, layouts, rules, reference datasets, and runs are
+    intentionally created through their respective admin/operations flows.
+    Keeping those records out of application startup prevents the UI from
+    being repopulated with synthetic data after a restart.
+    """
+    logger.info("ensuring_system_users")
+    default_pw = hash_password("MarketFlow!2026")
+    user_defs = [
+        ("admin@marketflow.local", "System Admin", "ADMIN"),
+        ("ops@marketflow.local", "Data Ops Lead", "DATA_OPS"),
+        ("analyst@marketflow.local", "Priya Analyst", "ANALYST"),
+        ("viewer@marketflow.local", "Audit ReadOnly", "READ_ONLY"),
+        ("campaign@marketflow.local", "Campaign Creator", "CAMPAIGN_CREATOR"),
+    ]
+    for email, full_name, role in user_defs:
+        user = db.query(User).filter(User.email == email).first()
+        if user is None:
+            db.add(User(email=email, full_name=full_name, password_hash=default_pw, role=role))
+        else:
+            # These accounts are global until an administrator assigns partner
+            # access through the UI. Never recreate demo partner associations.
+            user.partner_id = None
+    db.commit()
 
 
 def seed_initial_data(db: Session) -> None:

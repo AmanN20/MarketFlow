@@ -17,7 +17,7 @@ export default function PartnerTrendsPanel() {
     if (partnerId) params.set("partner_id", partnerId);
     if (dateFrom) params.set("date_from", dateFrom);
     if (dateTo) params.set("date_to", dateTo);
-    const response = await fetch(`/api/v1/analytics/partner-trends?${params}`, { headers: { Authorization: `Bearer ${localStorage.getItem("mf_token") || ""}` } });
+    const response = await fetch(`/api/v1/analytics/partner-trends?${params}`, { headers: { Authorization: `Bearer ${sessionStorage.getItem("mf_token") || ""}` } });
     if (!response.ok) { setError(await response.text()); return; }
     setError(""); setData(await response.json());
   }

@@ -9,12 +9,13 @@ from uuid import uuid4
 
 import polars as pl
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 from openpyxl import load_workbook
 from sqlalchemy.orm import Session
 
-from app.core.security import enforce_partner_scope, get_accessible_partner_ids, require_roles
-from app.db.models import ApprovalRequest, Campaign, Partner, PartnerLayout, ReferenceVersion, RulesetVersion, Run, RunStepMetric, User
+from app.core.security import enforce_partner_scope, get_accessible_partner_ids, mask_pii_record, require_roles
+from app.db.models import ApprovalRequest, Campaign, Partner, PartnerLayout, ProspectRecord, RecordLineage, ReferenceVersion, RulesetVersion, Run, RunStepMetric, User
 from app.db.session import get_db
 from app.services.audit import log_audit
 from app.services.deduplication import deduplicate_run
@@ -448,3 +449,76 @@ def get_run_metrics(
     enforce_partner_scope(user, run.partner_id)
     metrics = db.query(RunStepMetric).filter(RunStepMetric.run_id == run_id).order_by(RunStepMetric.id).all()
     return {"run_id": run_id, "metrics": [_serialize_run_metric(metric) for metric in metrics]}
+
+
+@router.get("/{run_id}/records")
+def get_run_records(
+    run_id: str,
+    status: str | None = None,
+    step: str | None = None,
+    limit: int = 500,
+    user: User = Depends(require_roles("ADMIN", "DATA_OPS", "ANALYST", "READ_ONLY")),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Return record outcomes and compact lineage for an authorized run viewer."""
+    run = db.query(Run).filter(Run.id == run_id).first()
+    if run is None:
+        raise HTTPException(status_code=404, detail="Run not found")
+    enforce_partner_scope(user, run.partner_id)
+    limit = max(1, min(limit, 2000))
+    query = db.query(ProspectRecord).filter(ProspectRecord.run_id == run_id).order_by(ProspectRecord.raw_row_num)
+    if status:
+        query = query.filter(ProspectRecord.status == status.upper())
+    if step:
+        query = query.filter(ProspectRecord.final_step == step.upper())
+    records = query.limit(limit).all()
+    result = []
+    for record in records:
+        values = {
+            "first_name": record.first_name,
+            "last_name": record.last_name,
+            "address_1": record.address_1,
+            "city": record.city,
+            "state": record.state,
+            "zip_code": record.zip_code,
+        }
+        lineage = db.query(RecordLineage).filter(RecordLineage.record_id == record.id).order_by(RecordLineage.id).all()
+        result.append({
+            "record_id": record.id,
+            "input_row": record.raw_row_num,
+            "status": record.status,
+            "final_step": record.final_step,
+            "reason_code": record.reason_code,
+            "reason_codes": record.reason_codes_json or [],
+            "survivor_record_id": record.survivor_record_id,
+            "match_key": record.match_key,
+            "values": values if user.role in {"ADMIN", "DATA_OPS"} else mask_pii_record(values, user.role),
+            "lineage": [{"step": item.step_name, "status": item.status, "reason_code": item.reason_code, "reason_codes": item.reason_codes_json or []} for item in lineage],
+        })
+    return {"run_id": run_id, "records": result, "returned": len(result), "limit": limit}
+
+
+@router.get("/{run_id}/downloads/{file_kind}")
+def download_run_output(
+    run_id: str,
+    file_kind: str,
+    user: User = Depends(require_roles("ADMIN", "DATA_OPS")),
+    db: Session = Depends(get_db),
+) -> StreamingResponse:
+    """Download a completed run's final mail or reject file with RBAC checks."""
+    run = db.query(Run).filter(Run.id == run_id).first()
+    if run is None:
+        raise HTTPException(status_code=404, detail="Run not found")
+    enforce_partner_scope(user, run.partner_id)
+    uri_by_kind = {"mail": run.mail_file_uri, "rejects": run.rejects_file_uri}
+    if file_kind not in uri_by_kind:
+        raise HTTPException(status_code=400, detail="file_kind must be mail or rejects")
+    uri = uri_by_kind[file_kind]
+    if not uri:
+        raise HTTPException(status_code=404, detail=f"{file_kind.title()} file is not available for this run")
+    try:
+        data = storage_client.get_bytes(uri)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Output file is no longer available") from exc
+    filename = f"{run.id}_{'mail' if file_kind == 'mail' else 'rejects'}.csv"
+    return StreamingResponse(iter([data]), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="{filename}"'})

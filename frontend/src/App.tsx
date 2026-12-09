@@ -4,11 +4,12 @@ import AdminPage from "./pages/AdminPage";
 import AnalystPage from "./pages/AnalystPage";
 import OperationsPage from "./pages/OperationsPage";
 import ReadOnlyPage from "./pages/ReadOnlyPage";
+import CampaignPage from "./pages/CampaignPage";
 import { AuthUser, ROLE_PORTALS } from "./types/auth";
 
 function WorkspaceRedirect() {
   try {
-    const raw = localStorage.getItem("mf_user");
+    const raw = sessionStorage.getItem("mf_user");
     if (raw) {
       const user = JSON.parse(raw) as AuthUser;
       const portal = ROLE_PORTALS.find((p) => p.role === user.role);
@@ -36,6 +37,7 @@ export default function App() {
         <Route path="/operations" element={<OperationsPage />} />
         <Route path="/analyst" element={<AnalystPage />} />
         <Route path="/readonly" element={<ReadOnlyPage />} />
+        <Route path="/campaigns" element={<CampaignPage />} />
         <Route path="/workspace" element={<WorkspaceRedirect />} />
         <Route path="*" element={<Navigate to="/login/operations" replace />} />
       </Routes>

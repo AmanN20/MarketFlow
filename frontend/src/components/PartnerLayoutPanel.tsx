@@ -16,7 +16,7 @@ export default function PartnerLayoutPanel() {
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
 
-  const headers = () => ({ Authorization: `Bearer ${localStorage.getItem("mf_token") || ""}` });
+  const headers = () => ({ Authorization: `Bearer ${sessionStorage.getItem("mf_token") || ""}` });
   async function refresh() {
     const [partnerResponse, layoutResponse, requestResponse] = await Promise.all([
       fetch("/api/v1/partners", { headers: headers() }),

@@ -10,7 +10,7 @@ export default function SuppressionRulesPanel() {
   const [editingId, setEditingId] = useState<number | null>(null);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
-  const token = () => localStorage.getItem("mf_token") || "";
+  const token = () => sessionStorage.getItem("mf_token") || "";
   const headers = () => ({ Authorization: `Bearer ${token()}` });
   async function refresh() { const response = await fetch("/api/v1/suppression-rules", { headers: headers() }); if (response.ok) setRules(await response.json()); }
   useEffect(() => { void refresh(); }, []);

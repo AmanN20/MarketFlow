@@ -1,3 +1,5 @@
+import { useState } from "react";
+import { Bell, ClipboardList, FileCog, LayoutDashboard, Upload } from "lucide-react";
 import RoleLayout from "../components/RoleLayout";
 import PartnerFileUploadPanel from "../components/PartnerFileUploadPanel";
 import PartnerLayoutPanel from "../components/PartnerLayoutPanel";
@@ -6,6 +8,8 @@ import RunMetricsPanel from "../components/RunMetricsPanel";
 import NotificationHistoryPanel from "../components/NotificationHistoryPanel";
 
 export default function OperationsPage() {
+  const [tab, setTab] = useState<"overview" | "intake" | "configuration" | "monitoring" | "notifications">("overview");
+
   return (
     <RoleLayout
       expectedRole="DATA_OPS"
@@ -15,7 +19,7 @@ export default function OperationsPage() {
     >
       {() => (
         <div style={{ display: "grid", gap: 20 }}>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 14 }}>
+          {tab === "overview" && <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 14 }}>
             <div style={panelStyle}>
               <div style={labelStyle}>File Intake</div>
               <div style={valStyle}>CSV / XLSX</div>
@@ -31,9 +35,9 @@ export default function OperationsPage() {
               <div style={valStyle}>0 Breaches</div>
               <div style={subStyle}>Runs pause as NEEDS_REVIEW on stop limit</div>
             </div>
-          </div>
+          </div>}
 
-          <section style={panelStyle}>
+          {tab === "overview" && <section style={panelStyle}>
             <h2 style={{ margin: "0 0 10px", fontSize: 16, fontWeight: 700, color: "#0F172A" }}>
               Operations Console
             </h2>
@@ -41,17 +45,29 @@ export default function OperationsPage() {
               Authorized for file uploads, applying partner layouts, submitting new layouts and suppression lists for Admin approval,
               monitoring/retrying failed runs, and downloading final mail &amp; reject files.
             </p>
-          </section>
+          </section>}
 
-          <PartnerFileUploadPanel />
-          <PartnerLayoutPanel />
-          <SuppressionManagementPanel />
-          <RunMetricsPanel />
-          <NotificationHistoryPanel />
+          <div style={tabsStyle} role="tablist" aria-label="Operations dashboard sections">
+            <TabButton active={tab === "overview"} onClick={() => setTab("overview")}><LayoutDashboard size={15} /> Overview</TabButton>
+            <TabButton active={tab === "intake"} onClick={() => setTab("intake")}><Upload size={15} /> File Intake</TabButton>
+            <TabButton active={tab === "configuration"} onClick={() => setTab("configuration")}><FileCog size={15} /> Layouts &amp; Suppression</TabButton>
+            <TabButton active={tab === "monitoring"} onClick={() => setTab("monitoring")}><ClipboardList size={15} /> Run Monitoring</TabButton>
+            <TabButton active={tab === "notifications"} onClick={() => setTab("notifications")}><Bell size={15} /> Notifications</TabButton>
+          </div>
+
+          {tab === "overview" && <div style={overviewHintStyle}>Choose a section above to work with file intake, configuration, run monitoring, or notifications.</div>}
+          {tab === "intake" && <PartnerFileUploadPanel />}
+          {tab === "configuration" && <div style={{ display: "grid", gap: 20 }}><PartnerLayoutPanel /><SuppressionManagementPanel /></div>}
+          {tab === "monitoring" && <RunMetricsPanel />}
+          {tab === "notifications" && <NotificationHistoryPanel />}
         </div>
       )}
     </RoleLayout>
   );
+}
+
+function TabButton({ active, onClick, children }: { active: boolean; onClick: () => void; children: React.ReactNode }) {
+  return <button type="button" role="tab" aria-selected={active} onClick={onClick} style={tabStyle(active)}>{children}</button>;
 }
 
 const panelStyle: React.CSSProperties = {
@@ -64,3 +80,20 @@ const panelStyle: React.CSSProperties = {
 const labelStyle: React.CSSProperties = { fontSize: 12, color: "#64748B", fontWeight: 600 };
 const valStyle: React.CSSProperties = { fontSize: 22, fontWeight: 700, color: "#0F172A", margin: "6px 0 4px" };
 const subStyle: React.CSSProperties = { fontSize: 12, color: "#475569" };
+const tabsStyle: React.CSSProperties = { display: "flex", gap: 8, flexWrap: "wrap", borderBottom: "1px solid #D5DDD6", paddingBottom: 10 };
+const overviewHintStyle: React.CSSProperties = { ...panelStyle, color: "#475569", fontSize: 13.5 };
+function tabStyle(active: boolean): React.CSSProperties {
+  return {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: 6,
+    padding: "8px 13px",
+    borderRadius: 6,
+    border: active ? "1px solid #162623" : "1px solid #D5DDD6",
+    background: active ? "#C0E1D2" : "#FFFFFF",
+    color: "#0F172A",
+    fontSize: 12.5,
+    fontWeight: 600,
+    cursor: "pointer",
+  };
+}

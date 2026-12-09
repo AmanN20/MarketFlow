@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Building2, ClipboardList, FileCog, PlayCircle, Users } from "lucide-react";
+import { BarChart3, Building2, ClipboardList, FileCog, PlayCircle, Users } from "lucide-react";
 import RoleLayout from "../components/RoleLayout";
 import UserManagementPanel from "../components/UserManagementPanel";
 import AuditLogPanel from "../components/AuditLogPanel";
@@ -10,6 +10,7 @@ import LayoutApprovalPanel from "../components/LayoutApprovalPanel";
 import SuppressionApprovalPanel from "../components/SuppressionApprovalPanel";
 import SuppressionRulesPanel from "../components/SuppressionRulesPanel";
 import RunApprovalPanel from "../components/RunApprovalPanel";
+import RunMetricsPanel from "../components/RunMetricsPanel";
 
 interface PartnerSummary {
   id: number;
@@ -23,10 +24,10 @@ interface PartnerSummary {
 }
 export default function AdminPage() {
   const [partners, setPartners] = useState<PartnerSummary[]>([]);
-  const [tab, setTab] = useState<"users" | "partners" | "configuration" | "audit" | "sandbox" | "layout-approvals" | "suppression-approvals" | "run-approvals">("users");
+  const [tab, setTab] = useState<"users" | "partners" | "configuration" | "audit" | "sandbox" | "layout-approvals" | "suppression-approvals" | "run-approvals" | "run-monitoring">("users");
 
   function refreshPartners() {
-    const token = localStorage.getItem("mf_token");
+    const token = sessionStorage.getItem("mf_token");
     if (!token) return;
     fetch("/api/v1/partners", { headers: { Authorization: `Bearer ${token}` } })
       .then((r) => (r.ok ? r.json() : []))
@@ -89,6 +90,9 @@ export default function AdminPage() {
             <button type="button" onClick={() => setTab("run-approvals")} style={tabBtnStyle(tab === "run-approvals")}>
               <ClipboardList size={15} /> Run Approvals
             </button>
+            <button type="button" onClick={() => setTab("run-monitoring")} style={tabBtnStyle(tab === "run-monitoring")}>
+              <BarChart3 size={15} /> Run Monitoring &amp; Downloads
+            </button>
           </div>
 
           {tab === "users" ? (
@@ -105,8 +109,10 @@ export default function AdminPage() {
             <LayoutApprovalPanel />
           ) : tab === "suppression-approvals" ? (
             <SuppressionApprovalPanel />
-          ) : (
+          ) : tab === "run-approvals" ? (
             <RunApprovalPanel />
+          ) : (
+            <RunMetricsPanel />
           )}
         </div>
       )}

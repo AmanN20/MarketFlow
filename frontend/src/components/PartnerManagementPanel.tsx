@@ -23,7 +23,8 @@ export default function PartnerManagementPanel({ partners, onPartnersChanged }: 
   const [tolerances, setTolerances] = useState<ToleranceRule[]>(cloneDefaults());
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const token = () => localStorage.getItem("mf_token") || "";
+  const [message, setMessage] = useState("");
+  const token = () => sessionStorage.getItem("mf_token") || "";
 
   async function viewPartner(id: number) {
     const response = await fetch(`/api/v1/partners/${id}`, { headers: { Authorization: `Bearer ${token()}` } });
@@ -31,7 +32,7 @@ export default function PartnerManagementPanel({ partners, onPartnersChanged }: 
   }
 
   function openCreate() {
-    setError(""); setEditing(null); setForm(blankForm()); setTolerances(cloneDefaults()); setFormOpen(true);
+    setError(""); setMessage(""); setEditing(null); setForm(blankForm()); setTolerances(cloneDefaults()); setFormOpen(true);
   }
 
   async function openEdit(partner: PartnerSummary) {
@@ -39,7 +40,7 @@ export default function PartnerManagementPanel({ partners, onPartnersChanged }: 
     if (!response.ok) return;
     const detail: PartnerDetail = await response.json();
     const overrides = detail.tolerances.filter((rule) => rule.is_partner_override);
-    setError(""); setSelected(null); setEditing(detail); setFormOpen(true);
+    setError(""); setMessage(""); setSelected(null); setEditing(detail); setFormOpen(true);
     const schedule = parseSchedule(detail.delivery_schedule_cron);
     setForm({ code: detail.code, name: detail.name, contactPerson: detail.contacts?.contact_person || "", email: detail.contacts?.email || "", phone: detail.contacts?.phone || "", landingPrefix: detail.landing_prefix, ...schedule, active: detail.is_active });
     setTolerances(overrides.length ? overrides.map((rule) => ({ ...rule })) : cloneDefaults());
@@ -54,8 +55,16 @@ export default function PartnerManagementPanel({ partners, onPartnersChanged }: 
       if (!response.ok) throw new Error(await response.text());
       const saved: PartnerDetail = await response.json();
       const toleranceResponse = await fetch(`/api/v1/partners/${saved.id}/tolerances`, { method: "PUT", headers: { Authorization: `Bearer ${token()}`, "Content-Type": "application/json" }, body: JSON.stringify({ rules: tolerances }) });
-      if (!toleranceResponse.ok) throw new Error(await toleranceResponse.text());
-      setEditing(null); setFormOpen(false); onPartnersChanged(); await viewPartner(saved.id);
+      let notice = "";
+      if (!toleranceResponse.ok) {
+        const toleranceError = await toleranceResponse.text();
+        if (toleranceResponse.status === 400 && toleranceError.includes("No active ruleset is configured")) {
+          notice = "Partner saved. Publish an active ruleset before configuring tolerance overrides.";
+        } else {
+          throw new Error(toleranceError);
+        }
+      }
+      setEditing(null); setFormOpen(false); setMessage(notice); onPartnersChanged(); await viewPartner(saved.id);
     } catch (err) { setError(err instanceof Error ? err.message : "Unable to save partner"); }
     finally { setLoading(false); }
   }
@@ -66,6 +75,7 @@ export default function PartnerManagementPanel({ partners, onPartnersChanged }: 
   }
 
   return <div style={{ display: "grid", gap: 16 }}>
+    {message && <div style={messageStyle}>{message}</div>}
     <div style={{ display: "flex", justifyContent: "space-between", gap: 12, alignItems: "center", flexWrap: "wrap" }}><div><h2 style={h2Style}>Partner Administration</h2><p style={descriptionStyle}>Manage partner profiles, contacts, schedules, status, and tolerance overrides.</p></div><button type="button" onClick={openCreate} style={primaryButtonStyle}><Plus size={15} /> Add Partner</button></div>
     <section style={panelStyle}><div style={{ overflowX: "auto" }}><table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}><thead><tr style={{ background: "#E5EEE4", textAlign: "left" }}><th style={thStyle}>Partner</th><th style={thStyle}>Contact</th><th style={thStyle}>Delivery schedule</th><th style={thStyle}>Saved layout</th><th style={thStyle}>Status</th><th style={thStyle}>Actions</th></tr></thead><tbody>{partners.map((partner) => <tr key={partner.id} style={{ borderTop: "1px solid #E2E8F0" }}><td style={tdStyle}><div style={{ fontWeight: 700 }}>{partner.name}</div><code>{partner.code}</code></td><td style={tdStyle}>{partner.contacts?.contact_person || "—"}<div style={{ color: "#64748B" }}>{partner.contacts?.email || "No email"}</div></td><td style={tdStyle}>{describeSchedule(partner.delivery_schedule_cron)}</td><td style={tdStyle}>{partner.layout ? `v${partner.layout.version} ${partner.layout.file_format}` : "Not configured"}</td><td style={tdStyle}><span style={partner.is_active ? activeBadge : inactiveBadge}>{partner.is_active ? "Active" : "Inactive"}</span></td><td style={tdStyle}><div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}><button type="button" onClick={() => void viewPartner(partner.id)} style={linkButtonStyle}><Eye size={13} /> View</button><button type="button" onClick={() => void openEdit(partner)} style={linkButtonStyle}><Edit2 size={13} /> Edit</button><button type="button" onClick={() => void toggleStatus(partner)} style={linkButtonStyle}>{partner.is_active ? <ToggleLeft size={13} /> : <ToggleRight size={13} />} {partner.is_active ? "Deactivate" : "Activate"}</button></div></td></tr>)}{partners.length === 0 && <tr><td colSpan={6} style={{ ...tdStyle, textAlign: "center", color: "#64748B", padding: 24 }}>No partners found.</td></tr>}</tbody></table></div></section>
     {selected && <PartnerDetails partner={selected} onClose={() => setSelected(null)} />}
@@ -136,3 +146,4 @@ const toleranceRow: React.CSSProperties = { display: "grid", gridTemplateColumns
 const smallLabel: React.CSSProperties = { display: "grid", gap: 3, fontSize: 11, color: "#64748B" };
 const smallInput: React.CSSProperties = { width: "100%", boxSizing: "border-box", padding: "5px 6px", border: "1px solid #CBD5E1", borderRadius: 4 };
 const errorStyle: React.CSSProperties = { padding: 10, borderRadius: 5, background: "#FDECEC", border: "1px solid #DC9B9B", color: "#8B2C2C", fontSize: 12.5 };
+const messageStyle: React.CSSProperties = { padding: 10, borderRadius: 5, background: "#E8F7EE", border: "1px solid #A8D5B5", color: "#166534", fontSize: 12.5 };

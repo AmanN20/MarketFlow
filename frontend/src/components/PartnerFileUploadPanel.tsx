@@ -15,7 +15,7 @@ export default function PartnerFileUploadPanel() {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    const token = localStorage.getItem("mf_token") || "";
+    const token = sessionStorage.getItem("mf_token") || "";
     fetch("/api/v1/partners", { headers: { Authorization: `Bearer ${token}` } })
       .then((response) => response.ok ? response.json() : Promise.reject(new Error("Unable to load partners")))
       .then((data: Partner[]) => {
@@ -50,7 +50,7 @@ export default function PartnerFileUploadPanel() {
     form.append("campaign_id", campaignId);
     form.append("received_date", receivedDate);
     try {
-      const response = await fetch("/api/v1/runs/upload", { method: "POST", headers: { Authorization: `Bearer ${localStorage.getItem("mf_token") || ""}` }, body: form });
+      const response = await fetch("/api/v1/runs/upload", { method: "POST", headers: { Authorization: `Bearer ${sessionStorage.getItem("mf_token") || ""}` }, body: form });
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || "Upload failed");
       setRun(data);

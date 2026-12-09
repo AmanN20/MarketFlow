@@ -1,4 +1,4 @@
-export type UserRole = "ADMIN" | "DATA_OPS" | "ANALYST" | "READ_ONLY";
+export type UserRole = "ADMIN" | "DATA_OPS" | "ANALYST" | "READ_ONLY" | "CAMPAIGN_CREATOR";
 
 export interface AuthUser {
   id: number;
@@ -85,6 +85,21 @@ export const ROLE_PORTALS: RolePortalConfig[] = [
       "Inspect waterfall counts and aggregate suppression statistics",
       "View permitted audit log entries for compliance verification",
       "PII masked by default; no upload, edit, configuration, or approval rights",
+    ],
+  },
+  {
+    role: "CAMPAIGN_CREATOR",
+    slug: "campaigns",
+    title: "Campaign Management",
+    subtitle: "Create and maintain marketing offers used by partner file runs",
+    accentColor: "#C0E1D2",
+    badgeBg: "#E5EEE4",
+    demoEmail: "campaign@marketflow.local",
+    permissions: [
+      "Create and update campaign offers",
+      "Configure product, quantity, control-group, and drop-date settings",
+      "Manage campaign schedules for automated runs",
+      "Review campaign configuration history",
     ],
   },
 ];

@@ -5,7 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 import redis
 from sqlalchemy import text
 
-from app.api.v1 import analytics, audit, auth, configuration, notifications, partners, runs, sandbox, users
+from app.api.v1 import analytics, audit, auth, campaigns, configuration, notifications, partners, runs, sandbox, users
 from app.core.config import settings
 from app.core.logging import configure_logging, logger
 from app.db.seed import init_db
@@ -38,6 +38,7 @@ app.add_middleware(
 
 app.include_router(auth.router)
 app.include_router(partners.router)
+app.include_router(campaigns.router)
 app.include_router(users.router)
 app.include_router(audit.router)
 app.include_router(configuration.router)

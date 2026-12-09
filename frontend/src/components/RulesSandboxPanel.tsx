@@ -31,7 +31,7 @@ const labels: Record<string, string> = {
 };
 
 function token() {
-  return localStorage.getItem("mf_token") || "";
+  return sessionStorage.getItem("mf_token") || "";
 }
 
 function pretty(value: unknown) {

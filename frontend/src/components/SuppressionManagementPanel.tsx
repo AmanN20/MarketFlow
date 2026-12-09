@@ -16,7 +16,7 @@ export default function SuppressionManagementPanel() {
   const [requests, setRequests] = useState<RequestItem[]>([]);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
-  const token = () => localStorage.getItem("mf_token") || "";
+  const token = () => sessionStorage.getItem("mf_token") || "";
   const headers = () => ({ Authorization: `Bearer ${token()}` });
   async function refresh() { const response = await fetch("/api/v1/suppression-requests", { headers: headers() }); if (response.ok) setRequests(await response.json()); }
   useEffect(() => { void refresh(); }, []);

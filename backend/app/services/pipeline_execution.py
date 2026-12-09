@@ -46,6 +46,22 @@ PIPELINE_STEPS = (
     "OUTPUT",
 )
 
+# These are the standard mailing attributes retained by ProspectRecord.  Pipeline
+# control fields (status, match key, score, decile, and record id) stay in the
+# run report and lineage rather than being delivered to the mailing house.
+MAIL_OUTPUT_FIELDS = (
+    "first_name",
+    "last_name",
+    "address_1",
+    "city",
+    "state",
+    "zip",
+    "dob",
+    "last_mailed_date",
+)
+
+REJECT_OUTPUT_FIELDS = MAIL_OUTPUT_FIELDS + ("rejected_step", "reason_code", "reason_codes")
+
 
 def _checkpoint(db, run: Run, step: str, *, counts: dict, started: float) -> None:
     payload = {
@@ -225,32 +241,49 @@ def _write_outputs(db, run: Run) -> dict:
         .order_by(ProspectRecord.raw_row_num)
         .all()
     )
-    rows = [
-        {
-            "record_id": record.id,
-            "status": record.status,
+    def mailing_fields(record: ProspectRecord) -> dict:
+        return {
             "first_name": record.first_name,
             "last_name": record.last_name,
             "address_1": record.address_1,
             "city": record.city,
             "state": record.state,
             "zip": record.zip_code,
-            "reason_code": record.reason_code,
-            "match_key": record.match_key,
-            "propensity_score": record.propensity_score,
-            "decile": record.decile,
+            "dob": record.dob,
+            "last_mailed_date": record.last_mailed_date,
         }
-        for record in records
-    ]
-    mail = pl.DataFrame([row for row in rows if row["status"] == "MAILED"]).write_csv()
-    rejects = pl.DataFrame([row for row in rows if row["status"] != "MAILED"]).write_csv()
+
+    mail_rows = [mailing_fields(record) for record in records if record.status == "MAILED"]
+    reject_rows = []
+    for record in records:
+        if record.status == "MAILED":
+            continue
+        reason_codes = [str(code) for code in (record.reason_codes_json or []) if code]
+        reason_code = record.reason_code or (reason_codes[0] if reason_codes else None)
+        if not reason_code:
+            reason_code = {
+                "OVER_CAP": "SELECTION_OVER_CAP",
+            }.get(record.status, f"{record.final_step}_REJECTED")
+        reject_rows.append({
+            **mailing_fields(record),
+            "rejected_step": record.final_step,
+            "reason_code": reason_code,
+            "reason_codes": ";".join(reason_codes or [reason_code]),
+        })
+
+    def write_csv(rows: list[dict], fields: tuple[str, ...]) -> str:
+        # Supplying a schema keeps empty output files useful and predictable.
+        return pl.DataFrame(rows, schema={field: pl.String for field in fields}).write_csv()
+
+    mail = write_csv(mail_rows, MAIL_OUTPUT_FIELDS)
+    rejects = write_csv(reject_rows, REJECT_OUTPUT_FIELDS)
     run.mail_file_uri = storage_client.put_bytes(f"runs/{run.id}/mail.csv", mail.encode())
     run.rejects_file_uri = storage_client.put_bytes(f"runs/{run.id}/rejects.csv", rejects.encode())
     return {
-        "in_count": len(rows),
-        "passed_count": len([row for row in rows if row["status"] == "MAILED"]),
+        "in_count": len(records),
+        "passed_count": len(mail_rows),
         "changed_count": 0,
-        "rejected_count": len([row for row in rows if row["status"] != "MAILED"]),
+        "rejected_count": len(reject_rows),
     }
 
 

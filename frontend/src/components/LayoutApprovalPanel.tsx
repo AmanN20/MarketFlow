@@ -8,7 +8,7 @@ export default function LayoutApprovalPanel() {
   const [comments, setComments] = useState<Record<number, string>>({});
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
-  const token = () => localStorage.getItem("mf_token") || "";
+  const token = () => sessionStorage.getItem("mf_token") || "";
   async function refresh() { const response = await fetch("/api/v1/partners/layout-requests", { headers: { Authorization: `Bearer ${token()}` } }); if (response.ok) setRequests(await response.json()); }
   useEffect(() => { void refresh(); }, []);
   async function decide(id: number, decision: "APPROVE" | "REJECT") { setError(""); setMessage(""); const comment = comments[id]?.trim(); if (!comment) { setError("A comment is required for every layout decision."); return; } const response = await fetch(`/api/v1/partners/layout-requests/${id}/decide`, { method: "POST", headers: { Authorization: `Bearer ${token()}`, "Content-Type": "application/json" }, body: JSON.stringify({ decision, comment }) }); const data = await response.json(); if (!response.ok) setError(data.detail || "Unable to decide layout request"); else { setMessage(`Layout request #${id} ${data.status.toLowerCase()}.`); await refresh(); } }

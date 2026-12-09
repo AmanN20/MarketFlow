@@ -7,7 +7,7 @@ export default function NotificationHistoryPanel() {
   const [error, setError] = useState("");
 
   async function refresh() {
-    const response = await fetch("/api/v1/notifications?limit=50", { headers: { Authorization: `Bearer ${localStorage.getItem("mf_token") || ""}` } });
+    const response = await fetch("/api/v1/notifications?limit=50", { headers: { Authorization: `Bearer ${sessionStorage.getItem("mf_token") || ""}` } });
     if (!response.ok) { setError(await response.text()); return; }
     setError(""); setItems(await response.json());
   }

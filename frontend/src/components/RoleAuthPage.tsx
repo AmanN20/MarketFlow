@@ -71,8 +71,8 @@ export default function RoleAuthPage({ portal }: RoleAuthPageProps) {
         throw new Error(data.detail || "Authentication failed");
       }
 
-      localStorage.setItem("mf_token", data.access_token);
-      localStorage.setItem("mf_user", JSON.stringify(data.user as AuthUser));
+      sessionStorage.setItem("mf_token", data.access_token);
+      sessionStorage.setItem("mf_user", JSON.stringify(data.user as AuthUser));
       navigate(`/${portal.slug}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Request failed");

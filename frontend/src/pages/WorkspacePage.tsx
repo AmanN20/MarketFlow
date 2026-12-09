@@ -8,7 +8,7 @@ export default function WorkspacePage() {
   const [user, setUser] = useState<AuthUser | null>(null);
 
   useEffect(() => {
-    const token = localStorage.getItem("mf_token");
+    const token = sessionStorage.getItem("mf_token");
     if (!token) {
       navigate("/");
       return;
@@ -22,15 +22,15 @@ export default function WorkspacePage() {
       })
       .then((data: AuthUser) => setUser(data))
       .catch(() => {
-        localStorage.removeItem("mf_token");
-        localStorage.removeItem("mf_user");
+      sessionStorage.removeItem("mf_token");
+      sessionStorage.removeItem("mf_user");
         navigate("/");
       });
   }, [navigate]);
 
   function handleLogout() {
-    localStorage.removeItem("mf_token");
-    localStorage.removeItem("mf_user");
+    sessionStorage.removeItem("mf_token");
+    sessionStorage.removeItem("mf_user");
     navigate("/");
   }
 

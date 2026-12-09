@@ -1,0 +1,92 @@
+import { FormEvent, useEffect, useState } from "react";
+import { Edit2, Plus, RefreshCw } from "lucide-react";
+import RoleLayout from "../components/RoleLayout";
+
+interface Partner { id: number; code: string; name: string; }
+interface Campaign {
+  id: number; partner_id: number; partner_code: string; partner_name: string;
+  name: string; product_code: string; max_mail_quantity: number;
+  control_group_pct: number; drop_date: string; run_schedule_cron: string | null;
+}
+interface FormState {
+  partner_id: string; name: string; product_code: string; max_mail_quantity: string;
+  control_group_pct: string; drop_date: string; run_schedule_cron: string;
+}
+
+const blankForm = (): FormState => ({ partner_id: "", name: "", product_code: "", max_mail_quantity: "50000", control_group_pct: "5", drop_date: "", run_schedule_cron: "" });
+
+export default function CampaignPage() {
+  const [partners, setPartners] = useState<Partner[]>([]);
+  const [campaigns, setCampaigns] = useState<Campaign[]>([]);
+  const [form, setForm] = useState<FormState>(blankForm());
+  const [editing, setEditing] = useState<number | null>(null);
+  const [error, setError] = useState("");
+  const [message, setMessage] = useState("");
+  const token = () => sessionStorage.getItem("mf_token") || "";
+  const headers = () => ({ Authorization: `Bearer ${token()}` });
+
+  async function refresh() {
+    const [partnerResponse, campaignResponse] = await Promise.all([
+      fetch("/api/v1/auth/partners", { headers: headers() }),
+      fetch("/api/v1/campaigns", { headers: headers() }),
+    ]);
+    if (partnerResponse.ok) setPartners(await partnerResponse.json());
+    if (campaignResponse.ok) setCampaigns(await campaignResponse.json());
+  }
+
+  useEffect(() => { void refresh(); }, []);
+
+  function edit(item: Campaign) {
+    setEditing(item.id);
+    setMessage(""); setError("");
+    setForm({ partner_id: String(item.partner_id), name: item.name, product_code: item.product_code, max_mail_quantity: String(item.max_mail_quantity), control_group_pct: String(item.control_group_pct), drop_date: item.drop_date, run_schedule_cron: item.run_schedule_cron || "" });
+  }
+
+  function reset() { setEditing(null); setForm(blankForm()); setError(""); }
+
+  async function submit(event: FormEvent) {
+    event.preventDefault(); setError(""); setMessage("");
+    const payload = { partner_id: Number(form.partner_id), name: form.name, product_code: form.product_code, max_mail_quantity: Number(form.max_mail_quantity), control_group_pct: Number(form.control_group_pct), drop_date: form.drop_date, run_schedule_cron: form.run_schedule_cron || null };
+    const response = await fetch(editing ? `/api/v1/campaigns/${editing}` : "/api/v1/campaigns", { method: editing ? "PUT" : "POST", headers: { ...headers(), "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+    if (!response.ok) { setError(await response.text()); return; }
+    reset(); setMessage(editing ? "Campaign updated." : "Campaign created."); await refresh();
+  }
+
+  return <RoleLayout expectedRole="CAMPAIGN_CREATOR" title="Campaign Management" subtitle="Create and maintain marketing offers used by partner file runs" accentColor="#C0E1D2">
+    {() => <div style={{ display: "grid", gap: 18 }}>
+      <div style={headerStyle}><div><h2 style={headingStyle}>Campaigns</h2><p style={subStyle}>Campaigns are marketing offers. Operations selects an existing campaign when uploading a partner file.</p></div><button type="button" onClick={() => void refresh()} style={secondaryButton}><RefreshCw size={14} /> Refresh</button></div>
+      {message && <div style={successStyle}>{message}</div>}
+      <section style={panelStyle}><h3 style={sectionHeading}>{editing ? "Edit campaign" : "Create campaign"}</h3><form onSubmit={submit} style={formGrid}>
+        <label style={labelStyle}>Partner<select required value={form.partner_id} onChange={(e) => setForm({ ...form, partner_id: e.target.value })} style={inputStyle}><option value="">Select partner</option>{partners.map((partner) => <option key={partner.id} value={partner.id}>{partner.name} ({partner.code})</option>)}</select></label>
+        <label style={labelStyle}>Campaign name<input required value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} style={inputStyle} placeholder="AXIS Term Life — December 2026" /></label>
+        <label style={labelStyle}>Product code<input required value={form.product_code} onChange={(e) => setForm({ ...form, product_code: e.target.value })} style={inputStyle} placeholder="TERM_LIFE_2026" /></label>
+        <label style={labelStyle}>Maximum mail quantity<input required type="number" min="1" value={form.max_mail_quantity} onChange={(e) => setForm({ ...form, max_mail_quantity: e.target.value })} style={inputStyle} /></label>
+        <label style={labelStyle}>Control-group percentage<input required type="number" min="0" max="100" step="0.1" value={form.control_group_pct} onChange={(e) => setForm({ ...form, control_group_pct: e.target.value })} style={inputStyle} /></label>
+        <label style={labelStyle}>Drop date<input required type="date" value={form.drop_date} onChange={(e) => setForm({ ...form, drop_date: e.target.value })} style={inputStyle} /></label>
+        <label style={labelStyle}>Optional run schedule (cron)<input value={form.run_schedule_cron} onChange={(e) => setForm({ ...form, run_schedule_cron: e.target.value })} style={inputStyle} placeholder="Leave blank for manual runs" /></label>
+        {error && <div style={errorStyle}>{error}</div>}
+        <div style={{ display: "flex", gap: 8 }}><button type="submit" style={primaryButton}>{editing ? "Save changes" : <><Plus size={14} /> Create campaign</>}</button>{editing && <button type="button" onClick={reset} style={secondaryButton}>Cancel</button>}</div>
+      </form></section>
+      <section style={panelStyle}><h3 style={sectionHeading}>Campaign history</h3><div style={{ overflowX: "auto" }}><table style={tableStyle}><thead><tr><th style={thStyle}>Campaign</th><th style={thStyle}>Partner</th><th style={thStyle}>Product</th><th style={thStyle}>Mail limit</th><th style={thStyle}>Control</th><th style={thStyle}>Drop date</th><th style={thStyle}>Action</th></tr></thead><tbody>{campaigns.map((campaign) => <tr key={campaign.id}><td style={tdStyle}>{campaign.name}</td><td style={tdStyle}>{campaign.partner_name}</td><td style={tdStyle}><code>{campaign.product_code}</code></td><td style={tdStyle}>{campaign.max_mail_quantity.toLocaleString()}</td><td style={tdStyle}>{campaign.control_group_pct}%</td><td style={tdStyle}>{campaign.drop_date}</td><td style={tdStyle}><button type="button" onClick={() => edit(campaign)} style={linkButton}><Edit2 size={13} /> Edit</button></td></tr>)}{campaigns.length === 0 && <tr><td colSpan={7} style={emptyCell}>No campaigns have been created.</td></tr>}</tbody></table></div></section>
+    </div>}
+  </RoleLayout>;
+}
+
+const panelStyle: React.CSSProperties = { background: "#FFFFFF", border: "1px solid #D5DDD6", borderRadius: 8, padding: 20 };
+const headerStyle: React.CSSProperties = { display: "flex", justifyContent: "space-between", gap: 12, alignItems: "center", flexWrap: "wrap" };
+const headingStyle: React.CSSProperties = { margin: 0, fontSize: 18, color: "#0F172A" };
+const sectionHeading: React.CSSProperties = { margin: "0 0 14px", fontSize: 15, color: "#0F172A" };
+const subStyle: React.CSSProperties = { margin: "5px 0 0", color: "#475569", fontSize: 13 };
+const formGrid: React.CSSProperties = { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 12 };
+const labelStyle: React.CSSProperties = { display: "grid", gap: 5, color: "#334155", fontSize: 12, fontWeight: 600 };
+const inputStyle: React.CSSProperties = { width: "100%", boxSizing: "border-box", padding: "8px 9px", border: "1px solid #CBD5E1", borderRadius: 4, background: "#FFFFFF", color: "#0F172A", fontSize: 13 };
+const buttonBase: React.CSSProperties = { display: "inline-flex", alignItems: "center", gap: 6, borderRadius: 5, padding: "8px 11px", fontSize: 12, fontWeight: 600, cursor: "pointer" };
+const primaryButton: React.CSSProperties = { ...buttonBase, border: "1px solid #162623", background: "#162623", color: "#F6F4E8" };
+const secondaryButton: React.CSSProperties = { ...buttonBase, border: "1px solid #C0E1D2", background: "#E5EEE4", color: "#162623" };
+const linkButton: React.CSSProperties = { ...buttonBase, padding: "5px 7px", border: "1px solid #D5DDD6", background: "#FFFFFF", color: "#162623" };
+const tableStyle: React.CSSProperties = { width: "100%", borderCollapse: "collapse", fontSize: 13 };
+const thStyle: React.CSSProperties = { padding: "10px 12px", textAlign: "left", background: "#E5EEE4", color: "#334155", whiteSpace: "nowrap" };
+const tdStyle: React.CSSProperties = { padding: "10px 12px", borderTop: "1px solid #E2E8F0", color: "#1E293B", verticalAlign: "top" };
+const emptyCell: React.CSSProperties = { padding: 24, textAlign: "center", color: "#64748B" };
+const errorStyle: React.CSSProperties = { gridColumn: "1 / -1", padding: 10, borderRadius: 5, background: "#FDECEC", border: "1px solid #DC9B9B", color: "#8B2C2C", fontSize: 12.5 };
+const successStyle: React.CSSProperties = { padding: 10, borderRadius: 5, background: "#E8F7EE", border: "1px solid #A8D5B5", color: "#166534", fontSize: 12.5 };

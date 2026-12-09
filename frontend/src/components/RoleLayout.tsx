@@ -25,7 +25,7 @@ export default function RoleLayout({
   const portal = ROLE_PORTALS.find((p) => p.role === expectedRole)!;
 
   useEffect(() => {
-    const token = localStorage.getItem("mf_token");
+    const token = sessionStorage.getItem("mf_token");
     if (!token) {
       navigate(`/login/${portal.slug}`);
       return;
@@ -46,15 +46,15 @@ export default function RoleLayout({
         }
       })
       .catch(() => {
-        localStorage.removeItem("mf_token");
-        localStorage.removeItem("mf_user");
+        sessionStorage.removeItem("mf_token");
+        sessionStorage.removeItem("mf_user");
         navigate(`/login/${portal.slug}`);
       });
   }, [expectedRole, navigate, portal.slug]);
 
   function handleLogout() {
-    localStorage.removeItem("mf_token");
-    localStorage.removeItem("mf_user");
+    sessionStorage.removeItem("mf_token");
+    sessionStorage.removeItem("mf_user");
     navigate(`/login/${portal.slug}`);
   }
 

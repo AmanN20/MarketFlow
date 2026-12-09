@@ -23,7 +23,7 @@ export default function ConfigurationManagementPanel(_: Props) {
   const [editingId, setEditingId] = useState<number | null>(null);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
-  const token = () => localStorage.getItem("mf_token") || "";
+  const token = () => sessionStorage.getItem("mf_token") || "";
   const headers = () => ({ Authorization: `Bearer ${token()}` });
   const displayReferences = references.filter((item) => item.ref_type !== "SUPPRESSION");
 

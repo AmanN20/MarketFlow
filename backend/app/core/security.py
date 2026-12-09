@@ -17,7 +17,7 @@ from app.core.config import settings
 from app.db.models import User
 from app.db.session import get_db
 
-ROLES = ("ADMIN", "DATA_OPS", "ANALYST", "READ_ONLY")
+ROLES = ("ADMIN", "DATA_OPS", "ANALYST", "READ_ONLY", "CAMPAIGN_CREATOR")
 PRIVILEGED_PII_ROLES = {"ADMIN", "DATA_OPS"}
 bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -90,7 +90,7 @@ def get_accessible_partner_ids(user: User) -> list[int] | None:
     ids = user.partner_ids
     if ids:
         return ids
-    if user.role in ("ADMIN", "DATA_OPS"):
+    if user.role in ("ADMIN", "DATA_OPS", "CAMPAIGN_CREATOR"):
         return None
     return []
 

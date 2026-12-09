@@ -40,7 +40,7 @@ export default function AuditLogPanel({ currentUserId }: AuditLogPanelProps) {
   const [error, setError] = useState("");
 
   const loadEntries = useCallback(async () => {
-    const token = localStorage.getItem("mf_token");
+    const token = sessionStorage.getItem("mf_token");
     if (!token) return;
     setLoading(true);
     setError("");
@@ -68,7 +68,7 @@ export default function AuditLogPanel({ currentUserId }: AuditLogPanelProps) {
   }, [loadEntries]);
 
   useEffect(() => {
-    const token = localStorage.getItem("mf_token");
+    const token = sessionStorage.getItem("mf_token");
     if (!token) return;
     fetch("/api/v1/users", { headers: { Authorization: `Bearer ${token}` } })
       .then((response) => (response.ok ? response.json() : []))

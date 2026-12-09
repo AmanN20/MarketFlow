@@ -1,24 +1,120 @@
 import { useEffect, useState } from "react";
-import { RefreshCw } from "lucide-react";
+import { Download, RefreshCw } from "lucide-react";
 
 interface Run { run_id: string; partner_id: number; campaign_id: number; status: string; current_step: string; created_at: string | null; }
 interface Metric { step_name: string; metric_name: string; in_count: number; passed_count: number; changed_count: number; rejected_count: number; tolerance_status: string; reason_breakdown: Record<string, number>; }
+interface RecordResult { record_id: string; input_row: number; status: string; final_step: string; reason_code: string | null; reason_codes: string[]; values: Record<string, string | null>; }
+
+const PIPELINE_STAGES = ["INTAKE", "VALIDATION", "HYGIENE", "CASS", "NCOA", "MATCH_KEY", "DEDUPLICATION", "SUPPRESSION", "SELECTION", "OUTPUT"];
+
 export default function RunMetricsPanel() {
   const [runs, setRuns] = useState<Run[]>([]);
   const [selected, setSelected] = useState("");
   const [metrics, setMetrics] = useState<Metric[]>([]);
+  const [records, setRecords] = useState<RecordResult[]>([]);
   const [reviewComment, setReviewComment] = useState("");
   const [error, setError] = useState("");
-  const token = () => localStorage.getItem("mf_token") || "";
+  const token = () => sessionStorage.getItem("mf_token") || "";
   const headers = () => ({ Authorization: `Bearer ${token()}` });
-  async function refreshRuns() { const response = await fetch("/api/v1/runs", { headers: headers() }); if (response.ok) setRuns(await response.json()); }
-  async function refreshMetrics(runId: string) { if (!runId) { setMetrics([]); return; } const response = await fetch(`/api/v1/runs/${runId}/metrics`, { headers: headers() }); if (response.ok) setMetrics((await response.json()).metrics); }
-  useEffect(() => { void refreshRuns(); }, []);
-  useEffect(() => { void refreshMetrics(selected); }, [selected]);
-  async function evaluate() { if (!selected) return; const response = await fetch(`/api/v1/runs/${selected}/evaluate-tolerances`, { method: "POST", headers: headers() }); if (!response.ok) setError(await response.text()); else { setError(""); setMetrics((await response.json()).metrics); await refreshRuns(); } }
-  async function submitDecision(decision: "APPROVE" | "REJECT") { if (!selected || !reviewComment.trim()) { setError("A decision comment is required."); return; } const response = await fetch(`/api/v1/runs/${selected}/decision`, { method: "POST", headers: { ...headers(), "Content-Type": "application/json" }, body: JSON.stringify({ decision, comment: reviewComment.trim() }) }); if (!response.ok) setError(await response.text()); else { setError(""); setReviewComment(""); await refreshRuns(); } }
   const selectedRun = runs.find((run) => run.run_id === selected);
-  return <section style={panelStyle}><div style={headerStyle}><div><h2 style={headingStyle}>Pipeline Run Metrics</h2><p style={descriptionStyle}>Review counts and configured tolerance status for each completed processing station.</p></div><button type="button" onClick={() => void refreshRuns()} style={iconButton}><RefreshCw size={15} /></button></div><label style={labelStyle}>Pipeline run<select value={selected} onChange={(event) => setSelected(event.target.value)} style={inputStyle}><option value="">Select a run</option>{runs.map((run) => <option key={run.run_id} value={run.run_id}>{run.run_id.slice(0, 8)} · Partner {run.partner_id} · {run.status}</option>)}</select></label>{error && <div style={errorStyle}>{error}</div>}{selected && <>{selectedRun?.status === "NEEDS_REVIEW" && <div style={reviewBox}><strong>Stop threshold breached</strong><p style={descriptionStyle}>Submit a continuation or rejection request. An Admin checker must approve the decision.</p><textarea value={reviewComment} onChange={(event) => setReviewComment(event.target.value)} placeholder="Explain the review decision" style={textareaStyle} /><div style={{ display: "flex", gap: 8, marginTop: 8 }}><button type="button" onClick={() => void submitDecision("APPROVE")} style={primaryButton}>Request continuation</button><button type="button" onClick={() => void submitDecision("REJECT")} style={rejectButton}>Request rejection</button></div></div>}<div style={{ display: "flex", justifyContent: "flex-end", marginTop: 12 }}><button type="button" onClick={() => void evaluate()} style={primaryButton}>Evaluate tolerances</button></div><div style={{ overflowX: "auto", marginTop: 14 }}><table style={tableStyle}><thead><tr style={headerRow}><th style={thStyle}>Step</th><th style={thStyle}>In</th><th style={thStyle}>Passed</th><th style={thStyle}>Changed</th><th style={thStyle}>Rejected</th><th style={thStyle}>Tolerance</th><th style={thStyle}>Reasons</th></tr></thead><tbody>{metrics.map((metric) => <tr key={`${metric.step_name}-${metric.metric_name}`} style={bodyRow}><td style={tdStyle}>{metric.step_name}</td><td style={tdStyle}>{metric.in_count}</td><td style={tdStyle}>{metric.passed_count}</td><td style={tdStyle}>{metric.changed_count}</td><td style={tdStyle}>{metric.rejected_count}</td><td style={tdStyle}><span style={statusStyle(metric.tolerance_status)}>{metric.tolerance_status}</span></td><td style={tdStyle}>{Object.entries(metric.reason_breakdown).map(([reason, count]) => `${reason}: ${count}`).join(", ") || "—"}</td></tr>)}{metrics.length === 0 && <tr><td colSpan={7} style={emptyCell}>No completed step metrics for this run yet.</td></tr>}</tbody></table></div></>}</section>;
+
+  async function refreshRuns() {
+    const response = await fetch("/api/v1/runs", { headers: headers() });
+    if (response.ok) setRuns(await response.json());
+  }
+  async function refreshMetrics(runId: string) {
+    if (!runId) { setMetrics([]); return; }
+    const response = await fetch(`/api/v1/runs/${runId}/metrics`, { headers: headers() });
+    if (response.ok) setMetrics((await response.json()).metrics);
+  }
+  async function refreshRecords(runId: string) {
+    if (!runId) { setRecords([]); return; }
+    const response = await fetch(`/api/v1/runs/${runId}/records?limit=500`, { headers: headers() });
+    if (response.ok) setRecords((await response.json()).records);
+  }
+  useEffect(() => { void refreshRuns(); }, []);
+  useEffect(() => { void refreshMetrics(selected); void refreshRecords(selected); }, [selected]);
+  useEffect(() => {
+    if (!selected || !selectedRun || ["COMPLETED", "FAILED", "REJECTED_INTAKE", "REJECTED_BY_USER"].includes(selectedRun.status)) return;
+    const timer = window.setInterval(() => { void refreshRuns(); void refreshMetrics(selected); void refreshRecords(selected); }, 3000);
+    return () => window.clearInterval(timer);
+  }, [selected, selectedRun?.status, selectedRun?.current_step]);
+
+  async function evaluate() {
+    if (!selected) return;
+    const response = await fetch(`/api/v1/runs/${selected}/evaluate-tolerances`, { method: "POST", headers: headers() });
+    if (!response.ok) setError(await response.text()); else { setError(""); setMetrics((await response.json()).metrics); await refreshRuns(); }
+  }
+  async function submitDecision(decision: "APPROVE" | "REJECT") {
+    if (!selected || !reviewComment.trim()) { setError("A decision comment is required."); return; }
+    const response = await fetch(`/api/v1/runs/${selected}/decision`, { method: "POST", headers: { ...headers(), "Content-Type": "application/json" }, body: JSON.stringify({ decision, comment: reviewComment.trim() }) });
+    if (!response.ok) setError(await response.text()); else { setError(""); setReviewComment(""); await refreshRuns(); }
+  }
+  async function downloadOutput(kind: "mail" | "rejects") {
+    if (!selected) return;
+    const response = await fetch(`/api/v1/runs/${selected}/downloads/${kind}`, { headers: headers() });
+    if (!response.ok) { setError(await response.text()); return; }
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `${selected}_${kind}.csv`;
+    link.click();
+    URL.revokeObjectURL(url);
+  }
+
+  return <section style={panelStyle}>
+    <div style={headerStyle}><div><h2 style={headingStyle}>Pipeline Run Metrics</h2><p style={descriptionStyle}>Review pipeline progress, station counts, and record-level outcomes.</p></div><button type="button" onClick={() => void refreshRuns()} style={iconButton}><RefreshCw size={15} /></button></div>
+    <label style={labelStyle}>Pipeline run<select value={selected} onChange={(event) => setSelected(event.target.value)} style={inputStyle}><option value="">Select a run</option>{runs.map((run) => <option key={run.run_id} value={run.run_id}>{run.run_id.slice(0, 8)} · Partner {run.partner_id} · {run.status}</option>)}</select></label>
+    {selectedRun && <PipelineWaterfall run={selectedRun} />}
+    {error && <div style={errorStyle}>{error}</div>}
+    {selected && <>
+      {selectedRun?.status === "NEEDS_REVIEW" && <div style={reviewBox}><strong>Stop threshold breached</strong><p style={descriptionStyle}>Submit a continuation or rejection request. An Admin checker must approve the decision.</p><textarea value={reviewComment} onChange={(event) => setReviewComment(event.target.value)} placeholder="Explain the review decision" style={textareaStyle} /><div style={{ display: "flex", gap: 8, marginTop: 8 }}><button type="button" onClick={() => void submitDecision("APPROVE")} style={primaryButton}>Request continuation</button><button type="button" onClick={() => void submitDecision("REJECT")} style={rejectButton}>Request rejection</button></div></div>}
+      <div style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap", marginTop: 12 }}><button type="button" onClick={() => void evaluate()} style={primaryButton}>Evaluate tolerances</button>{selectedRun?.status === "COMPLETED" && <div style={{ display: "flex", gap: 8 }}><button type="button" onClick={() => void downloadOutput("mail")} style={downloadButton}><Download size={13} /> Final mail file</button><button type="button" onClick={() => void downloadOutput("rejects")} style={downloadButton}><Download size={13} /> Reject file</button></div>}</div>
+      <div style={{ overflowX: "auto", marginTop: 14 }}><table style={tableStyle}><thead><tr style={headerRow}><th style={thStyle}>Step</th><th style={thStyle}>In</th><th style={thStyle}>Passed</th><th style={thStyle}>Changed</th><th style={thStyle}>Rejected</th><th style={thStyle}>Tolerance</th><th style={thStyle}>Reasons</th></tr></thead><tbody>{metrics.map((metric) => <MetricRow key={`${metric.step_name}-${metric.metric_name}`} metric={metric} records={records.filter((record) => record.final_step === metric.step_name)} />)}{metrics.length === 0 && <tr><td colSpan={7} style={emptyCell}>No completed step metrics for this run yet.</td></tr>}</tbody></table></div>
+    </>}
+  </section>;
+}
+
+function MetricRow({ metric, records }: { metric: Metric; records: RecordResult[] }) {
+  const [expanded, setExpanded] = useState(false);
+  return <>
+    <tr style={{ ...bodyRow, cursor: "pointer" }} onClick={() => setExpanded((value) => !value)} aria-expanded={expanded}>
+      <td style={tdStyle}><span style={expandIcon}>{expanded ? "▾" : "▸"}</span>{metric.step_name}</td><td style={tdStyle}>{metric.in_count}</td><td style={tdStyle}>{metric.passed_count}</td><td style={tdStyle}>{metric.changed_count}</td><td style={tdStyle}>{metric.rejected_count}</td><td style={tdStyle}><span style={statusStyle(metric.tolerance_status)}>{metric.tolerance_status}</span></td><td style={tdStyle}>{Object.entries(metric.reason_breakdown).map(([reason, count]) => `${reason}: ${count}`).join(", ") || (records.length ? `${records.length} affected record${records.length === 1 ? "" : "s"}` : "—")}</td>
+    </tr>
+    {expanded && <tr><td colSpan={7} style={expandedCell}>{records.length === 0 ? <span style={noRecords}>No record-level outcomes are associated with this stage.</span> : <div style={recordTableWrap}><table style={recordTable}><thead><tr><th style={detailTh}>Input row</th><th style={detailTh}>Status</th><th style={detailTh}>Record data</th><th style={detailTh}>Reason</th></tr></thead><tbody>{records.map((record) => <tr key={record.record_id}><td style={detailTd}>{record.input_row}</td><td style={detailTd}>{record.status}</td><td style={detailTd}>{Object.entries(record.values || {}).filter(([, value]) => value).map(([key, value]) => `${key}: ${value}`).join(" · ") || "—"}</td><td style={detailTd}>{record.reason_code || record.reason_codes?.join(", ") || "No rejection reason"}</td></tr>)}</tbody></table></div>}</td></tr>}
+  </>;
+}
+
+function PipelineWaterfall({ run }: { run: Run }) {
+  const [records, setRecords] = useState<RecordResult[]>([]);
+  const [expanded, setExpanded] = useState<string | null>(null);
+  const currentIndex = Math.max(0, PIPELINE_STAGES.indexOf(run.current_step));
+  const terminal = run.status === "COMPLETED";
+  const progress = terminal ? 100 : Math.round((currentIndex / (PIPELINE_STAGES.length - 1)) * 100);
+  useEffect(() => {
+    const authToken = sessionStorage.getItem("mf_token") || "";
+    fetch(`/api/v1/runs/${run.run_id}/records?limit=500`, { headers: { Authorization: `Bearer ${authToken}` } })
+      .then((response) => response.ok ? response.json() : { records: [] })
+      .then((data) => setRecords(data.records || []))
+      .catch(() => setRecords([]));
+  }, [run.run_id, run.current_step, run.status]);
+  return <div style={waterfallStyle} aria-label="Pipeline progress">
+    <div style={waterfallHeader}><strong>Pipeline progress — click a stage for record details</strong><span style={statusStyle(run.status === "NEEDS_REVIEW" || run.status === "FAILED" ? "STOP" : "OK")}>{run.status}</span></div>
+    <div style={progressTrack}><div style={{ ...progressFill, width: `${progress}%`, background: run.status === "FAILED" || run.status === "NEEDS_REVIEW" ? "#D97706" : "#236B55" }} /></div>
+    <div style={stageGrid}>{PIPELINE_STAGES.map((stage, index) => {
+      const done = terminal || index < currentIndex;
+      const current = !terminal && index === currentIndex;
+      const failed = run.status === "FAILED" && current;
+      const affected = records.filter((record) => record.final_step === stage);
+      const isExpanded = expanded === stage;
+      return <div key={stage} style={stageItem}>
+        <button type="button" onClick={() => setExpanded(isExpanded ? null : stage)} style={stageButton}><div style={stageDot(done, current, failed)}>{done ? "✓" : index + 1}</div><span style={{ ...stageLabel, fontWeight: current ? 700 : 500 }}>{stage.replace("_", " ")}</span><small style={stageCount}>{affected.length ? `${affected.length} record${affected.length === 1 ? "" : "s"}` : ""}</small></button>
+        {isExpanded && <div style={stageDetails}>{affected.length ? affected.slice(0, 100).map((record) => <div key={record.record_id} style={recordRow}><strong>Row {record.input_row}</strong><span>{record.status}</span><span>{record.reason_code || "No rejection reason"}</span></div>) : <span style={noRecords}>No records stopped at this stage.</span>}</div>}
+      </div>;
+    })}</div>
+    <div style={waterfallCaption}>{terminal ? "All pipeline stations completed. Expand a stage to inspect affected records." : `Currently processing: ${run.current_step.replace("_", " ")}.`}</div>
+  </div>;
 }
 
 const panelStyle: React.CSSProperties = { background: "#FFFFFF", border: "1px solid #D5DDD6", borderRadius: 8, padding: 20, boxShadow: "0 1px 2px rgba(15,23,42,0.04)" };
@@ -34,9 +130,30 @@ const headerRow: React.CSSProperties = { background: "#E5EEE4", textAlign: "left
 const bodyRow: React.CSSProperties = { borderTop: "1px solid #E2E8F0" };
 const thStyle: React.CSSProperties = { padding: "9px 10px", color: "#334155", fontWeight: 600 };
 const tdStyle: React.CSSProperties = { padding: "9px 10px", color: "#1E293B", verticalAlign: "top" };
+const expandIcon: React.CSSProperties = { display: "inline-block", width: 16, color: "#236B55", fontWeight: 700 };
+const expandedCell: React.CSSProperties = { padding: 0, background: "#F8FBF7", borderTop: "1px solid #D5DDD6" };
+const recordTableWrap: React.CSSProperties = { padding: "10px 14px 12px 32px", overflowX: "auto" };
+const recordTable: React.CSSProperties = { width: "100%", borderCollapse: "collapse", fontSize: 11.5 };
+const detailTh: React.CSSProperties = { padding: "7px 8px", textAlign: "left", background: "#E5EEE4", color: "#334155", whiteSpace: "nowrap" };
+const detailTd: React.CSSProperties = { padding: "7px 8px", borderTop: "1px solid #E2E8F0", color: "#334155", verticalAlign: "top" };
 const emptyCell: React.CSSProperties = { padding: 20, textAlign: "center", color: "#64748B" };
 const errorStyle: React.CSSProperties = { padding: 10, marginTop: 12, background: "#FDECEC", border: "1px solid #DC9B9B", color: "#8B2C2C", borderRadius: 5, fontSize: 12.5 };
 const reviewBox: React.CSSProperties = { marginTop: 14, padding: 14, border: "1px solid #F4C36A", background: "#FFFBEB", borderRadius: 6 };
 const textareaStyle: React.CSSProperties = { width: "100%", minHeight: 64, padding: 8, border: "1px solid #CBD5E1", borderRadius: 4, fontSize: 12.5, resize: "vertical", boxSizing: "border-box" };
 const rejectButton: React.CSSProperties = { padding: "8px 11px", border: "1px solid #DC9B9B", borderRadius: 5, background: "#FDECEC", color: "#8B2C2C", fontSize: 12, fontWeight: 600, cursor: "pointer" };
+const downloadButton: React.CSSProperties = { display: "inline-flex", alignItems: "center", gap: 5, padding: "8px 11px", border: "1px solid #C0E1D2", borderRadius: 5, background: "#E5EEE4", color: "#162623", fontSize: 12, fontWeight: 600, cursor: "pointer" };
+const waterfallStyle: React.CSSProperties = { marginTop: 16, padding: 14, border: "1px solid #D5DDD6", borderRadius: 6, background: "#F8FBF7" };
+const waterfallHeader: React.CSSProperties = { display: "flex", justifyContent: "space-between", alignItems: "center", color: "#0F172A", fontSize: 13 };
+const progressTrack: React.CSSProperties = { height: 7, background: "#DDE7DF", borderRadius: 8, margin: "12px 0 14px", overflow: "hidden" };
+const progressFill: React.CSSProperties = { height: "100%", borderRadius: 8, transition: "width 300ms ease" };
+const stageGrid: React.CSSProperties = { display: "grid", gridTemplateColumns: "repeat(10, minmax(58px, 1fr))", gap: 6, overflowX: "auto" };
+const stageItem: React.CSSProperties = { display: "grid", justifyItems: "center", gap: 5, minWidth: 58 };
+const stageButton: React.CSSProperties = { display: "grid", justifyItems: "center", gap: 5, border: 0, background: "transparent", cursor: "default", padding: 2, pointerEvents: "none" };
+const stageLabel: React.CSSProperties = { fontSize: 9.5, color: "#475569", textAlign: "center", whiteSpace: "nowrap" };
+const stageCount: React.CSSProperties = { fontSize: 9, color: "#64748B", minHeight: 11 };
+const stageDetails: React.CSSProperties = { gridColumn: "1 / -1", width: "min(520px, 90vw)", maxHeight: 180, overflowY: "auto", padding: 8, border: "1px solid #D5DDD6", borderRadius: 5, background: "#FFFFFF", textAlign: "left" };
+const recordRow: React.CSSProperties = { display: "grid", gridTemplateColumns: "60px 1fr 2fr", gap: 8, padding: "5px 0", borderBottom: "1px solid #F1F5F9", fontSize: 10.5, color: "#334155" };
+const noRecords: React.CSSProperties = { display: "block", padding: 6, color: "#64748B", fontSize: 10.5 };
+const waterfallCaption: React.CSSProperties = { marginTop: 12, color: "#64748B", fontSize: 11.5 };
 function statusStyle(status: string): React.CSSProperties { const stop = status === "STOP"; const warn = status === "WARN"; return { display: "inline-block", borderRadius: 10, padding: "3px 7px", fontSize: 10.5, fontWeight: 700, color: stop ? "#991B1B" : warn ? "#92400E" : "#166534", background: stop ? "#FEE2E2" : warn ? "#FEF3C7" : "#DCFCE7" }; }
+function stageDot(done: boolean, current: boolean, failed: boolean): React.CSSProperties { return { display: "grid", placeItems: "center", width: 24, height: 24, borderRadius: "50%", background: failed ? "#FEE2E2" : done ? "#DCFCE7" : current ? "#FEF3C7" : "#E2E8F0", color: failed ? "#991B1B" : done ? "#166534" : current ? "#92400E" : "#64748B", border: current ? "2px solid #D97706" : "1px solid transparent", fontSize: 10, fontWeight: 700 }; }

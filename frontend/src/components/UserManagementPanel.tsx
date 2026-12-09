@@ -24,6 +24,7 @@ const ROLE_OPTIONS: { value: UserRole; label: string }[] = [
   { value: "DATA_OPS", label: "Data Operations" },
   { value: "ANALYST", label: "Analyst" },
   { value: "READ_ONLY", label: "Read-only" },
+  { value: "CAMPAIGN_CREATOR", label: "Campaign Creator" },
 ];
 
 export default function UserManagementPanel({ currentUser, partners }: UserManagementPanelProps) {
@@ -46,7 +47,7 @@ export default function UserManagementPanel({ currentUser, partners }: UserManag
   const [formError, setFormError] = useState<string | null>(null);
 
   function getToken(): string {
-    return localStorage.getItem("mf_token") || "";
+    return sessionStorage.getItem("mf_token") || "";
   }
 
   async function loadUsers() {
