@@ -9,7 +9,7 @@ from pathlib import PurePath
 
 import polars as pl
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 
 from app.core.security import require_roles
@@ -18,6 +18,7 @@ from app.db.models import (
     DoNotMailRecord,
     InactiveBankCustomer,
     Policyholder,
+    ApprovalRequest,
     PriorResponder,
     ReferenceVersion,
     RulesetVersion,
@@ -50,6 +51,19 @@ class RulesetPayload(BaseModel):
     scoring_config: dict = Field(default_factory=dict)
     effective_from: datetime | None = None
     effective_to: datetime | None = None
+
+
+class SuppressionDecision(BaseModel):
+    decision: str
+    comment: str = Field(min_length=1, max_length=1000)
+
+    @field_validator("decision")
+    @classmethod
+    def valid_decision(cls, value: str) -> str:
+        value = value.strip().upper()
+        if value not in {"APPROVE", "REJECT"}:
+            raise ValueError("Decision must be APPROVE or REJECT")
+        return value
 
 
 def _serialize_ruleset(item: RulesetVersion) -> dict:
@@ -162,7 +176,7 @@ def _set_exclusion_rows_active(db: Session, ref_type: str, reference_version_id:
 
 @router.get("/reference-data")
 def list_reference_versions(
-    _: User = Depends(require_roles("ADMIN")),
+    _: User = Depends(require_roles("ADMIN", "DATA_OPS")),
     db: Session = Depends(get_db),
 ) -> list[dict]:
     versions = db.query(ReferenceVersion).order_by(ReferenceVersion.ref_type, ReferenceVersion.version_number.desc()).all()
@@ -174,12 +188,14 @@ async def upload_reference_data(
     ref_type: str,
     file: UploadFile = File(...),
     effective_from: str | None = Form(default=None),
-    admin: User = Depends(require_roles("ADMIN")),
+    current_user: User = Depends(require_roles("ADMIN", "DATA_OPS")),
     db: Session = Depends(get_db),
 ) -> dict:
     ref_type = ref_type.upper()
     if ref_type not in REFERENCE_REQUIREMENTS:
         raise HTTPException(status_code=400, detail=f"Unsupported reference type: {ref_type}")
+    if current_user.role != "ADMIN" and ref_type not in EXCLUSION_TYPES:
+        raise HTTPException(status_code=403, detail="Only Admin users can upload postal reference data")
     data = await file.read()
     if not data:
         raise HTTPException(status_code=400, detail="Reference file is empty")
@@ -203,7 +219,7 @@ async def upload_reference_data(
         original_file_name=file.filename,
         status="VALIDATED" if not errors else "INVALID",
         validation_errors_json=errors,
-        uploaded_by=admin.id,
+        uploaded_by=current_user.id,
         effective_from=effective,
         is_active=False,
     )
@@ -211,20 +227,29 @@ async def upload_reference_data(
     db.flush()
     if not errors and ref_type in EXCLUSION_TYPES:
         _persist_exclusion_rows(db, ref_type, item.id, data, file.filename or "reference.csv")
-    log_audit(db, user_id=admin.id, action="REFERENCE_DATA_UPLOADED", entity_type="REFERENCE_VERSION", entity_id=item.id, new_value={"ref_type": ref_type, "version": version, "status": item.status, "record_count": record_count})
+    log_audit(db, user_id=current_user.id, action="REFERENCE_DATA_UPLOADED", entity_type="REFERENCE_VERSION", entity_id=item.id, new_value={"ref_type": ref_type, "version": version, "status": item.status, "record_count": record_count})
+    approval_request_id: int | None = None
+    if current_user.role == "DATA_OPS" and not errors:
+        request = ApprovalRequest(
+            entity_type="SUPPRESSION_LIST",
+            entity_id=str(item.id),
+            payload_json={"reference_version_id": item.id, "ref_type": ref_type, "version": version},
+            status="PENDING",
+            maker_id=current_user.id,
+        )
+        db.add(request)
+        db.flush()
+        approval_request_id = request.id
+        log_audit(db, user_id=current_user.id, action="SUPPRESSION_UPLOAD_SUBMITTED", entity_type="APPROVAL_REQUEST", entity_id=request.id, new_value={"reference_version_id": item.id, "ref_type": ref_type})
     db.commit()
-    return _serialize_reference(item)
+    result = _serialize_reference(item)
+    if current_user.role == "DATA_OPS" and not errors:
+        result["approval_status"] = "PENDING"
+        result["approval_request_id"] = approval_request_id
+    return result
 
 
-@router.post("/reference-data/{reference_id}/publish")
-def publish_reference_data(
-    reference_id: int,
-    admin: User = Depends(require_roles("ADMIN")),
-    db: Session = Depends(get_db),
-) -> dict:
-    item = db.query(ReferenceVersion).filter(ReferenceVersion.id == reference_id).first()
-    if not item:
-        raise HTTPException(status_code=404, detail="Reference version not found")
+def _publish_reference_version(db: Session, item: ReferenceVersion, admin: User, *, audit_action: str = "REFERENCE_DATA_PUBLISHED") -> None:
     if item.status != "VALIDATED":
         raise HTTPException(status_code=400, detail="Only validated reference versions can be published")
     previous = db.query(ReferenceVersion).filter(ReferenceVersion.ref_type == item.ref_type, ReferenceVersion.status == "PUBLISHED").all()
@@ -237,9 +262,84 @@ def publish_reference_data(
     item.published_by = admin.id
     item.published_at = datetime.now(timezone.utc)
     _set_exclusion_rows_active(db, item.ref_type, item.id, True)
-    log_audit(db, user_id=admin.id, action="REFERENCE_DATA_PUBLISHED", entity_type="REFERENCE_VERSION", entity_id=item.id, new_value={"ref_type": item.ref_type, "version": item.version_number})
+    log_audit(db, user_id=admin.id, action=audit_action, entity_type="REFERENCE_VERSION", entity_id=item.id, new_value={"ref_type": item.ref_type, "version": item.version_number})
+
+
+@router.post("/reference-data/{reference_id}/publish")
+def publish_reference_data(
+    reference_id: int,
+    admin: User = Depends(require_roles("ADMIN")),
+    db: Session = Depends(get_db),
+) -> dict:
+    item = db.query(ReferenceVersion).filter(ReferenceVersion.id == reference_id).first()
+    if not item:
+        raise HTTPException(status_code=404, detail="Reference version not found")
+    if item.ref_type in EXCLUSION_TYPES and item.uploaded_by != admin.id:
+        pending_request = db.query(ApprovalRequest).filter(
+            ApprovalRequest.entity_type == "SUPPRESSION_LIST",
+            ApprovalRequest.entity_id == str(item.id),
+            ApprovalRequest.status == "PENDING",
+        ).first()
+        if pending_request:
+            raise HTTPException(status_code=409, detail="Use the suppression approval workflow for this upload")
+    _publish_reference_version(db, item, admin)
     db.commit()
     return _serialize_reference(item)
+
+
+@router.get("/suppression-requests")
+def list_suppression_requests(
+    current_user: User = Depends(require_roles("ADMIN", "DATA_OPS")),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    query = db.query(ApprovalRequest).filter(ApprovalRequest.entity_type == "SUPPRESSION_LIST").order_by(ApprovalRequest.created_at.desc())
+    if current_user.role != "ADMIN":
+        query = query.filter(ApprovalRequest.maker_id == current_user.id)
+    return [
+        {
+            "id": request.id,
+            "status": request.status,
+            "maker_id": request.maker_id,
+            "checker_id": request.checker_id,
+            "comment": request.comment,
+            "payload": request.payload_json,
+            "created_at": request.created_at.isoformat(),
+            "decided_at": request.decided_at.isoformat() if request.decided_at else None,
+        }
+        for request in query.all()
+    ]
+
+
+@router.post("/suppression-requests/{request_id}/decide")
+def decide_suppression_request(
+    request_id: int,
+    payload: SuppressionDecision,
+    admin: User = Depends(require_roles("ADMIN")),
+    db: Session = Depends(get_db),
+) -> dict:
+    request = db.query(ApprovalRequest).filter(ApprovalRequest.id == request_id, ApprovalRequest.entity_type == "SUPPRESSION_LIST").first()
+    if not request:
+        raise HTTPException(status_code=404, detail="Suppression approval request not found")
+    if request.status != "PENDING":
+        raise HTTPException(status_code=400, detail="Suppression approval request is already decided")
+    if request.maker_id == admin.id:
+        raise HTTPException(status_code=403, detail="Maker cannot approve their own suppression upload")
+    reference_id = int((request.payload_json or {}).get("reference_version_id", request.entity_id))
+    item = db.query(ReferenceVersion).filter(ReferenceVersion.id == reference_id).first()
+    if not item:
+        raise HTTPException(status_code=404, detail="Suppression reference version not found")
+    request.status = "APPROVED" if payload.decision == "APPROVE" else "REJECTED"
+    request.checker_id = admin.id
+    request.comment = payload.comment
+    request.decided_at = datetime.now(timezone.utc)
+    if payload.decision == "APPROVE":
+        _publish_reference_version(db, item, admin, audit_action="SUPPRESSION_LIST_APPROVED")
+    else:
+        item.status = "RETIRED"
+        item.is_active = False
+    log_audit(db, user_id=admin.id, action="SUPPRESSION_REQUEST_DECIDED", entity_type="APPROVAL_REQUEST", entity_id=request.id, new_value={"decision": request.status, "comment": payload.comment, "reference_version_id": item.id, "maker_id": request.maker_id})
+    db.commit()
+    return {"id": request.id, "status": request.status, "checker_id": request.checker_id, "comment": request.comment}
 
 
 @router.get("/rulesets")

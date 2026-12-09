@@ -1,6 +1,7 @@
 from fastapi.testclient import TestClient
 
 from app.main import app
+from app.db.models import ReferenceVersion
 from app.db.session import SessionLocal
 from app.services.suppression import find_suppression_reasons
 
@@ -9,6 +10,15 @@ def _login(client: TestClient) -> dict:
     response = client.post(
         "/api/v1/auth/login",
         json={"email": "admin@marketflow.local", "password": "MarketFlow!2026"},
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _login_as(client: TestClient, email: str) -> dict:
+    response = client.post(
+        "/api/v1/auth/login",
+        json={"email": email, "password": "MarketFlow!2026"},
     )
     assert response.status_code == 200, response.text
     return response.json()
@@ -98,3 +108,46 @@ def test_named_exclusion_dataset_is_persisted_and_used_by_suppression_lookup() -
         finally:
             db.close()
         assert "SUPP_DECEASED" in reasons
+
+
+def test_data_ops_suppression_upload_requires_admin_approval() -> None:
+    with TestClient(app) as client:
+        ops_login = _login_as(client, "ops@marketflow.local")
+        ops_headers = {"Authorization": f"Bearer {ops_login['access_token']}"}
+        response = client.post(
+            "/api/v1/reference-data/DO_NOT_MAIL/upload",
+            headers=ops_headers,
+            files={
+                "file": (
+                    "do-not-mail-workflow.csv",
+                    b"first_name,last_name,address_std,zip5\nWorkflow,Test,1 MAIN ST,60609\n",
+                    "text/csv",
+                )
+            },
+        )
+        assert response.status_code == 201, response.text
+        item = response.json()
+        assert item["approval_status"] == "PENDING"
+        assert item["status"] == "VALIDATED"
+        assert item["approval_request_id"]
+
+        admin_login = _login(client)
+        admin_headers = {"Authorization": f"Bearer {admin_login['access_token']}"}
+        requests = client.get("/api/v1/suppression-requests", headers=admin_headers)
+        assert requests.status_code == 200, requests.text
+        request = next(item for item in requests.json() if item["id"] == response.json()["approval_request_id"])
+        decided = client.post(
+            f"/api/v1/suppression-requests/{request['id']}/decide",
+            headers=admin_headers,
+            json={"decision": "APPROVE", "comment": "Validated synthetic suppression file."},
+        )
+        assert decided.status_code == 200, decided.text
+        assert decided.json()["status"] == "APPROVED"
+
+        db = SessionLocal()
+        try:
+            active = db.query(ReferenceVersion).filter_by(id=item["id"]).first()
+            assert active.status == "PUBLISHED"
+            assert active.is_active is True
+        finally:
+            db.close()

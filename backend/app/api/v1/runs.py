@@ -17,6 +17,7 @@ from app.db.models import Campaign, Partner, PartnerLayout, ReferenceVersion, Ru
 from app.db.session import get_db
 from app.services.audit import log_audit
 from app.services.deduplication import deduplicate_run
+from app.services.suppression import suppress_run
 from app.services.storage import storage_client
 
 router = APIRouter(prefix="/api/v1/runs", tags=["Pipeline Runs"])
@@ -195,3 +196,33 @@ def run_deduplication(
     )
     db.commit()
     return {"run_id": run_id, **_serialize_deduplication(summary)}
+
+
+@router.post("/{run_id}/suppress")
+def run_suppression(
+    run_id: str,
+    user: User = Depends(require_roles("ADMIN", "DATA_OPS")),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Execute named suppression datasets for a deduplicated run."""
+    run = db.query(Run).filter(Run.id == run_id).first()
+    if run is None:
+        raise HTTPException(status_code=404, detail="Run not found")
+    enforce_partner_scope(user, run.partner_id)
+    if run.status in {"REJECTED_INTAKE", "REJECTED_BY_USER", "COMPLETED"}:
+        raise HTTPException(status_code=409, detail=f"Run status {run.status} cannot be suppressed")
+    try:
+        summary = suppress_run(db, run_id=run_id, partner_id=run.partner_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    db.commit()
+    log_audit(
+        db,
+        user_id=user.id,
+        action="PIPELINE_SUPPRESSION_COMPLETED",
+        entity_type="RUN",
+        entity_id=run_id,
+        new_value={"in_count": summary.in_count, "passed_count": summary.passed_count, "suppressed_count": summary.suppressed_count, "reason_breakdown": summary.reason_breakdown},
+    )
+    db.commit()
+    return {"run_id": run_id, "step_name": "SUPPRESSION", "in_count": summary.in_count, "passed_count": summary.passed_count, "suppressed_count": summary.suppressed_count, "reason_breakdown": summary.reason_breakdown}

@@ -1,6 +1,7 @@
 import RoleLayout from "../components/RoleLayout";
 import PartnerFileUploadPanel from "../components/PartnerFileUploadPanel";
 import PartnerLayoutPanel from "../components/PartnerLayoutPanel";
+import SuppressionManagementPanel from "../components/SuppressionManagementPanel";
 
 export default function OperationsPage() {
   return (
@@ -42,6 +43,7 @@ export default function OperationsPage() {
 
           <PartnerFileUploadPanel />
           <PartnerLayoutPanel />
+          <SuppressionManagementPanel />
         </div>
       )}
     </RoleLayout>
