@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 from datetime import date
+import io
 import re
 from uuid import uuid4
 
+import polars as pl
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from openpyxl import load_workbook
 from sqlalchemy.orm import Session
 
 from app.core.security import enforce_partner_scope, require_roles
-from app.db.models import Campaign, Partner, ReferenceVersion, RulesetVersion, Run, User
+from app.db.models import Campaign, Partner, PartnerLayout, ReferenceVersion, RulesetVersion, Run, User
 from app.db.session import get_db
 from app.services.audit import log_audit
 from app.services.storage import storage_client
@@ -18,6 +21,45 @@ from app.services.storage import storage_client
 router = APIRouter(prefix="/api/v1/runs", tags=["Pipeline Runs"])
 
 SUPPORTED_EXTENSIONS = {".csv", ".xlsx"}
+# These are the fixed standard-schema fields needed to map a file into the
+# pipeline. Record-level validation rules remain database-configured in MKT-6.
+INTAKE_REQUIRED_STANDARD_FIELDS = ("first_name", "last_name", "address_1", "city", "state", "zip")
+
+
+def _inspect_file(data: bytes, extension: str) -> tuple[list[str], int]:
+    """Read only intake structure; detailed record validation belongs to MKT-6."""
+    if extension == ".csv":
+        frame = pl.read_csv(io.BytesIO(data), infer_schema_length=0)
+        return frame.columns, frame.height
+    workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    rows = list(workbook.active.values)
+    if not rows:
+        return [], 0
+    headers = [str(value).strip() for value in rows[0] if value is not None and str(value).strip()]
+    return headers, max(len(rows) - 1, 0)
+
+
+def _intake_reason(data: bytes, extension: str, layout: PartnerLayout | None, ruleset: RulesetVersion) -> str | None:
+    if not data:
+        return "Uploaded file is empty"
+    try:
+        columns, row_count = _inspect_file(data, extension)
+    except Exception:
+        return "File is corrupt or unreadable"
+    if not columns or row_count == 0:
+        return "Uploaded file is empty"
+
+    required_fields = (ruleset.validation_rules_json or {}).get("required_fields") or INTAKE_REQUIRED_STANDARD_FIELDS
+    column_map = layout.column_map_json if layout else {}
+    incoming = {column.upper(): column for column in columns}
+    missing = []
+    for standard_field in required_fields:
+        source_field = next((source for source, target in column_map.items() if target == standard_field), standard_field)
+        if source_field.upper() not in incoming:
+            missing.append(source_field)
+    if missing:
+        return f"Missing mandatory column: {missing[0]}" if len(missing) == 1 else f"Missing mandatory columns: {', '.join(missing)}"
+    return None
 
 
 def _serialize_run(run: Run) -> dict:
@@ -33,6 +75,7 @@ def _serialize_run(run: Run) -> dict:
         "received_date": run.received_date,
         "ruleset_version_id": run.ruleset_version_id,
         "reference_version_ids": run.reference_version_ids or {},
+        "intake_rejection_reason": run.intake_rejection_reason,
         "created_at": run.created_at.isoformat() if run.created_at else None,
     }
 
@@ -46,11 +89,7 @@ async def upload_partner_file(
     user: User = Depends(require_roles("ADMIN", "DATA_OPS")),
     db: Session = Depends(get_db),
 ) -> dict:
-    """Store an unchanged partner file and create its queued Run record.
-
-    Detailed content validation and pipeline execution are intentionally handled
-    by later tickets. This endpoint only owns intake metadata and raw archival.
-    """
+    """Archive the raw file and create either a queued or rejected intake Run."""
     enforce_partner_scope(user, partner_id)
     partner = db.query(Partner).filter(Partner.id == partner_id, Partner.is_active.is_(True)).first()
     if not partner:
@@ -69,17 +108,18 @@ async def upload_partner_file(
     if extension not in SUPPORTED_EXTENSIONS:
         raise HTTPException(status_code=400, detail="Only CSV and XLSX files are supported")
     data = await file.read()
-    if not data:
-        raise HTTPException(status_code=400, detail="Uploaded file is empty")
+
+    ruleset = db.query(RulesetVersion).filter(RulesetVersion.status == "PUBLISHED", RulesetVersion.is_active.is_(True)).order_by(RulesetVersion.version_number.desc()).first()
+    if not ruleset:
+        raise HTTPException(status_code=409, detail="No published ruleset is available for this run")
+    layout = db.query(PartnerLayout).filter(PartnerLayout.partner_id == partner_id, PartnerLayout.is_active.is_(True)).order_by(PartnerLayout.version.desc()).first()
+    rejection_reason = _intake_reason(data, extension, layout, ruleset)
 
     safe_name = re.sub(r"[^A-Za-z0-9_.-]", "_", original_name)
     run_id = str(uuid4())
     storage_uri = storage_client.put_bytes(f"raw/{partner_id}/{campaign_id}/{run_id}_{safe_name}", data)
     checksum = storage_client.sha256_bytes(data)
 
-    ruleset = db.query(RulesetVersion).filter(RulesetVersion.status == "PUBLISHED", RulesetVersion.is_active.is_(True)).order_by(RulesetVersion.version_number.desc()).first()
-    if not ruleset:
-        raise HTTPException(status_code=409, detail="No published ruleset is available for this run")
     references = db.query(ReferenceVersion).filter(ReferenceVersion.status == "PUBLISHED", ReferenceVersion.is_active.is_(True)).all()
     reference_version_ids = {reference.ref_type: reference.id for reference in references}
 
@@ -89,23 +129,24 @@ async def upload_partner_file(
         campaign_id=campaign_id,
         ruleset_version_id=ruleset.id,
         reference_version_ids=reference_version_ids,
-        status="QUEUED",
+        status="REJECTED_INTAKE" if rejection_reason else "QUEUED",
         current_step="INTAKE",
         raw_file_name=original_name,
         raw_file_uri=storage_uri,
         raw_checksum_sha256=checksum,
         received_date=parsed_received_date.isoformat(),
         triggered_by=user.id,
+        intake_rejection_reason=rejection_reason,
     )
     db.add(run)
     db.flush()
     log_audit(
         db,
         user_id=user.id,
-        action="PARTNER_FILE_UPLOADED",
+        action="PARTNER_FILE_REJECTED" if rejection_reason else "PARTNER_FILE_UPLOADED",
         entity_type="RUN",
         entity_id=run.id,
-        new_value={"partner_id": partner_id, "campaign_id": campaign_id, "file_name": original_name, "checksum_sha256": checksum, "status": run.status},
+        new_value={"partner_id": partner_id, "campaign_id": campaign_id, "file_name": original_name, "checksum_sha256": checksum, "status": run.status, "rejection_reason": rejection_reason},
     )
     db.commit()
     return _serialize_run(run)

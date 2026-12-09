@@ -19,7 +19,7 @@ def test_data_ops_upload_archives_raw_file_and_creates_run() -> None:
         assert partners.status_code == 200
         partner = partners.json()[0]
         campaign = partner["campaigns"][0]
-        content = b"first_name,last_name,address_1,city,state,zip\nAva,Stone,1 Main St,Chicago,IL,60601\n"
+        content = b"FNAME,LNAME,ADDR_LINE1,CITY_NAME,ST,POSTAL\nAva,Stone,1 Main St,Chicago,IL,60601\n"
         filename = f"upload-test-{uuid.uuid4().hex}.csv"
 
         response = client.post(
@@ -35,6 +35,49 @@ def test_data_ops_upload_archives_raw_file_and_creates_run() -> None:
         assert run["raw_file_name"] == filename
         assert run["raw_checksum_sha256"] == storage_client.sha256_bytes(content)
         assert storage_client.get_bytes(run["raw_file_uri"]) == content
+
+
+def test_empty_file_is_archived_as_rejected_intake() -> None:
+    with TestClient(app) as client:
+        headers = _login(client, "ops@marketflow.local")
+        response = client.post(
+            "/api/v1/runs/upload",
+            headers=headers,
+            data={"partner_id": "1", "campaign_id": "1", "received_date": "2026-12-09"},
+            files={"file": ("empty.csv", b"", "text/csv")},
+        )
+        assert response.status_code == 201, response.text
+        assert response.json()["status"] == "REJECTED_INTAKE"
+        assert response.json()["intake_rejection_reason"] == "Uploaded file is empty"
+
+
+def test_missing_mapped_column_is_rejected_with_exact_reason() -> None:
+    with TestClient(app) as client:
+        headers = _login(client, "ops@marketflow.local")
+        content = b"FNAME,LNAME,ADDR_LINE1,CITY_NAME,ST\nAva,Stone,1 Main St,Chicago,IL\n"
+        response = client.post(
+            "/api/v1/runs/upload",
+            headers=headers,
+            data={"partner_id": "1", "campaign_id": "1", "received_date": "2026-12-09"},
+            files={"file": ("missing-column.csv", content, "text/csv")},
+        )
+        assert response.status_code == 201, response.text
+        assert response.json()["status"] == "REJECTED_INTAKE"
+        assert response.json()["intake_rejection_reason"] == "Missing mandatory column: POSTAL"
+
+
+def test_corrupt_xlsx_is_rejected_as_unreadable() -> None:
+    with TestClient(app) as client:
+        headers = _login(client, "ops@marketflow.local")
+        response = client.post(
+            "/api/v1/runs/upload",
+            headers=headers,
+            data={"partner_id": "1", "campaign_id": "1", "received_date": "2026-12-09"},
+            files={"file": ("corrupt.xlsx", b"not-an-xlsx-workbook", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        )
+        assert response.status_code == 201, response.text
+        assert response.json()["status"] == "REJECTED_INTAKE"
+        assert response.json()["intake_rejection_reason"] == "File is corrupt or unreadable"
 
 
 def test_analyst_cannot_upload_partner_file() -> None:

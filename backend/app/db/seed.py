@@ -65,6 +65,7 @@ def ensure_configuration_schema() -> None:
         },
         "runs": {
             "reference_version_ids": "JSON DEFAULT '{}'::json",
+            "intake_rejection_reason": "TEXT",
         },
     }
     with engine.begin() as connection:
