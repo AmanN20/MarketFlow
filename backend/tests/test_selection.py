@@ -6,7 +6,8 @@ from sqlalchemy.pool import StaticPool
 
 from app.db.models import Campaign, Partner, ProspectRecord, RulesetVersion, Run
 from app.db.session import Base
-from app.services.pipeline_execution import _run_selection
+from app.services.pipeline_execution import _run_selection, _write_outputs
+from app.services.storage import storage_client
 
 
 def _session():
@@ -87,8 +88,10 @@ def test_selection_uses_configured_state_and_age_segments_for_scoring() -> None:
         assert records[0].status == "MAILED"
         assert records[0].propensity_score == 80
         assert records[0].decile == 1
+        assert records[0].key_code == "TEST_SELECT_BANK_1"
         assert records[1].status == "OVER_CAP"
         assert records[1].reason_code == "SELECTION_OVER_CAP"
+        assert records[1].key_code is None
     finally:
         db.close()
 
@@ -114,5 +117,26 @@ def test_selection_holds_out_configured_control_group_deterministically() -> Non
         assert record.status == "CONTROL_GROUP"
         assert record.reason_code == "SELECTION_CONTROL_GROUP"
         assert record.reason_codes_json == ["SELECTION_CONTROL_GROUP"]
+    finally:
+        db.close()
+
+
+def test_final_mail_output_includes_key_code() -> None:
+    db = _session()
+    try:
+        _, _, _, run = _setup(db, scoring={}, max_mail_quantity=1, control_group_pct=0)
+        record = ProspectRecord(
+            id=str(uuid.uuid4()), run_id=run.id, partner_id=run.partner_id, raw_row_num=1,
+            status="MAILED", final_step="SELECTION", key_code="TEST_SELECT_BANK_1",
+            first_name="Ada", last_name="Lovelace",
+        )
+        db.add(record)
+        db.flush()
+
+        _write_outputs(db, run)
+
+        output = storage_client.get_bytes(run.mail_file_uri).decode()
+        assert "key_code" in output.splitlines()[0].split(",")
+        assert "TEST_SELECT_BANK_1" in output
     finally:
         db.close()
