@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 
 import polars as pl
@@ -12,6 +13,7 @@ from sqlalchemy import inspect, text
 from app.core.config import settings
 from app.core.logging import logger
 from app.core.security import hash_password
+from app.services.encryption import encrypt_text
 from app.db.models import (
     Campaign,
     DeceasedRecord,
@@ -34,6 +36,7 @@ def init_db() -> None:
     """Create database tables and seed only the required system accounts."""
     Base.metadata.create_all(bind=engine)
     ensure_configuration_schema()
+    ensure_pii_schema()
     db = SessionLocal()
     try:
         seed_system_users(db)
@@ -96,6 +99,47 @@ def ensure_configuration_schema() -> None:
         # existing active flag identifies them as the published baseline.
         connection.execute(text("UPDATE ruleset_versions SET status = 'PUBLISHED' WHERE is_active = TRUE AND status = 'DRAFT'"))
         connection.execute(text("UPDATE reference_versions SET status = 'PUBLISHED' WHERE is_active = TRUE AND status = 'DRAFT'"))
+
+
+def ensure_pii_schema() -> None:
+    """Widen encrypted PII columns and migrate legacy plaintext rows once."""
+    if engine.dialect.name != "postgresql":
+        return
+    pii_columns = {
+        "policyholders": ("id", "policy_number", "partner_customer_id", "first_name", "last_name", "address_std", "zip5"),
+        "deceased_records": ("id", "first_name", "last_name", "address_std", "zip5", "date_of_death"),
+        "inactive_bank_customers": ("id", "customer_id", "first_name", "last_name", "address_std", "zip5", "inactive_date"),
+        "do_not_mail_records": ("id", "first_name", "last_name", "address_std", "zip5", "requested_date"),
+        "prior_responders": ("id", "first_name", "last_name", "address_std", "zip5", "response_date"),
+        "prospect_records": ("id", "first_name", "last_name", "address_1", "city", "state", "zip_code", "dob", "last_mailed_date"),
+        "record_lineage": ("id", "before_snapshot_json", "after_snapshot_json"),
+    }
+    with engine.begin() as connection:
+        for table, columns in pii_columns.items():
+            for column in columns[1:]:
+                connection.execute(text(f'ALTER TABLE "{table}" ALTER COLUMN "{column}" TYPE TEXT'))
+            rows = connection.execute(text(
+                f'SELECT {", ".join(f"{column}" for column in columns)} FROM "{table}"'
+            )).mappings().all()
+            for row in rows:
+                updates = {}
+                for column in columns[1:]:
+                    value = row[column]
+                    if value is None or str(value).startswith("enc:v1:"):
+                        continue
+                    if table == "record_lineage":
+                        try:
+                            value = json.loads(value) if isinstance(value, str) else value
+                        except json.JSONDecodeError:
+                            value = {}
+                        value = json.dumps(value or {}, separators=(",", ":"))
+                    updates[column] = encrypt_text(str(value))
+                if updates:
+                    assignments = ", ".join(f'"{column}" = :{column}' for column in updates)
+                    connection.execute(
+                        text(f'UPDATE "{table}" SET {assignments} WHERE "{columns[0]}" = :row_id'),
+                        {**updates, "row_id": row[columns[0]]},
+                    )
 
 
 def seed_system_users(db: Session) -> None:

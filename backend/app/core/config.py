@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     sftp_private_key: str = ""
     sftp_port: int = 22
     notification_webhook_url: str = ""
+    pii_encryption_key: str = "dev-only-pii-key-change-in-production"
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

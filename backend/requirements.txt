@@ -15,6 +15,7 @@ structlog==24.4.0
 pyjwt==2.10.1
 passlib[bcrypt]==1.7.4
 boto3==1.35.90
+cryptography==44.0.0
 faker==33.1.0
 pytest==8.3.4
 pytest-cov==6.0.0

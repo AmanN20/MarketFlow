@@ -16,6 +16,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.session import Base
+from app.services.encryption import EncryptedJSON, PIIString
 
 
 def utcnow() -> datetime:
@@ -167,12 +168,12 @@ class Policyholder(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     reference_version_id: Mapped[int] = mapped_column(ForeignKey("reference_versions.id"), nullable=False, index=True)
     partner_id: Mapped[int | None] = mapped_column(ForeignKey("partners.id"), nullable=True, index=True)
-    policy_number: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
-    partner_customer_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
-    first_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    last_name: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
-    address_std: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
-    zip5: Mapped[str | None] = mapped_column(String(5), nullable=True, index=True)
+    policy_number: Mapped[str | None] = mapped_column(PIIString(), nullable=True, index=True)
+    partner_customer_id: Mapped[str | None] = mapped_column(PIIString(), nullable=True, index=True)
+    first_name: Mapped[str | None] = mapped_column(PIIString(), nullable=True)
+    last_name: Mapped[str | None] = mapped_column(PIIString(), nullable=True, index=True)
+    address_std: Mapped[str | None] = mapped_column(PIIString(), nullable=True, index=True)
+    zip5: Mapped[str | None] = mapped_column(PIIString(), nullable=True, index=True)
     match_key: Mapped[str] = mapped_column(String(512), nullable=False, index=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
 
@@ -182,11 +183,11 @@ class DeceasedRecord(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     reference_version_id: Mapped[int] = mapped_column(ForeignKey("reference_versions.id"), nullable=False, index=True)
-    first_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    last_name: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
-    address_std: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
-    zip5: Mapped[str | None] = mapped_column(String(5), nullable=True, index=True)
-    date_of_death: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    first_name: Mapped[str | None] = mapped_column(PIIString(), nullable=True)
+    last_name: Mapped[str | None] = mapped_column(PIIString(), nullable=True, index=True)
+    address_std: Mapped[str | None] = mapped_column(PIIString(), nullable=True, index=True)
+    zip5: Mapped[str | None] = mapped_column(PIIString(), nullable=True, index=True)
+    date_of_death: Mapped[str | None] = mapped_column(PIIString(), nullable=True)
     match_key: Mapped[str] = mapped_column(String(512), nullable=False, index=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
 
@@ -197,13 +198,13 @@ class InactiveBankCustomer(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     reference_version_id: Mapped[int] = mapped_column(ForeignKey("reference_versions.id"), nullable=False, index=True)
     partner_id: Mapped[int | None] = mapped_column(ForeignKey("partners.id"), nullable=True, index=True)
-    customer_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
-    first_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    last_name: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
-    address_std: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
-    zip5: Mapped[str | None] = mapped_column(String(5), nullable=True, index=True)
+    customer_id: Mapped[str | None] = mapped_column(PIIString(), nullable=True, index=True)
+    first_name: Mapped[str | None] = mapped_column(PIIString(), nullable=True)
+    last_name: Mapped[str | None] = mapped_column(PIIString(), nullable=True, index=True)
+    address_std: Mapped[str | None] = mapped_column(PIIString(), nullable=True, index=True)
+    zip5: Mapped[str | None] = mapped_column(PIIString(), nullable=True, index=True)
     customer_status: Mapped[str] = mapped_column(String(32), default="INACTIVE")
-    inactive_date: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    inactive_date: Mapped[str | None] = mapped_column(PIIString(), nullable=True)
     match_key: Mapped[str] = mapped_column(String(512), nullable=False, index=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
 
@@ -213,11 +214,11 @@ class DoNotMailRecord(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     reference_version_id: Mapped[int] = mapped_column(ForeignKey("reference_versions.id"), nullable=False, index=True)
-    first_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    last_name: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
-    address_std: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
-    zip5: Mapped[str | None] = mapped_column(String(5), nullable=True, index=True)
-    requested_date: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    first_name: Mapped[str | None] = mapped_column(PIIString(), nullable=True)
+    last_name: Mapped[str | None] = mapped_column(PIIString(), nullable=True, index=True)
+    address_std: Mapped[str | None] = mapped_column(PIIString(), nullable=True, index=True)
+    zip5: Mapped[str | None] = mapped_column(PIIString(), nullable=True, index=True)
+    requested_date: Mapped[str | None] = mapped_column(PIIString(), nullable=True)
     match_key: Mapped[str] = mapped_column(String(512), nullable=False, index=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
 
@@ -227,12 +228,12 @@ class PriorResponder(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     reference_version_id: Mapped[int] = mapped_column(ForeignKey("reference_versions.id"), nullable=False, index=True)
-    first_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    last_name: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
-    address_std: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
-    zip5: Mapped[str | None] = mapped_column(String(5), nullable=True, index=True)
+    first_name: Mapped[str | None] = mapped_column(PIIString(), nullable=True)
+    last_name: Mapped[str | None] = mapped_column(PIIString(), nullable=True, index=True)
+    address_std: Mapped[str | None] = mapped_column(PIIString(), nullable=True, index=True)
+    zip5: Mapped[str | None] = mapped_column(PIIString(), nullable=True, index=True)
     campaign_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
-    response_date: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    response_date: Mapped[str | None] = mapped_column(PIIString(), nullable=True)
     match_key: Mapped[str] = mapped_column(String(512), nullable=False, index=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
 
@@ -343,14 +344,14 @@ class ProspectRecord(Base):
     propensity_score: Mapped[float | None] = mapped_column(Float, nullable=True)
     decile: Mapped[int | None] = mapped_column(Integer, nullable=True)
     key_code: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    first_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    last_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    address_1: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    city: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    state: Mapped[str | None] = mapped_column(String(16), nullable=True)
-    zip_code: Mapped[str | None] = mapped_column(String(16), nullable=True)
-    dob: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    last_mailed_date: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    first_name: Mapped[str | None] = mapped_column(PIIString(), nullable=True)
+    last_name: Mapped[str | None] = mapped_column(PIIString(), nullable=True)
+    address_1: Mapped[str | None] = mapped_column(PIIString(), nullable=True)
+    city: Mapped[str | None] = mapped_column(PIIString(), nullable=True)
+    state: Mapped[str | None] = mapped_column(PIIString(), nullable=True)
+    zip_code: Mapped[str | None] = mapped_column(PIIString(), nullable=True)
+    dob: Mapped[str | None] = mapped_column(PIIString(), nullable=True)
+    last_mailed_date: Mapped[str | None] = mapped_column(PIIString(), nullable=True)
 
 
 class RecordLineage(Base):
@@ -365,8 +366,8 @@ class RecordLineage(Base):
     reason_codes_json: Mapped[list] = mapped_column(JSON, default=list)
     match_key: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     suppression_rule_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
-    before_snapshot_json: Mapped[dict] = mapped_column(JSON, default=dict)
-    after_snapshot_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    before_snapshot_json: Mapped[dict] = mapped_column(EncryptedJSON(), default=dict)
+    after_snapshot_json: Mapped[dict] = mapped_column(EncryptedJSON(), default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
