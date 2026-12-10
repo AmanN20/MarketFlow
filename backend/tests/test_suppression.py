@@ -4,7 +4,7 @@ from sqlalchemy.pool import StaticPool
 
 from app.db.models import Campaign, DeceasedRecord, Partner, ProspectRecord, ReferenceVersion, Run, RulesetVersion, RunStepMetric, SuppressionRule
 from app.db.session import Base
-from app.services.suppression import find_suppression_reasons, suppress_run
+from app.services.suppression import find_configured_exclusions, find_suppression_reasons, suppress_run
 
 
 def test_suppression_stage_marks_records_and_is_idempotent() -> None:
@@ -97,5 +97,35 @@ def test_suppression_stage_marks_records_and_is_idempotent() -> None:
         repeated = suppress_run(db, run_id=run.id, partner_id=partner.id)
         assert repeated.suppressed_count == 2
         assert db.query(RunStepMetric).filter_by(run_id=run.id, step_name="SUPPRESSION").count() == 1
+    finally:
+        db.close()
+
+
+def test_configured_exclusions_are_scoped_to_product_and_ruleset_version() -> None:
+    engine = create_engine(
+        "sqlite+pysqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine)
+    db = Session()
+    try:
+        first = RulesetVersion(version_number=9201, validation_rules_json={}, hygiene_rules_json={}, match_key_config_json={}, scoring_config_json={})
+        second = RulesetVersion(version_number=9202, validation_rules_json={}, hygiene_rules_json={}, match_key_config_json={}, scoring_config_json={})
+        db.add_all([first, second])
+        db.flush()
+        first_term = SuppressionRule(ruleset_version_id=first.id, product_code="TERM_LIFE", excluded_states_json=["NY"], contact_frequency_days=30)
+        db.add_all([
+            first_term,
+            SuppressionRule(ruleset_version_id=first.id, product_code="WHOLE_LIFE", excluded_states_json=["CA"], contact_frequency_days=30),
+            SuppressionRule(ruleset_version_id=second.id, product_code="TERM_LIFE", excluded_states_json=["TX"], contact_frequency_days=30),
+        ])
+        db.commit()
+
+        record = {"state": "NY", "last_mailed_date": "2026-01-01"}
+        assert find_configured_exclusions(db, record, ruleset_version_id=first.id, product_code="TERM_LIFE", as_of="2026-12-09") == [("SUPP_STATE_EXCLUDED", first_term.id)]
+        assert find_configured_exclusions(db, record, ruleset_version_id=first.id, product_code="WHOLE_LIFE", as_of="2026-12-09") == []
+        assert find_configured_exclusions(db, record, ruleset_version_id=second.id, product_code="TERM_LIFE", as_of="2026-12-09") == []
     finally:
         db.close()
