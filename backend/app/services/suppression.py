@@ -36,25 +36,44 @@ def build_match_key(record: Mapping[str, object]) -> str:
     return "|".join(normalise(value) for value in (record.get("first_name"), record.get("last_name"), address, zip5))
 
 
-def find_suppression_reasons(db: Session, record: Mapping[str, object], *, partner_id: int | None = None) -> list[str]:
-    """Return every matching exclusion reason without deleting the input record."""
+def find_suppression_reasons(
+    db: Session,
+    record: Mapping[str, object],
+    *,
+    partner_id: int | None = None,
+    reference_version_ids: Mapping[str, object] | None = None,
+) -> list[str]:
+    """Return every matching exclusion reason without deleting the input record.
+
+    A historical run supplies its pinned reference versions so replay and
+    retry use the same suppression data that was selected at intake. When no
+    versions are supplied, standalone callers retain the active-list behavior.
+    """
     match_key = build_match_key(record)
     reasons: list[str] = []
-    if db.query(DeceasedRecord.id).filter(DeceasedRecord.match_key == match_key, DeceasedRecord.is_active.is_(True)).first():
+    pinned = reference_version_ids or {}
+
+    def version_filter(model, ref_type: str):
+        version_id = pinned.get(ref_type)
+        if version_id is not None:
+            return model.reference_version_id == int(version_id)
+        return model.is_active.is_(True)
+
+    if db.query(DeceasedRecord.id).filter(DeceasedRecord.match_key == match_key, version_filter(DeceasedRecord, "DECEASED")).first():
         reasons.append("SUPP_DECEASED")
-    if db.query(DoNotMailRecord.id).filter(DoNotMailRecord.match_key == match_key, DoNotMailRecord.is_active.is_(True)).first():
+    if db.query(DoNotMailRecord.id).filter(DoNotMailRecord.match_key == match_key, version_filter(DoNotMailRecord, "DO_NOT_MAIL")).first():
         reasons.append("SUPP_DO_NOT_MAIL")
-    policyholder_query = db.query(Policyholder.id).filter(Policyholder.match_key == match_key, Policyholder.is_active.is_(True))
+    policyholder_query = db.query(Policyholder.id).filter(Policyholder.match_key == match_key, version_filter(Policyholder, "POLICYHOLDERS"))
     if partner_id is not None:
         policyholder_query = policyholder_query.filter((Policyholder.partner_id == partner_id) | (Policyholder.partner_id.is_(None)))
     if policyholder_query.first():
         reasons.append("SUPP_EXISTING_POLICYHOLDER")
-    inactive_query = db.query(InactiveBankCustomer.id).filter(InactiveBankCustomer.match_key == match_key, InactiveBankCustomer.is_active.is_(True))
+    inactive_query = db.query(InactiveBankCustomer.id).filter(InactiveBankCustomer.match_key == match_key, version_filter(InactiveBankCustomer, "INACTIVE_BANK_CUSTOMERS"))
     if partner_id is not None:
         inactive_query = inactive_query.filter((InactiveBankCustomer.partner_id == partner_id) | (InactiveBankCustomer.partner_id.is_(None)))
     if inactive_query.first():
         reasons.append("SUPP_INACTIVE_BANK_CUSTOMER")
-    if db.query(PriorResponder.id).filter(PriorResponder.match_key == match_key, PriorResponder.is_active.is_(True)).first():
+    if db.query(PriorResponder.id).filter(PriorResponder.match_key == match_key, version_filter(PriorResponder, "PRIOR_RESPONDERS")).first():
         reasons.append("SUPP_PRIOR_RESPONDER")
     return reasons
 
@@ -131,7 +150,12 @@ def suppress_run(db: Session, *, run_id: str, partner_id: int) -> SuppressionSum
     suppressed_count = 0
     for record in records:
         record_values = _record_values(record)
-        list_reasons = find_suppression_reasons(db, record_values, partner_id=partner_id)
+        list_reasons = find_suppression_reasons(
+            db,
+            record_values,
+            partner_id=partner_id,
+            reference_version_ids=run.reference_version_ids or {},
+        )
         configured_reasons = find_configured_exclusions(
             db,
             record_values,
