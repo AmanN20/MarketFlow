@@ -69,15 +69,15 @@ def test_deduplicate_run_groups_same_campaign_and_is_idempotent() -> None:
         db.flush()
         old_record = ProspectRecord(
             id="record-old", run_id=old_run.id, partner_id=partner.id, raw_row_num=1,
-            status="PASSED", final_step="NCOA", last_name="Smith", address_1="123 Main St", zip_code="60601",
+            status="PASSED", final_step="NCOA", match_key="same-key", last_name="Smith", address_1="123 Main St", zip_code="60601",
         )
         new_record = ProspectRecord(
             id="record-new", run_id=new_run.id, partner_id=partner.id, raw_row_num=1,
-            status="PASSED", final_step="NCOA", first_name="Ava", last_name="Smith", address_1="123 Main St", city="Chicago", state="IL", zip_code="60601",
+            status="PASSED", final_step="NCOA", match_key="same-key", first_name="Ava", last_name="Smith", address_1="123 Main St", city="Chicago", state="IL", zip_code="60601",
         )
         unique_record = ProspectRecord(
             id="record-unique", run_id=new_run.id, partner_id=partner.id, raw_row_num=2,
-            status="PASSED", final_step="NCOA", last_name="Jones", address_1="9 Oak Ave", zip_code="60602",
+            status="PASSED", final_step="NCOA", match_key="unique-key", last_name="Jones", address_1="9 Oak Ave", zip_code="60602",
         )
         db.add_all([old_record, new_record, unique_record])
         db.commit()
@@ -89,21 +89,24 @@ def test_deduplicate_run_groups_same_campaign_and_is_idempotent() -> None:
         )
         db.commit()
 
-        assert summary.in_count == 3
-        assert summary.survivor_count == 2
+        assert summary.in_count == 2
+        assert summary.survivor_count == 1
         assert summary.duplicate_count == 1
-        assert old_record.status == "DEDUP_DUPLICATE"
-        assert old_record.survivor_record_id == new_record.id
-        assert new_record.status == "PASSED"
+        # Historical campaign records remain immutable. The new run is
+        # rejected against the existing campaign survivor instead.
+        assert old_record.status == "PASSED"
+        assert old_record.survivor_record_id is None
+        assert new_record.status == "DEDUP_DUPLICATE"
+        assert new_record.survivor_record_id == old_record.id
         assert unique_record.status == "PASSED"
         assert db.query(RunStepMetric).filter_by(run_id=new_run.id, step_name="DEDUPLICATION").count() == 1
-        assert db.query(RecordLineage).filter_by(record_id=old_record.id, step_name="DEDUPLICATION").count() == 1
+        assert db.query(RecordLineage).filter_by(record_id=new_record.id, step_name="DEDUPLICATION").count() == 1
 
         repeated = deduplicate_run(db, run_id=new_run.id, match_key_config=ruleset.match_key_config_json)
 
         assert repeated.in_count == summary.in_count
         assert repeated.duplicate_count == summary.duplicate_count
         assert db.query(RunStepMetric).filter_by(run_id=new_run.id, step_name="DEDUPLICATION").count() == 1
-        assert db.query(RecordLineage).filter_by(record_id=old_record.id, step_name="DEDUPLICATION").count() == 1
+        assert db.query(RecordLineage).filter_by(record_id=new_record.id, step_name="DEDUPLICATION").count() == 1
     finally:
         db.close()

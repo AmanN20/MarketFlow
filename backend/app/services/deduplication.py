@@ -16,6 +16,7 @@ from app.services.tolerance import evaluate_run_tolerances
 DEDUPLICATION_STEP = "DEDUPLICATION"
 DUPLICATE_REASON = "DEDUP_DUPLICATE"
 PASSING_STATUSES = frozenset({"PASSED", "MATCH_KEY"})
+DUPLICATE_STATUS = DUPLICATE_REASON
 
 
 @dataclass(frozen=True)
@@ -157,15 +158,27 @@ def deduplicate_run(db: Session, *, run_id: str, match_key_config: Mapping[str, 
     if run is None:
         raise ValueError("Run was not found")
 
-    records = (
+    current_records = (
         db.query(ProspectRecord, Run)
         .join(Run, ProspectRecord.run_id == Run.id)
-        .filter(Run.campaign_id == run.campaign_id, ProspectRecord.status.in_(PASSING_STATUSES))
-        .order_by(ProspectRecord.run_id, ProspectRecord.raw_row_num)
+        .filter(ProspectRecord.run_id == run_id, ProspectRecord.status.in_(PASSING_STATUSES))
+        .order_by(ProspectRecord.raw_row_num)
+        .all()
+    )
+    historical_records = (
+        db.query(ProspectRecord, Run)
+        .join(Run, ProspectRecord.run_id == Run.id)
+        .filter(
+            Run.campaign_id == run.campaign_id,
+            ProspectRecord.run_id != run_id,
+            ProspectRecord.match_key.is_not(None),
+            ProspectRecord.status != DUPLICATE_STATUS,
+        )
+        .order_by(Run.received_date.desc(), ProspectRecord.raw_row_num)
         .all()
     )
     candidates: list[DeduplicationCandidate] = []
-    for record, source_run in records:
+    for record, source_run in current_records:
         if not record.match_key:
             result = generate_match_key(_record_values(record), match_key_config)
             record.match_key = result.match_key
@@ -189,9 +202,38 @@ def deduplicate_run(db: Session, *, run_id: str, match_key_config: Mapping[str, 
         ))
 
     rule = str(match_key_config.get("survivorship_rule", "most_recent_then_complete"))
-    summary = deduplicate_candidates(candidates, rule=rule)
-    records_by_id = {record.id: record for record, _ in records}
-    for decision in summary.decisions:
+    current_summary = deduplicate_candidates(candidates, rule=rule)
+    records_by_id = {record.id: record for record, _ in current_records}
+    historical_by_key: dict[str, str] = {}
+    for record, _ in historical_records:
+        historical_by_key.setdefault(record.match_key, record.id)
+
+    decisions: list[DeduplicationDecision] = []
+    duplicate_count = 0
+    for decision in current_summary.decisions:
+        current_ids = (decision.survivor_id, *decision.duplicate_ids)
+        historical_survivor_id = historical_by_key.get(decision.match_key)
+        if historical_survivor_id:
+            # A previous run is already the canonical campaign record. Never
+            # mutate that historical run; reject every current occurrence.
+            decisions.append(DeduplicationDecision(
+                survivor_id=historical_survivor_id,
+                duplicate_ids=current_ids,
+                match_key=decision.match_key,
+            ))
+            duplicate_count += len(current_ids)
+            for current_id in current_ids:
+                duplicate = records_by_id[current_id]
+                duplicate.status = DUPLICATE_REASON
+                duplicate.final_step = DEDUPLICATION_STEP
+                duplicate.reason_code = DUPLICATE_REASON
+                duplicate.reason_codes_json = list(dict.fromkeys([*(duplicate.reason_codes_json or []), DUPLICATE_REASON]))
+                duplicate.survivor_record_id = historical_survivor_id
+                _append_lineage(db, duplicate, status=DUPLICATE_REASON, reason_code=DUPLICATE_REASON, survivor_id=historical_survivor_id)
+            continue
+
+        decisions.append(decision)
+        duplicate_count += len(decision.duplicate_ids)
         survivor = records_by_id[decision.survivor_id]
         survivor.status = "PASSED"
         survivor.final_step = DEDUPLICATION_STEP
@@ -204,6 +246,13 @@ def deduplicate_run(db: Session, *, run_id: str, match_key_config: Mapping[str, 
             duplicate.reason_codes_json = list(dict.fromkeys([*(duplicate.reason_codes_json or []), DUPLICATE_REASON]))
             duplicate.survivor_record_id = survivor.id
             _append_lineage(db, duplicate, status=DUPLICATE_REASON, reason_code=DUPLICATE_REASON, survivor_id=survivor.id)
+
+    summary = DeduplicationSummary(
+        in_count=len(candidates),
+        survivor_count=len(candidates) - duplicate_count,
+        duplicate_count=duplicate_count,
+        decisions=tuple(decisions),
+    )
 
     db.add(RunStepMetric(
         run_id=run_id,
