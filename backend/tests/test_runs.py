@@ -47,6 +47,36 @@ def test_data_ops_upload_archives_raw_file_and_creates_run() -> None:
         assert storage_client.get_bytes(run["raw_file_uri"]) == content
 
 
+def test_run_history_returns_filterable_summary_without_record_data() -> None:
+    with TestClient(app) as client:
+        headers = _login(client, "ops@marketflow.local")
+        partner, mapping = _partner_with_complete_layout(client, headers)
+        campaign = partner["campaigns"][0]
+        columns = list(mapping.keys())
+        values = {"first_name": "History", "last_name": "Example", "address_1": "1 Main St", "city": "Chicago", "state": "IL", "zip": "60601"}
+        content = (",".join(columns) + "\n" + ",".join(values.get(mapping[column], "") for column in columns) + "\n").encode()
+        response = client.post(
+            "/api/v1/runs/upload",
+            headers=headers,
+            data={"partner_id": str(partner["id"]), "campaign_id": str(campaign["id"]), "received_date": "2026-12-09"},
+            files={"file": (f"history-{uuid.uuid4().hex}.csv", content, "text/csv")},
+        )
+        assert response.status_code == 202, response.text
+        run_id = response.json()["run_id"]
+
+        history = client.get(
+            "/api/v1/runs?status=QUEUED&date_from=2026-12-09&date_to=2026-12-09",
+            headers=headers,
+        )
+        assert history.status_code == 200, history.text
+        summary = next(item for item in history.json() if item["run_id"] == run_id)
+        assert summary["partner_name"] == partner["name"]
+        assert summary["campaign_name"] == campaign["name"]
+        assert summary["counts"] == {"input": 0, "mail": 0, "rejected": 0}
+        assert summary["tolerance_breaches"] == []
+        assert "first_name" not in summary
+
+
 def test_empty_file_is_archived_as_rejected_intake() -> None:
     with TestClient(app) as client:
         headers = _login(client, "ops@marketflow.local")
