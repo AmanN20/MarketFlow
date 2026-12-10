@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 
+from croniter import croniter
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
@@ -27,6 +28,14 @@ class PartnerCreate(BaseModel):
             raise ValueError("Value cannot be blank")
         return value
 
+    @field_validator("delivery_schedule_cron")
+    @classmethod
+    def validate_schedule(cls, value: str) -> str:
+        value = value.strip()
+        if not value or not croniter.is_valid(value):
+            raise ValueError("delivery_schedule_cron must be a valid cron expression")
+        return value
+
 
 class PartnerUpdate(BaseModel):
     code: str | None = Field(default=None, min_length=2, max_length=64)
@@ -35,6 +44,16 @@ class PartnerUpdate(BaseModel):
     delivery_schedule_cron: str | None = None
     landing_prefix: str | None = None
     is_active: bool | None = None
+
+    @field_validator("delivery_schedule_cron")
+    @classmethod
+    def validate_schedule(cls, value: str | None) -> str | None:
+        if value is None:
+            return value
+        value = value.strip()
+        if not value or not croniter.is_valid(value):
+            raise ValueError("delivery_schedule_cron must be a valid cron expression")
+        return value
 
 
 class ToleranceInput(BaseModel):
