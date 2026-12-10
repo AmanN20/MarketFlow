@@ -11,6 +11,7 @@ import boto3
 import paramiko
 
 from app.core.config import settings
+from app.services.encryption import decrypt_bytes, encrypt_bytes
 
 
 class StorageClient:
@@ -31,18 +32,19 @@ class StorageClient:
 
     def put_bytes(self, key: str, data: bytes) -> str:
         clean_key = key.lstrip("/")
+        protected_data = encrypt_bytes(data)
         if self.backend == "s3":
             self.s3.put_object(
                 Bucket=self.bucket,
                 Key=clean_key,
-                Body=data,
+                Body=protected_data,
                 ServerSideEncryption="AES256",
             )
             return f"s3://{self.bucket}/{clean_key}"
 
         dest = self.local_root / clean_key
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(data)
+        dest.write_bytes(protected_data)
         return str(dest)
 
     def get_bytes(self, uri_or_key: str) -> bytes:
@@ -55,12 +57,12 @@ class StorageClient:
             _, _, rest = uri_or_key.partition("s3://")
             bucket, _, key = rest.partition("/")
             resp = self.s3.get_object(Bucket=bucket, Key=key)
-            return resp["Body"].read()
+            return decrypt_bytes(resp["Body"].read())
 
         path = Path(uri_or_key)
         if not path.is_absolute():
             path = self.local_root / uri_or_key
-        return path.read_bytes()
+        return decrypt_bytes(path.read_bytes())
 
     def resolve_local_path(self, uri_or_key: str) -> Path:
         """Return a local Path (downloading from S3 to /tmp if running on ECS)."""
