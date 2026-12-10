@@ -7,6 +7,7 @@ from datetime import date
 import hashlib
 import io
 import json
+import re
 import time
 
 import polars as pl
@@ -14,6 +15,7 @@ from openpyxl import load_workbook
 
 from app.db.models import (
     Campaign,
+    Partner,
     PartnerLayout,
     ProspectRecord,
     RecordLineage,
@@ -60,6 +62,7 @@ MAIL_OUTPUT_FIELDS = (
     "zip",
     "dob",
     "last_mailed_date",
+    "key_code",
 )
 
 REJECT_OUTPUT_FIELDS = MAIL_OUTPUT_FIELDS + ("rejected_step", "reason_code", "reason_codes")
@@ -201,8 +204,23 @@ def _lineage(
     )
 
 
+def _key_code(campaign: Campaign, partner: Partner, decile: int) -> str:
+    """Build the stable campaign/partner/segment code printed in the mail file."""
+
+    def token(value: str) -> str:
+        normalized = re.sub(r"[^A-Za-z0-9]+", "_", value.strip()).strip("_")
+        return normalized.upper() or "UNKNOWN"
+
+    campaign_token = token(campaign.product_code or campaign.name)
+    partner_token = token(partner.code or partner.name)
+    return f"{campaign_token}_{partner_token}_{decile}"
+
+
 def _run_selection(db, run: Run, campaign: Campaign, ruleset: RulesetVersion) -> dict:
     records = _passed_records(db, run.id)
+    partner = db.query(Partner).filter(Partner.id == run.partner_id).first()
+    if partner is None:
+        raise ValueError("Partner is unavailable for key-code assignment")
     config = ruleset.scoring_config_json or {}
     preferred_states = {str(value).upper() for value in config.get("preferred_states", [])}
     base_score = float(config.get("base_score", 0))
@@ -260,6 +278,7 @@ def _run_selection(db, run: Run, campaign: Campaign, ruleset: RulesetVersion) ->
         record.decile = min((index * 10 // max(len(ranked), 1)) + 1, 10)
         if control_group(record):
             record.status = "CONTROL_GROUP"
+            record.key_code = None
             record.reason_code = "SELECTION_CONTROL_GROUP"
             record.reason_codes_json = [record.reason_code]
             control_count += 1
@@ -267,6 +286,7 @@ def _run_selection(db, run: Run, campaign: Campaign, ruleset: RulesetVersion) ->
             lineage_reason = record.reason_code
         elif mailed_count < campaign.max_mail_quantity:
             record.status = "MAILED"
+            record.key_code = _key_code(campaign, partner, record.decile)
             record.reason_code = None
             record.reason_codes_json = []
             mailed_count += 1
@@ -274,6 +294,7 @@ def _run_selection(db, run: Run, campaign: Campaign, ruleset: RulesetVersion) ->
             lineage_reason = None
         else:
             record.status = "OVER_CAP"
+            record.key_code = None
             record.reason_code = "SELECTION_OVER_CAP"
             record.reason_codes_json = [record.reason_code]
             over_cap_count += 1
@@ -289,6 +310,7 @@ def _run_selection(db, run: Run, campaign: Campaign, ruleset: RulesetVersion) ->
                 "status": record.status,
                 "propensity_score": record.propensity_score,
                 "decile": record.decile,
+                "key_code": record.key_code,
                 "segments": getattr(record, "_selection_segments", []),
             },
             status=lineage_status,
@@ -320,6 +342,7 @@ def _write_outputs(db, run: Run) -> dict:
             "zip": record.zip_code,
             "dob": record.dob,
             "last_mailed_date": record.last_mailed_date,
+            "key_code": record.key_code,
         }
 
     mail_rows = [mailing_fields(record) for record in records if record.status == "MAILED"]
