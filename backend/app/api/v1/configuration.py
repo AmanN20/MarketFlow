@@ -8,7 +8,7 @@ import re
 from pathlib import PurePath
 
 import polars as pl
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 
@@ -501,7 +501,7 @@ def update_suppression_rule(
 
 @router.get("/rulesets")
 def list_rulesets(
-    _: User = Depends(require_roles("ADMIN")),
+    _: User = Depends(require_roles("ADMIN", "DATA_OPS")),
     db: Session = Depends(get_db),
 ) -> list[dict]:
     return [_serialize_ruleset(item) for item in db.query(RulesetVersion).order_by(RulesetVersion.version_number.desc()).all()]
@@ -510,7 +510,7 @@ def list_rulesets(
 @router.post("/rulesets", status_code=status.HTTP_201_CREATED)
 def create_ruleset(
     payload: RulesetPayload,
-    admin: User = Depends(require_roles("ADMIN")),
+    maker: User = Depends(require_roles("ADMIN", "DATA_OPS")),
     db: Session = Depends(get_db),
 ) -> dict:
     latest = db.query(RulesetVersion).order_by(RulesetVersion.version_number.desc()).first()
@@ -524,11 +524,11 @@ def create_ruleset(
         scoring_config_json=payload.scoring_config,
         status="DRAFT",
         is_active=False,
-        created_by=admin.id,
+        created_by=maker.id,
     )
     db.add(item)
     db.flush()
-    log_audit(db, user_id=admin.id, action="RULESET_CREATED", entity_type="RULESET_VERSION", entity_id=item.id, new_value={"version": item.version_number, "status": item.status})
+    log_audit(db, user_id=maker.id, action="RULESET_CREATED", entity_type="RULESET_VERSION", entity_id=item.id, new_value={"version": item.version_number, "status": item.status})
     db.commit()
     return _serialize_ruleset(item)
 
@@ -537,7 +537,7 @@ def create_ruleset(
 def update_ruleset(
     ruleset_id: int,
     payload: RulesetPayload,
-    admin: User = Depends(require_roles("ADMIN")),
+    maker: User = Depends(require_roles("ADMIN", "DATA_OPS")),
     db: Session = Depends(get_db),
 ) -> dict:
     item = db.query(RulesetVersion).filter(RulesetVersion.id == ruleset_id).first()
@@ -552,7 +552,7 @@ def update_ruleset(
     if payload.effective_from is not None:
         item.effective_from = payload.effective_from
     item.effective_to = payload.effective_to
-    log_audit(db, user_id=admin.id, action="RULESET_UPDATED", entity_type="RULESET_VERSION", entity_id=item.id, new_value={"version": item.version_number, "status": item.status})
+    log_audit(db, user_id=maker.id, action="RULESET_UPDATED", entity_type="RULESET_VERSION", entity_id=item.id, new_value={"version": item.version_number, "status": item.status})
     db.commit()
     return _serialize_ruleset(item)
 
@@ -560,7 +560,8 @@ def update_ruleset(
 @router.post("/rulesets/{ruleset_id}/publish")
 def publish_ruleset(
     ruleset_id: int,
-    admin: User = Depends(require_roles("ADMIN")),
+    response: Response,
+    maker: User = Depends(require_roles("ADMIN", "DATA_OPS")),
     db: Session = Depends(get_db),
 ) -> dict:
     item = db.query(RulesetVersion).filter(RulesetVersion.id == ruleset_id).first()
@@ -568,14 +569,102 @@ def publish_ruleset(
         raise HTTPException(status_code=404, detail="Ruleset not found")
     if item.status != "DRAFT":
         raise HTTPException(status_code=400, detail="Only draft rulesets can be published")
+    if maker.role == "DATA_OPS":
+        pending = db.query(ApprovalRequest).filter(
+            ApprovalRequest.entity_type == "RULESET_PUBLISH",
+            ApprovalRequest.entity_id == str(item.id),
+            ApprovalRequest.status == "PENDING",
+        ).first()
+        if pending:
+            raise HTTPException(status_code=409, detail="A ruleset approval is already pending")
+        request = ApprovalRequest(
+            entity_type="RULESET_PUBLISH",
+            entity_id=str(item.id),
+            payload_json={"ruleset_version_id": item.id, "version": item.version_number},
+            status="PENDING",
+            maker_id=maker.id,
+        )
+        db.add(request)
+        db.flush()
+        log_audit(db, user_id=maker.id, action="RULESET_PUBLISH_SUBMITTED", entity_type="APPROVAL_REQUEST", entity_id=request.id, new_value={"ruleset_version_id": item.id, "version": item.version_number})
+        db.commit()
+        if response is not None:
+            response.status_code = status.HTTP_202_ACCEPTED
+        return {"approval_status": "PENDING", "approval_request_id": request.id, **_serialize_ruleset(item)}
     previous = db.query(RulesetVersion).filter(RulesetVersion.status == "PUBLISHED").all()
     for version in previous:
         version.status = "RETIRED"
         version.is_active = False
     item.status = "PUBLISHED"
     item.is_active = True
-    item.approved_by = admin.id
+    item.approved_by = maker.id
     item.published_at = datetime.now(timezone.utc)
-    log_audit(db, user_id=admin.id, action="RULESET_PUBLISHED", entity_type="RULESET_VERSION", entity_id=item.id, new_value={"version": item.version_number, "status": item.status})
+    log_audit(db, user_id=maker.id, action="RULESET_PUBLISHED", entity_type="RULESET_VERSION", entity_id=item.id, new_value={"version": item.version_number, "status": item.status})
     db.commit()
     return _serialize_ruleset(item)
+
+
+@router.get("/ruleset-requests")
+def list_ruleset_requests(
+    admin: User = Depends(require_roles("ADMIN")),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    requests = db.query(ApprovalRequest).filter(
+        ApprovalRequest.entity_type == "RULESET_PUBLISH",
+    ).order_by(ApprovalRequest.created_at.desc()).all()
+    return [
+        {
+            "id": request.id,
+            "status": request.status,
+            "maker_id": request.maker_id,
+            "checker_id": request.checker_id,
+            "payload": request.payload_json,
+            "comment": request.comment,
+            "created_at": request.created_at.isoformat(),
+            "decided_at": request.decided_at.isoformat() if request.decided_at else None,
+        }
+        for request in requests
+    ]
+
+
+@router.post("/ruleset-requests/{request_id}/decide")
+def decide_ruleset_request(
+    request_id: int,
+    payload: SuppressionDecision,
+    admin: User = Depends(require_roles("ADMIN")),
+    db: Session = Depends(get_db),
+) -> dict:
+    request = db.query(ApprovalRequest).filter(
+        ApprovalRequest.id == request_id,
+        ApprovalRequest.entity_type == "RULESET_PUBLISH",
+    ).first()
+    if not request:
+        raise HTTPException(status_code=404, detail="Ruleset approval request not found")
+    if request.status != "PENDING":
+        raise HTTPException(status_code=400, detail="Ruleset approval request is already decided")
+    if request.maker_id == admin.id:
+        raise HTTPException(status_code=403, detail="Maker cannot approve their own ruleset change")
+    ruleset_id = int((request.payload_json or {}).get("ruleset_version_id", request.entity_id))
+    item = db.query(RulesetVersion).filter(RulesetVersion.id == ruleset_id).first()
+    if not item:
+        raise HTTPException(status_code=404, detail="Ruleset not found")
+    request.status = "APPROVED" if payload.decision == "APPROVE" else "REJECTED"
+    request.checker_id = admin.id
+    request.comment = payload.comment
+    request.decided_at = datetime.now(timezone.utc)
+    if payload.decision == "APPROVE":
+        if item.status != "DRAFT":
+            raise HTTPException(status_code=409, detail="Ruleset is no longer a draft")
+        previous = db.query(RulesetVersion).filter(RulesetVersion.status == "PUBLISHED").all()
+        for version in previous:
+            version.status = "RETIRED"
+            version.is_active = False
+        item.status = "PUBLISHED"
+        item.is_active = True
+        item.approved_by = admin.id
+        item.published_at = datetime.now(timezone.utc)
+    log_audit(db, user_id=admin.id, action="RULESET_REQUEST_DECIDED", entity_type="APPROVAL_REQUEST", entity_id=request.id, new_value={"decision": request.status, "ruleset_version_id": item.id, "comment": payload.comment}, checker_id=admin.id)
+    if payload.decision == "APPROVE":
+        log_audit(db, user_id=admin.id, action="RULESET_PUBLISHED", entity_type="RULESET_VERSION", entity_id=item.id, new_value={"version": item.version_number, "status": item.status}, checker_id=admin.id)
+    db.commit()
+    return {"id": request.id, "status": request.status, "checker_id": request.checker_id, "ruleset": _serialize_ruleset(item), "comment": request.comment}

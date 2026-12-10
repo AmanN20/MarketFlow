@@ -11,6 +11,7 @@ import SuppressionApprovalPanel from "../components/SuppressionApprovalPanel";
 import SuppressionRulesPanel from "../components/SuppressionRulesPanel";
 import RunApprovalPanel from "../components/RunApprovalPanel";
 import RunMetricsPanel from "../components/RunMetricsPanel";
+import RulesetApprovalPanel from "../components/RulesetApprovalPanel";
 
 interface PartnerSummary {
   id: number;
@@ -24,7 +25,7 @@ interface PartnerSummary {
 }
 export default function AdminPage() {
   const [partners, setPartners] = useState<PartnerSummary[]>([]);
-  const [tab, setTab] = useState<"users" | "partners" | "configuration" | "audit" | "sandbox" | "layout-approvals" | "suppression-approvals" | "run-approvals" | "run-monitoring">("users");
+  const [tab, setTab] = useState<"users" | "partners" | "configuration" | "audit" | "sandbox" | "layout-approvals" | "suppression-approvals" | "ruleset-approvals" | "run-approvals" | "run-monitoring">("users");
 
   function refreshPartners() {
     const token = sessionStorage.getItem("mf_token");
@@ -87,6 +88,9 @@ export default function AdminPage() {
             <button type="button" onClick={() => setTab("suppression-approvals")} style={tabBtnStyle(tab === "suppression-approvals")}>
               <FileCog size={15} /> Suppression Approvals
             </button>
+            <button type="button" onClick={() => setTab("ruleset-approvals")} style={tabBtnStyle(tab === "ruleset-approvals")}>
+              <FileCog size={15} /> Ruleset Approvals
+            </button>
             <button type="button" onClick={() => setTab("run-approvals")} style={tabBtnStyle(tab === "run-approvals")}>
               <ClipboardList size={15} /> Run Approvals
             </button>
@@ -109,6 +113,8 @@ export default function AdminPage() {
             <LayoutApprovalPanel />
           ) : tab === "suppression-approvals" ? (
             <SuppressionApprovalPanel />
+          ) : tab === "ruleset-approvals" ? (
+            <RulesetApprovalPanel />
           ) : tab === "run-approvals" ? (
             <RunApprovalPanel />
           ) : (
