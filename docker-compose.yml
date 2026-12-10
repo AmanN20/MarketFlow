@@ -34,7 +34,10 @@ services:
     container_name: marketflow-backend
     command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
     env_file:
-      - .env.example
+      - path: .env.example
+        required: true
+      - path: .env
+        required: false
     ports:
       - "8000:8000"
     volumes:
@@ -46,6 +49,11 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
 
   worker:
     build:
@@ -54,7 +62,10 @@ services:
     container_name: marketflow-worker
     command: celery -A app.worker.celery_app worker --loglevel=info --concurrency=2
     env_file:
-      - .env.example
+      - path: .env.example
+        required: true
+      - path: .env
+        required: false
     volumes:
       - ./backend:/app
       - ./storage:/app/storage
@@ -72,7 +83,10 @@ services:
     container_name: marketflow-scheduler
     command: celery -A app.worker.celery_app beat --loglevel=info
     env_file:
-      - .env.example
+      - path: .env.example
+        required: true
+      - path: .env
+        required: false
     volumes:
       - ./backend:/app
       - ./storage:/app/storage

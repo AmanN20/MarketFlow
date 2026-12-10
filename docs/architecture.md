@@ -1,7 +1,7 @@
 # MarketFlow Platform — Architecture Reference
 
 **Version:** 1.0  
-**Aligned With:** [build design.txt](file:///c:/Users/aman.mn/Desktop/MarketFlow/docs/build%20design.txt) & [agile-breakdown.md](file:///c:/Users/aman.mn/Desktop/MarketFlow/docs/agile-breakdown.md)  
+**Aligned With:** [build design.txt](build%20design.txt) & [agile-breakdown.md](agile-breakdown.md)
 **Purpose:** Single source of truth for developers building the MarketFlow platform locally (Docker Compose) and deploying to AWS (ECS Fargate + S3/CloudFront + Terraform).
 
 ---
@@ -64,6 +64,10 @@
 * **Queue:** Redis container
 * **Database:** PostgreSQL 16 container
 * **Object Storage:** Local `./storage` volume or MinIO (S3-compatible) abstracted behind a `StorageClient` interface so local and AWS S3 behave identically.
+
+Run the complete local stack with `docker compose up --build`. Compose starts PostgreSQL and Redis first, then the API, Celery worker, Celery scheduler, and React development server. The API healthcheck validates PostgreSQL and Redis through `/health`; Swagger/OpenAPI is available at `/docs`.
+
+The scheduler runs landing discovery and slow/stalled-run monitoring every minute and runs retention purge once per day. `RETENTION_DAYS` and `SLOW_RUN_THRESHOLD_MINUTES` are environment configuration, not code constants. See [runbook.md](runbook.md) for incident recovery and purge procedures.
 
 ---
 
@@ -172,7 +176,8 @@ Each run executes sequentially through discrete, checkpointed stations. Between 
 * **Run Review & Maker-Checker:** `POST /api/v1/runs/{run_id}/decision` (`APPROVE` / `REJECT` + comment), `GET /api/v1/approvals`, `POST /api/v1/approvals/{id}/decide`
 * **Rules & Reference Data:** `GET/POST /api/v1/rulesets`, `POST /api/v1/reference-data/{ref_type}/upload`, `GET /api/v1/reference-data`
 * **Sandbox:** `POST /api/v1/sandbox/simulate` (non-destructive what-if against historical `run_id`)
-* **Lineage, Analytics & Audit:** `GET /api/v1/lineage/search`, `GET /api/v1/lineage/{record_id}`, `GET /api/v1/analytics/partner-trends`, `GET /api/v1/audit-logs`
+* **Lineage, Analytics & Audit:** `GET /api/v1/lineage`, `GET /api/v1/analytics/partner-trends`, `GET /api/v1/audit-logs`
+* **Operations:** `POST /api/v1/operations/retention/purge?dry_run=true|false`
 * **Health:** `GET /health` (checks DB + Redis connectivity)
 
 ---
