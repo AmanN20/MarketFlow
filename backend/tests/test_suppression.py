@@ -52,6 +52,8 @@ def test_suppression_stage_marks_records_and_is_idempotent() -> None:
             is_active=True,
         )
         db.add(deceased)
+        db.flush()
+        run.reference_version_ids = {"DECEASED": reference.id}
         suppressed = ProspectRecord(
             id="suppressed-record", run_id=run.id, partner_id=partner.id, raw_row_num=1,
             status="PASSED", final_step="DEDUPLICATION", first_name="Jane", last_name="Doe", address_1="123 MAIN ST", zip_code="60601",
@@ -69,6 +71,14 @@ def test_suppression_stage_marks_records_and_is_idempotent() -> None:
 
         reasons = find_suppression_reasons(db, {"first_name": "Jane", "last_name": "Doe", "address_1": "123 MAIN ST", "zip": "60601"})
         assert reasons == ["SUPP_DECEASED"]
+        deceased.is_active = False
+        db.flush()
+        pinned_reasons = find_suppression_reasons(
+            db,
+            {"first_name": "Jane", "last_name": "Doe", "address_1": "123 MAIN ST", "zip": "60601"},
+            reference_version_ids={"DECEASED": reference.id},
+        )
+        assert pinned_reasons == ["SUPP_DECEASED"]
         summary = suppress_run(db, run_id=run.id, partner_id=partner.id)
         db.commit()
 
