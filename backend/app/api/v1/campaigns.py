@@ -1,6 +1,7 @@
 """Campaign configuration management for the campaign-creator workspace."""
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from croniter import croniter
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 
@@ -29,6 +30,16 @@ class CampaignCreate(BaseModel):
             raise ValueError("Value cannot be blank")
         return value
 
+    @field_validator("run_schedule_cron")
+    @classmethod
+    def validate_schedule(cls, value: str | None) -> str | None:
+        if value is None:
+            return value
+        value = value.strip()
+        if value and not croniter.is_valid(value):
+            raise ValueError("run_schedule_cron must be a valid cron expression")
+        return value or None
+
 
 class CampaignUpdate(BaseModel):
     partner_id: int | None = Field(default=None, gt=0)
@@ -48,6 +59,16 @@ class CampaignUpdate(BaseModel):
         if not value:
             raise ValueError("Value cannot be blank")
         return value
+
+    @field_validator("run_schedule_cron")
+    @classmethod
+    def validate_schedule(cls, value: str | None) -> str | None:
+        if value is None:
+            return value
+        value = value.strip()
+        if value and not croniter.is_valid(value):
+            raise ValueError("run_schedule_cron must be a valid cron expression")
+        return value or None
 
 
 def _serialize(campaign: Campaign, partner: Partner) -> dict:

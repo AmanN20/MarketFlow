@@ -1,6 +1,11 @@
 from datetime import datetime, timezone
 import uuid
 
+import pytest
+from pydantic import ValidationError
+
+from app.api.v1.campaigns import CampaignCreate
+from app.api.v1.partners import PartnerCreate
 from app.db.models import Campaign, LandingFile, Partner, PartnerLayout
 from app.db.session import SessionLocal
 from app.services.landing_intake import scan_landings, schedule_is_due
@@ -15,6 +20,21 @@ def test_schedule_matching_uses_partner_delivery_cron() -> None:
     assert schedule_is_due("0 6 * * 1", monday)
     assert not schedule_is_due("0 6 * * 1", tuesday)
     assert not schedule_is_due("not-a-cron", monday)
+
+
+def test_partner_and_campaign_schedule_configuration_rejects_invalid_cron() -> None:
+    with pytest.raises(ValidationError):
+        PartnerCreate(code="BANK", name="Bank", delivery_schedule_cron="not-a-cron")
+    with pytest.raises(ValidationError):
+        CampaignCreate(
+            partner_id=1,
+            name="Campaign",
+            product_code="TEST",
+            max_mail_quantity=100,
+            control_group_pct=5,
+            drop_date="2026-12-15",
+            run_schedule_cron="not-a-cron",
+        )
 
 
 def test_landing_scan_queues_once_and_marks_same_checksum_duplicate(monkeypatch) -> None:
