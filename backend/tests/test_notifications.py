@@ -2,7 +2,7 @@ import uuid
 
 from fastapi.testclient import TestClient
 
-from app.db.models import Campaign, Notification, Partner, RulesetVersion, Run
+from app.db.models import Campaign, Notification, Partner, RulesetVersion, Run, User
 from app.db.session import SessionLocal
 from app.main import app
 from app.services.notifications import notify_run_event
@@ -19,9 +19,17 @@ def _login(client: TestClient, email: str) -> dict:
 def test_run_notifications_are_idempotent_and_pii_free() -> None:
     db = SessionLocal()
     try:
-        partner = db.query(Partner).filter(Partner.code == "FIRST_MIDWEST_BANK").first()
+        partner = (
+            db.query(Partner)
+            .join(Campaign, Campaign.partner_id == Partner.id)
+            .order_by(Partner.id)
+            .first()
+        )
+        assert partner is not None
         campaign = db.query(Campaign).filter(Campaign.partner_id == partner.id).first()
+        assert campaign is not None
         ruleset = db.query(RulesetVersion).filter(RulesetVersion.status == "PUBLISHED").first()
+        assert ruleset is not None
         run = Run(
             id=str(uuid.uuid4()),
             partner_id=partner.id,
@@ -50,7 +58,12 @@ def test_run_notifications_are_idempotent_and_pii_free() -> None:
             .all()
         )
         assert len(notifications) == first_count
-        assert first_count >= 4  # Admin, Data Operations, and the two seeded scoped partner users
+        expected_recipients = sum(
+            1
+            for user in db.query(User).filter(User.is_active.is_(True)).all()
+            if user.role in {"ADMIN", "DATA_OPS"} or partner.id in user.partner_ids
+        )
+        assert first_count == expected_recipients
         assert all("first_name" not in item.payload_json for item in notifications)
         assert all("last_name" not in item.payload_json for item in notifications)
     finally:
@@ -60,9 +73,16 @@ def test_run_notifications_are_idempotent_and_pii_free() -> None:
 def test_notification_history_obeys_partner_scope() -> None:
     db = SessionLocal()
     try:
-        partner = db.query(Partner).filter(Partner.code == "HARBOR_CREDIT_UNION").first()
+        analyst = db.query(User).filter(User.email == "analyst@marketflow.local").first()
+        assert analyst is not None
+        allowed_ids = set(analyst.partner_ids)
+        partner = db.query(Partner).filter(~Partner.id.in_(allowed_ids)).order_by(Partner.id).first()
+        assert partner is not None
+        partner_id = partner.id
         campaign = db.query(Campaign).filter(Campaign.partner_id == partner.id).first()
+        assert campaign is not None
         ruleset = db.query(RulesetVersion).filter(RulesetVersion.status == "PUBLISHED").first()
+        assert ruleset is not None
         run = Run(
             id=str(uuid.uuid4()),
             partner_id=partner.id,
@@ -85,4 +105,50 @@ def test_notification_history_obeys_partner_scope() -> None:
             "/api/v1/notifications", headers=_login(client, "analyst@marketflow.local")
         )
         assert response.status_code == 200, response.text
-        assert all(item["partner_id"] == 1 for item in response.json())
+        assert all(item["partner_id"] != partner_id for item in response.json())
+
+
+def test_all_required_run_events_are_persisted_without_pii() -> None:
+    db = SessionLocal()
+    try:
+        partner = (
+            db.query(Partner)
+            .join(Campaign, Campaign.partner_id == Partner.id)
+            .order_by(Partner.id)
+            .first()
+        )
+        assert partner is not None
+        campaign = db.query(Campaign).filter(Campaign.partner_id == partner.id).first()
+        assert campaign is not None
+        ruleset = db.query(RulesetVersion).filter(RulesetVersion.status == "PUBLISHED").first()
+        assert ruleset is not None
+        run = Run(
+            id=str(uuid.uuid4()),
+            partner_id=partner.id,
+            campaign_id=campaign.id,
+            ruleset_version_id=ruleset.id,
+            raw_file_name="event-matrix.csv",
+            raw_file_uri="raw/event-matrix.csv",
+            raw_checksum_sha256=uuid.uuid4().hex + uuid.uuid4().hex[:32],
+            status="NEEDS_REVIEW",
+        )
+        db.add(run)
+        db.flush()
+        event_types = {
+            "RUN_COMPLETED",
+            "RUN_FAILED",
+            "TOLERANCE_WARNING",
+            "NEEDS_REVIEW",
+            "RUN_REJECTED",
+        }
+        for event_type in event_types:
+            notify_run_event(db, run, event_type, step_name="VALIDATION" if event_type in {"TOLERANCE_WARNING", "NEEDS_REVIEW"} else None)
+        db.commit()
+
+        notifications = db.query(Notification).filter(Notification.run_id == run.id).all()
+        assert {item.event_type for item in notifications} == event_types
+        assert all("first_name" not in item.payload_json for item in notifications)
+        assert all("last_name" not in item.payload_json for item in notifications)
+        assert all("address" not in str(item.payload_json).lower() for item in notifications)
+    finally:
+        db.close()
