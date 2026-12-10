@@ -68,6 +68,8 @@ def ensure_configuration_schema() -> None:
             "reference_version_ids": "JSON DEFAULT '{}'::json",
             "intake_rejection_reason": "TEXT",
             "failure_reason": "TEXT",
+            "data_purged": "BOOLEAN DEFAULT FALSE",
+            "purged_at": "TIMESTAMP WITH TIME ZONE",
         },
         "prospect_records": {
             "reason_codes_json": "JSON DEFAULT '[]'::json",

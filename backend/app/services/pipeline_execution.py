@@ -25,6 +25,7 @@ from app.db.models import (
     RunStepMetric,
 )
 from app.db.session import SessionLocal
+from app.core.logging import logger
 from app.services.cass import process_cass_records
 from app.services.deduplication import deduplicate_run
 from app.services.hygiene import standardize_records
@@ -403,6 +404,7 @@ def execute_pipeline(run_id: str) -> dict:
         run.started_at = run.started_at or datetime.now(timezone.utc)
         run.failure_reason = None
         db.commit()
+        logger.info("pipeline_run_started", run_id=run.id, partner_id=run.partner_id, current_step=run.current_step)
 
         if not _is_checkpointed(db, run.id, "INTAKE"):
             started = time.monotonic()
@@ -665,6 +667,7 @@ def execute_pipeline(run_id: str) -> dict:
             db.commit()
             notify_run_event(db, run, "RUN_COMPLETED")
             db.commit()
+            logger.info("pipeline_run_completed", run_id=run.id, partner_id=run.partner_id, current_step=run.current_step)
         return {"run_id": run.id, "status": run.status, "current_step": run.current_step}
     except Exception as exc:
         db.rollback()
@@ -675,6 +678,7 @@ def execute_pipeline(run_id: str) -> dict:
             db.commit()
             notify_run_event(db, run, "RUN_FAILED")
             db.commit()
+            logger.error("pipeline_run_failed", run_id=run.id, partner_id=run.partner_id, current_step=run.current_step, error=type(exc).__name__)
         raise
     finally:
         db.close()
