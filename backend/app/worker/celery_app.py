@@ -22,6 +22,14 @@ celery_app.conf.update(
             "task": "marketflow.scan_partner_landings",
             "schedule": schedule(run_every=60.0),
         },
+        "monitor-pipeline-runs": {
+            "task": "marketflow.monitor_pipeline_runs",
+            "schedule": schedule(run_every=60.0),
+        },
+        "purge-expired-data": {
+            "task": "marketflow.purge_expired_data",
+            "schedule": schedule(run_every=86400.0),
+        },
     },
 )
 
@@ -49,5 +57,31 @@ def scan_partner_landings() -> dict:
     db = SessionLocal()
     try:
         return scan_landings(db)
+    finally:
+        db.close()
+
+
+@celery_app.task(name="marketflow.monitor_pipeline_runs")
+def monitor_pipeline_runs() -> dict:
+    """Alert on active runs that exceed the configured slow-run threshold."""
+    from app.db.session import SessionLocal
+    from app.services.observability import monitor_runs
+
+    db = SessionLocal()
+    try:
+        return monitor_runs(db)
+    finally:
+        db.close()
+
+
+@celery_app.task(name="marketflow.purge_expired_data")
+def purge_expired_data() -> dict:
+    """Purge expired raw files and run-level PII according to retention settings."""
+    from app.db.session import SessionLocal
+    from app.services.observability import purge_expired_runs
+
+    db = SessionLocal()
+    try:
+        return purge_expired_runs(db)
     finally:
         db.close()

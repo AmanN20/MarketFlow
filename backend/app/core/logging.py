@@ -12,15 +12,34 @@ PII_KEYS = {
     "ssn",
     "zip",
     "zip_code",
+    "address_std",
+    "city",
+    "state",
+    "zip5",
+    "email",
+    "phone",
+    "partner_customer_id",
+    "policy_number",
+    "customer_id",
 }
 
 
 def redact_pii(_, __, event_dict: dict) -> dict:
     """Ensure no personal data is ever emitted to application logs."""
-    for key in list(event_dict.keys()):
-        if key.lower() in PII_KEYS:
-            event_dict[key] = "[REDACTED]"
-    return event_dict
+    return _redact_value(event_dict)
+
+
+def _redact_value(value):
+    if isinstance(value, dict):
+        return {
+            key: "[REDACTED]" if str(key).lower() in PII_KEYS else _redact_value(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_value(item) for item in value)
+    return value
 
 
 def configure_logging() -> None:

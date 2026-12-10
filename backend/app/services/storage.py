@@ -64,6 +64,31 @@ class StorageClient:
             path = self.local_root / uri_or_key
         return decrypt_bytes(path.read_bytes())
 
+    def delete(self, uri_or_key: str) -> bool:
+        """Delete a stored object, returning whether an object was removed."""
+        if not uri_or_key or uri_or_key == "PURGED":
+            return False
+        if uri_or_key.startswith("s3://"):
+            _, _, rest = uri_or_key.partition("s3://")
+            bucket, _, key = rest.partition("/")
+            self.s3.delete_object(Bucket=bucket, Key=key)
+            return True
+        if uri_or_key.startswith("sftp://"):
+            parsed = urlsplit(uri_or_key)
+            with self._sftp_client(parsed.hostname or "", parsed.port or settings.sftp_port) as sftp:
+                try:
+                    sftp.remove(parsed.path)
+                except FileNotFoundError:
+                    return False
+            return True
+        path = Path(uri_or_key)
+        if not path.is_absolute():
+            path = self.local_root / uri_or_key
+        if not path.exists():
+            return False
+        path.unlink()
+        return True
+
     def resolve_local_path(self, uri_or_key: str) -> Path:
         """Return a local Path (downloading from S3 to /tmp if running on ECS)."""
         if uri_or_key.startswith("s3://"):

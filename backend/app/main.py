@@ -5,7 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 import redis
 from sqlalchemy import text
 
-from app.api.v1 import analytics, audit, auth, campaigns, configuration, lineage, notifications, partners, runs, sandbox, users
+from app.api.v1 import analytics, audit, auth, campaigns, configuration, lineage, notifications, operations, partners, runs, sandbox, users
 from app.core.config import settings
 from app.core.logging import configure_logging, logger
 from app.db.seed import init_db
@@ -45,6 +45,7 @@ app.include_router(configuration.router)
 app.include_router(sandbox.router)
 app.include_router(runs.router)
 app.include_router(lineage.router)
+app.include_router(operations.router)
 app.include_router(analytics.router)
 app.include_router(notifications.router)
 
@@ -70,6 +71,7 @@ def health_check() -> dict:
         logger.warning("health_check_redis_failed", error=str(exc))
 
     overall = "healthy" if db_status == "ok" and redis_status == "ok" else "degraded"
+    logger.info("health_check_completed", status=overall, postgres=db_status, redis=redis_status)
     return {
         "status": overall,
         "environment": settings.environment,

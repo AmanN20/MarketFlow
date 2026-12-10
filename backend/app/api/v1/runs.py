@@ -111,6 +111,8 @@ def _serialize_run(run: Run) -> dict:
         "reference_version_ids": run.reference_version_ids or {},
         "intake_rejection_reason": run.intake_rejection_reason,
         "failure_reason": run.failure_reason,
+        "data_purged": run.data_purged,
+        "purged_at": run.purged_at.isoformat() if run.purged_at else None,
         "created_at": run.created_at.isoformat() if run.created_at else None,
     }
 
