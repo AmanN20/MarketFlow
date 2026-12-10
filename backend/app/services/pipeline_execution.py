@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from datetime import date
+import hashlib
 import io
 import json
 import time
@@ -205,15 +207,78 @@ def _run_selection(db, run: Run, campaign: Campaign, ruleset: RulesetVersion) ->
     preferred_states = {str(value).upper() for value in config.get("preferred_states", [])}
     base_score = float(config.get("base_score", 0))
     state_boost = float(config.get("state_boost", 0))
-    for record in records:
-        score = base_score + (
-            state_boost if (record.state or "").upper() in preferred_states else 0
+    age_bands = config.get("age_bands", [])
+    partner_boosts = config.get("partner_boosts", {})
+    partner_boost = float(partner_boosts.get(str(run.partner_id), partner_boosts.get(str(run.partner_id), 0)))
+    try:
+        scoring_date = date.fromisoformat((campaign.drop_date or "")[:10])
+    except ValueError:
+        scoring_date = datetime.now(timezone.utc).date()
+
+    def age_for(record: ProspectRecord) -> int | None:
+        if not record.dob:
+            return None
+        try:
+            birth_date = date.fromisoformat(str(record.dob)[:10])
+        except ValueError:
+            return None
+        return scoring_date.year - birth_date.year - (
+            (scoring_date.month, scoring_date.day) < (birth_date.month, birth_date.day)
         )
+
+    def control_group(record: ProspectRecord) -> bool:
+        percentage = max(0.0, min(100.0, float(campaign.control_group_pct or 0)))
+        if percentage <= 0:
+            return False
+        stable_key = record.match_key or record.id
+        bucket = int(hashlib.sha256(stable_key.encode("utf-8")).hexdigest()[:8], 16) % 10_000
+        return bucket < round(percentage * 100)
+
+    for record in records:
+        segments: list[str] = []
+        score = base_score
+        state = (record.state or "").upper()
+        if state in preferred_states:
+            score += state_boost
+            segments.append(f"STATE_{state}")
+        score += partner_boost
+        if partner_boost:
+            segments.append(f"PARTNER_{run.partner_id}")
+        age = age_for(record)
+        for band in age_bands:
+            minimum = band.get("min_age")
+            maximum = band.get("max_age")
+            if age is not None and minimum <= age <= maximum:
+                score += float(band.get("score", 0))
+                segments.append(str(band.get("name", f"AGE_{minimum}_{maximum}")))
+                break
         record.propensity_score = score
+        record._selection_segments = segments
     ranked = sorted(records, key=lambda item: (item.propensity_score or 0, item.id), reverse=True)
+    mailed_count = control_count = over_cap_count = 0
     for index, record in enumerate(ranked):
         record.decile = min((index * 10 // max(len(ranked), 1)) + 1, 10)
-        record.status = "MAILED" if index < campaign.max_mail_quantity else "OVER_CAP"
+        if control_group(record):
+            record.status = "CONTROL_GROUP"
+            record.reason_code = "SELECTION_CONTROL_GROUP"
+            record.reason_codes_json = [record.reason_code]
+            control_count += 1
+            lineage_status = "CONTROL_GROUP"
+            lineage_reason = record.reason_code
+        elif mailed_count < campaign.max_mail_quantity:
+            record.status = "MAILED"
+            record.reason_code = None
+            record.reason_codes_json = []
+            mailed_count += 1
+            lineage_status = "PASSED"
+            lineage_reason = None
+        else:
+            record.status = "OVER_CAP"
+            record.reason_code = "SELECTION_OVER_CAP"
+            record.reason_codes_json = [record.reason_code]
+            over_cap_count += 1
+            lineage_status = "REJECTED"
+            lineage_reason = record.reason_code
         record.final_step = "SELECTION"
         _lineage(
             db,
@@ -224,13 +289,17 @@ def _run_selection(db, run: Run, campaign: Campaign, ruleset: RulesetVersion) ->
                 "status": record.status,
                 "propensity_score": record.propensity_score,
                 "decile": record.decile,
+                "segments": getattr(record, "_selection_segments", []),
             },
+            status=lineage_status,
+            reason=lineage_reason,
         )
     return {
         "in_count": len(records),
-        "passed_count": min(len(records), campaign.max_mail_quantity),
+        "passed_count": mailed_count,
         "changed_count": len(records),
-        "rejected_count": max(0, len(records) - campaign.max_mail_quantity),
+        "rejected_count": over_cap_count,
+        "control_group_count": control_count,
     }
 
 
