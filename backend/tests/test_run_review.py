@@ -2,7 +2,7 @@ from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
-from app.db.models import Campaign, RulesetVersion, Run, RunStepMetric
+from app.db.models import Campaign, Partner, RulesetVersion, Run, RunStepMetric
 from app.db.session import SessionLocal
 from app.main import app
 
@@ -17,9 +17,10 @@ def test_data_ops_decision_requires_admin_checker_and_resumes_run() -> None:
     run_id = str(uuid4())
     db = SessionLocal()
     try:
-        campaign = db.query(Campaign).filter(Campaign.id == 1).first()
+        partner = db.query(Partner).filter(Partner.is_active.is_(True)).order_by(Partner.id).first()
+        campaign = db.query(Campaign).filter(Campaign.partner_id == partner.id).order_by(Campaign.id).first() if partner else None
         ruleset = db.query(RulesetVersion).filter(RulesetVersion.is_active.is_(True)).order_by(RulesetVersion.id.desc()).first()
-        assert campaign is not None and ruleset is not None
+        assert partner is not None and campaign is not None and ruleset is not None
         run = Run(
             id=run_id,
             partner_id=campaign.partner_id,
