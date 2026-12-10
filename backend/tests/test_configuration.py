@@ -78,6 +78,43 @@ def test_ruleset_draft_publish_preserves_previous_version() -> None:
         assert current["validation_rules"]["min_age"] == 21
 
 
+def test_data_ops_ruleset_publish_requires_admin_checker() -> None:
+    with TestClient(app) as client:
+        ops = _login_as(client, "ops@marketflow.local")
+        ops_headers = {"Authorization": f"Bearer {ops['access_token']}"}
+        created = client.post(
+            "/api/v1/rulesets",
+            headers=ops_headers,
+            json={
+                "validation_rules": {"min_age": 25},
+                "hygiene_rules": {},
+                "match_key_config": {"fields": ["last_name", "zip5"]},
+                "scoring_config": {"base_score": 45},
+            },
+        )
+        assert created.status_code == 201, created.text
+        ruleset = created.json()
+
+        submitted = client.post(f"/api/v1/rulesets/{ruleset['id']}/publish", headers=ops_headers)
+        assert submitted.status_code == 202, submitted.text
+        request_id = submitted.json()["approval_request_id"]
+
+        admin = _login(client)
+        admin_headers = {"Authorization": f"Bearer {admin['access_token']}"}
+        requests = client.get("/api/v1/ruleset-requests", headers=admin_headers)
+        assert requests.status_code == 200, requests.text
+        assert any(item["id"] == request_id and item["status"] == "PENDING" for item in requests.json())
+
+        decided = client.post(
+            f"/api/v1/ruleset-requests/{request_id}/decide",
+            headers=admin_headers,
+            json={"decision": "APPROVE", "comment": "Reviewed the proposed validation change."},
+        )
+        assert decided.status_code == 200, decided.text
+        assert decided.json()["status"] == "APPROVED"
+        assert decided.json()["ruleset"]["status"] == "PUBLISHED"
+
+
 def test_named_exclusion_dataset_is_persisted_and_used_by_suppression_lookup() -> None:
     with TestClient(app) as client:
         login = _login(client)
