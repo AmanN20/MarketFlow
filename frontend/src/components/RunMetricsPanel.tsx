@@ -4,6 +4,7 @@ import { Download, RefreshCw } from "lucide-react";
 interface Run { run_id: string; partner_id: number; campaign_id: number; status: string; current_step: string; created_at: string | null; }
 interface Metric { step_name: string; metric_name: string; in_count: number; passed_count: number; changed_count: number; rejected_count: number; tolerance_status: string; reason_breakdown: Record<string, number>; }
 interface RecordResult { record_id: string; input_row: number; status: string; final_step: string; reason_code: string | null; reason_codes: string[]; values: Record<string, string | null>; }
+interface RunReport { raw_in: number; final_mail_count: number; reject_count: number; reconciliation: { expected_reject_count: number; reconciled: boolean }; rejects_by_step_and_reason: Record<string, Record<string, number>>; }
 
 const PIPELINE_STAGES = ["INTAKE", "VALIDATION", "HYGIENE", "CASS", "NCOA", "MATCH_KEY", "DEDUPLICATION", "SUPPRESSION", "SELECTION", "OUTPUT"];
 
@@ -11,6 +12,7 @@ export default function RunMetricsPanel() {
   const [runs, setRuns] = useState<Run[]>([]);
   const [selected, setSelected] = useState("");
   const [metrics, setMetrics] = useState<Metric[]>([]);
+  const [report, setReport] = useState<RunReport | null>(null);
   const [records, setRecords] = useState<RecordResult[]>([]);
   const [reviewComment, setReviewComment] = useState("");
   const [error, setError] = useState("");
@@ -32,8 +34,13 @@ export default function RunMetricsPanel() {
     const response = await fetch(`/api/v1/runs/${runId}/records?limit=500`, { headers: headers() });
     if (response.ok) setRecords((await response.json()).records);
   }
+  async function refreshReport(runId: string) {
+    if (!runId) { setReport(null); return; }
+    const response = await fetch(`/api/v1/runs/${runId}/report`, { headers: headers() });
+    if (response.ok) setReport(await response.json());
+  }
   useEffect(() => { void refreshRuns(); }, []);
-  useEffect(() => { void refreshMetrics(selected); void refreshRecords(selected); }, [selected]);
+  useEffect(() => { void refreshMetrics(selected); void refreshRecords(selected); void refreshReport(selected); }, [selected]);
   useEffect(() => {
     if (!selected || !selectedRun || ["COMPLETED", "FAILED", "REJECTED_INTAKE", "REJECTED_BY_USER"].includes(selectedRun.status)) return;
     const timer = window.setInterval(() => { void refreshRuns(); void refreshMetrics(selected); void refreshRecords(selected); }, 3000);
@@ -70,6 +77,7 @@ export default function RunMetricsPanel() {
     {error && <div style={errorStyle}>{error}</div>}
     {selected && <>
       {selectedRun?.status === "NEEDS_REVIEW" && <div style={reviewBox}><strong>Stop threshold breached</strong><p style={descriptionStyle}>Submit a continuation or rejection request. An Admin checker must approve the decision.</p><textarea value={reviewComment} onChange={(event) => setReviewComment(event.target.value)} placeholder="Explain the review decision" style={textareaStyle} /><div style={{ display: "flex", gap: 8, marginTop: 8 }}><button type="button" onClick={() => void submitDecision("APPROVE")} style={primaryButton}>Request continuation</button><button type="button" onClick={() => void submitDecision("REJECT")} style={rejectButton}>Request rejection</button></div></div>}
+      {report && <div style={reportStyle}><strong>Run reconciliation</strong><div style={reportGrid}><span>Raw input <b>{report.raw_in}</b></span><span>Final mail <b>{report.final_mail_count}</b></span><span>Rejects <b>{report.reject_count}</b></span><span style={{ color: report.reconciliation.reconciled ? "#166534" : "#991B1B" }}>{report.reconciliation.reconciled ? "Reconciled" : "Needs investigation"}</span></div></div>}
       <div style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap", marginTop: 12 }}><button type="button" onClick={() => void evaluate()} style={primaryButton}>Evaluate tolerances</button>{selectedRun?.status === "COMPLETED" && <div style={{ display: "flex", gap: 8 }}><button type="button" onClick={() => void downloadOutput("mail")} style={downloadButton}><Download size={13} /> Final mail file</button><button type="button" onClick={() => void downloadOutput("rejects")} style={downloadButton}><Download size={13} /> Reject file</button></div>}</div>
       <div style={{ overflowX: "auto", marginTop: 14 }}><table style={tableStyle}><thead><tr style={headerRow}><th style={thStyle}>Step</th><th style={thStyle}>In</th><th style={thStyle}>Passed</th><th style={thStyle}>Changed</th><th style={thStyle}>Rejected</th><th style={thStyle}>Tolerance</th><th style={thStyle}>Reasons</th></tr></thead><tbody>{metrics.map((metric) => <MetricRow key={`${metric.step_name}-${metric.metric_name}`} metric={metric} records={records.filter((record) => record.final_step === metric.step_name)} />)}{metrics.length === 0 && <tr><td colSpan={7} style={emptyCell}>No completed step metrics for this run yet.</td></tr>}</tbody></table></div>
     </>}
@@ -138,6 +146,8 @@ const detailTh: React.CSSProperties = { padding: "7px 8px", textAlign: "left", b
 const detailTd: React.CSSProperties = { padding: "7px 8px", borderTop: "1px solid #E2E8F0", color: "#334155", verticalAlign: "top" };
 const emptyCell: React.CSSProperties = { padding: 20, textAlign: "center", color: "#64748B" };
 const errorStyle: React.CSSProperties = { padding: 10, marginTop: 12, background: "#FDECEC", border: "1px solid #DC9B9B", color: "#8B2C2C", borderRadius: 5, fontSize: 12.5 };
+const reportStyle: React.CSSProperties = { marginTop: 14, padding: 12, border: "1px solid #D5DDD6", borderRadius: 6, background: "#F8FBF7", color: "#334155", fontSize: 12 };
+const reportGrid: React.CSSProperties = { display: "flex", gap: 18, flexWrap: "wrap", marginTop: 8 };
 const reviewBox: React.CSSProperties = { marginTop: 14, padding: 14, border: "1px solid #F4C36A", background: "#FFFBEB", borderRadius: 6 };
 const textareaStyle: React.CSSProperties = { width: "100%", minHeight: 64, padding: 8, border: "1px solid #CBD5E1", borderRadius: 4, fontSize: 12.5, resize: "vertical", boxSizing: "border-box" };
 const rejectButton: React.CSSProperties = { padding: "8px 11px", border: "1px solid #DC9B9B", borderRadius: 5, background: "#FDECEC", color: "#8B2C2C", fontSize: 12, fontWeight: 600, cursor: "pointer" };
