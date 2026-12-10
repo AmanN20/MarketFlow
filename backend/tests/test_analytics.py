@@ -3,7 +3,7 @@ import uuid
 
 from fastapi.testclient import TestClient
 
-from app.db.models import Campaign, Partner, RulesetVersion, Run, RunStepMetric
+from app.db.models import Campaign, Partner, RulesetVersion, Run, RunStepMetric, User
 from app.db.session import SessionLocal
 from app.main import app
 
@@ -20,9 +20,17 @@ def test_partner_trends_returns_step_rates_and_filters() -> None:
     db = SessionLocal()
     run_id = str(uuid.uuid4())
     try:
-        partner = db.query(Partner).filter(Partner.code == "HARBOR_CREDIT_UNION").first()
+        partner = (
+            db.query(Partner)
+            .join(Campaign, Campaign.partner_id == Partner.id)
+            .order_by(Partner.id)
+            .first()
+        )
+        assert partner is not None, "The test database must contain a partner"
         campaign = db.query(Campaign).filter(Campaign.partner_id == partner.id).first()
+        assert campaign is not None, "The test database must contain a campaign"
         ruleset = db.query(RulesetVersion).filter(RulesetVersion.status == "PUBLISHED").first()
+        assert ruleset is not None, "The test database must contain a published ruleset"
         db.add(
             Run(
                 id=run_id,
@@ -78,7 +86,7 @@ def test_partner_trends_returns_step_rates_and_filters() -> None:
 
         with TestClient(app) as client:
             response = client.get(
-                "/api/v1/analytics/partner-trends?partner_id=2&date_from=2026-12-01&date_to=2026-12-31",
+                f"/api/v1/analytics/partner-trends?partner_id={partner.id}&date_from=2026-12-01&date_to=2026-12-31",
                 headers=_login(client, "admin@marketflow.local"),
             )
             assert response.status_code == 200, response.text
@@ -89,14 +97,34 @@ def test_partner_trends_returns_step_rates_and_filters() -> None:
             assert point["metrics"]["NCOA"]["error_rate_pct"] == 9.8765
             assert point["tolerance_breaches"] == ["DEDUPLICATION"]
             assert body["date_from"] == date(2026, 12, 1).isoformat()
+            assert set(point) == {
+                "run_id",
+                "received_date",
+                "status",
+                "overall_error_rate_pct",
+                "tolerance_breaches",
+                "metrics",
+            }
+            assert all("first_name" not in metric for metric in point["metrics"].values())
     finally:
         db.close()
 
 
 def test_scoped_analyst_cannot_request_another_partner_trends() -> None:
+    db = SessionLocal()
+    try:
+        analyst = db.query(User).filter(User.email == "analyst@marketflow.local").first()
+        assert analyst is not None
+        allowed_ids = set(analyst.partner_ids)
+        other_partner = db.query(Partner).filter(~Partner.id.in_(allowed_ids)).order_by(Partner.id).first()
+        assert other_partner is not None, "The test database must contain an out-of-scope partner"
+        other_partner_id = other_partner.id
+    finally:
+        db.close()
+
     with TestClient(app) as client:
         response = client.get(
-            "/api/v1/analytics/partner-trends?partner_id=2",
+            f"/api/v1/analytics/partner-trends?partner_id={other_partner_id}",
             headers=_login(client, "analyst@marketflow.local"),
         )
         assert response.status_code == 403
