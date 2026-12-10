@@ -142,6 +142,7 @@ def suppress_run(db: Session, *, run_id: str, partner_id: int) -> SuppressionSum
     campaign = db.query(Campaign).filter(Campaign.id == run.campaign_id).first()
     if campaign is None:
         raise ValueError("Campaign was not found")
+    target_states = {str(value).strip().upper() for value in (run.campaign_target_states_json or campaign.target_states_json or []) if str(value).strip()}
     records = db.query(ProspectRecord).filter(
         ProspectRecord.run_id == run_id,
         ProspectRecord.status == "PASSED",
@@ -163,7 +164,9 @@ def suppress_run(db: Session, *, run_id: str, partner_id: int) -> SuppressionSum
             product_code=campaign.product_code,
             as_of=run.received_date,
         )
-        reasons = list_reasons + [reason for reason, _ in configured_reasons]
+        state = str(record_values.get("state") or "").strip().upper()
+        campaign_state_reasons = ["SUPP_CAMPAIGN_STATE_OUTSIDE_TARGET"] if target_states and state not in target_states else []
+        reasons = list_reasons + campaign_state_reasons + [reason for reason, _ in configured_reasons]
         rule_ids = [rule_id for _, rule_id in configured_reasons]
         record.final_step = "SUPPRESSION"
         if reasons:

@@ -327,7 +327,7 @@ export default function RoleAuthPage({ portal }: RoleAuthPageProps) {
                     required
                     value={fullName}
                     onChange={(e) => setFullName(e.target.value)}
-                    placeholder="Priya Sharma"
+                    placeholder="Alex Morgan"
                     style={inputStyle}
                   />
                 </div>

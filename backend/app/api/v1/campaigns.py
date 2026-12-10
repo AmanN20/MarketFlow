@@ -1,5 +1,7 @@
 """Campaign configuration management for the campaign-creator workspace."""
 
+from datetime import date, datetime
+
 from fastapi import APIRouter, Depends, HTTPException, status
 from croniter import croniter
 from pydantic import BaseModel, Field, field_validator
@@ -12,6 +14,17 @@ from app.services.audit import log_audit
 
 router = APIRouter(prefix="/api/v1/campaigns", tags=["Campaigns"])
 
+US_STATE_CODES = {
+    "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "FL", "GA", "HI", "ID", "IL", "IN", "IA", "KS", "KY", "LA", "ME", "MD", "MA", "MI", "MN", "MS", "MO", "MT", "NE", "NV", "NH", "NJ", "NM", "NY", "NC", "ND", "OH", "OK", "OR", "PA", "RI", "SC", "SD", "TN", "TX", "UT", "VT", "VA", "WA", "WV", "WI", "WY", "DC"
+}
+
+def normalize_target_states(values: list[str]) -> list[str]:
+    normalized = list(dict.fromkeys(value.strip().upper() for value in values if value.strip()))
+    invalid = sorted(set(normalized) - US_STATE_CODES)
+    if invalid:
+        raise ValueError(f"target_states must contain valid two-letter state codes: {', '.join(invalid)}")
+    return normalized
+
 
 class CampaignCreate(BaseModel):
     partner_id: int = Field(gt=0)
@@ -20,6 +33,7 @@ class CampaignCreate(BaseModel):
     max_mail_quantity: int = Field(gt=0)
     control_group_pct: float = Field(ge=0, le=100)
     drop_date: str = Field(min_length=8, max_length=32)
+    target_states: list[str] = Field(default_factory=list)
     run_schedule_cron: str | None = Field(default=None, max_length=64)
 
     @field_validator("name", "product_code", "drop_date")
@@ -29,6 +43,22 @@ class CampaignCreate(BaseModel):
         if not value:
             raise ValueError("Value cannot be blank")
         return value
+
+    @field_validator("drop_date")
+    @classmethod
+    def require_future_drop_date(cls, value: str) -> str:
+        try:
+            selected = datetime.strptime(value, "%Y-%m-%d").date()
+        except ValueError as exc:
+            raise ValueError("drop_date must use YYYY-MM-DD format") from exc
+        if selected <= date.today():
+            raise ValueError("drop_date must be a future date")
+        return value
+
+    @field_validator("target_states")
+    @classmethod
+    def validate_target_states(cls, value: list[str]) -> list[str]:
+        return normalize_target_states(value)
 
     @field_validator("run_schedule_cron")
     @classmethod
@@ -48,6 +78,7 @@ class CampaignUpdate(BaseModel):
     max_mail_quantity: int | None = Field(default=None, gt=0)
     control_group_pct: float | None = Field(default=None, ge=0, le=100)
     drop_date: str | None = Field(default=None, min_length=8, max_length=32)
+    target_states: list[str] | None = None
     run_schedule_cron: str | None = Field(default=None, max_length=64)
 
     @field_validator("name", "product_code", "drop_date")
@@ -59,6 +90,24 @@ class CampaignUpdate(BaseModel):
         if not value:
             raise ValueError("Value cannot be blank")
         return value
+
+    @field_validator("drop_date")
+    @classmethod
+    def require_future_drop_date(cls, value: str | None) -> str | None:
+        if value is None:
+            return value
+        try:
+            selected = datetime.strptime(value, "%Y-%m-%d").date()
+        except ValueError as exc:
+            raise ValueError("drop_date must use YYYY-MM-DD format") from exc
+        if selected <= date.today():
+            raise ValueError("drop_date must be a future date")
+        return value
+
+    @field_validator("target_states")
+    @classmethod
+    def validate_target_states(cls, value: list[str] | None) -> list[str] | None:
+        return None if value is None else normalize_target_states(value)
 
     @field_validator("run_schedule_cron")
     @classmethod
@@ -82,6 +131,7 @@ def _serialize(campaign: Campaign, partner: Partner) -> dict:
         "max_mail_quantity": campaign.max_mail_quantity,
         "control_group_pct": campaign.control_group_pct,
         "drop_date": campaign.drop_date,
+        "target_states": campaign.target_states_json or [],
         "run_schedule_cron": campaign.run_schedule_cron,
         "created_at": campaign.created_at.isoformat() if campaign.created_at else None,
     }
@@ -110,7 +160,9 @@ def create_campaign(
     db: Session = Depends(get_db),
 ) -> dict:
     partner = _get_partner(db, payload.partner_id)
-    campaign = Campaign(**payload.model_dump())
+    campaign_data = payload.model_dump(exclude={"target_states"})
+    campaign_data["target_states_json"] = payload.target_states
+    campaign = Campaign(**campaign_data)
     db.add(campaign)
     db.flush()
     log_audit(
@@ -119,7 +171,7 @@ def create_campaign(
         action="CAMPAIGN_CREATED",
         entity_type="CAMPAIGN",
         entity_id=campaign.id,
-        new_value={"partner_id": partner.id, "name": campaign.name, "product_code": campaign.product_code},
+        new_value={"partner_id": partner.id, "name": campaign.name, "product_code": campaign.product_code, "target_states": campaign.target_states_json},
     )
     db.commit()
     return _serialize(campaign, partner)
@@ -142,9 +194,12 @@ def update_campaign(
         "max_mail_quantity": campaign.max_mail_quantity,
         "control_group_pct": campaign.control_group_pct,
         "drop_date": campaign.drop_date,
+        "target_states": campaign.target_states_json or [],
         "run_schedule_cron": campaign.run_schedule_cron,
     }
     changes = payload.model_dump(exclude_unset=True)
+    if "target_states" in changes:
+        changes["target_states_json"] = changes.pop("target_states")
     if "partner_id" in changes:
         _get_partner(db, changes["partner_id"])
     for field, value in changes.items():
@@ -158,6 +213,7 @@ def update_campaign(
         "max_mail_quantity": campaign.max_mail_quantity,
         "control_group_pct": campaign.control_group_pct,
         "drop_date": campaign.drop_date,
+        "target_states": campaign.target_states_json or [],
         "run_schedule_cron": campaign.run_schedule_cron,
     }
     log_audit(db, user_id=current_user.id, action="CAMPAIGN_UPDATED", entity_type="CAMPAIGN", entity_id=campaign.id, old_value=old_value, new_value=new_value)

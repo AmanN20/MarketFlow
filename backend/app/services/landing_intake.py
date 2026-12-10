@@ -6,8 +6,8 @@ from datetime import datetime, timezone
 from pathlib import PurePosixPath
 import re
 
-from croniter import croniter
 from sqlalchemy.orm import Session
+from croniter import croniter
 
 from app.api.v1.runs import SUPPORTED_EXTENSIONS, _intake_reason
 from app.db.models import (
@@ -30,6 +30,7 @@ def partner_landing_prefix(partner: Partner, campaign: Campaign) -> str:
 
 
 def schedule_is_due(expression: str | None, when: datetime) -> bool:
+    """Legacy helper retained for callers; landing scans no longer use it as a gate."""
     if not expression:
         return False
     try:
@@ -84,6 +85,7 @@ def _create_run(
     run = Run(
         partner_id=partner.id,
         campaign_id=campaign.id,
+        campaign_target_states_json=campaign.target_states_json or [],
         ruleset_version_id=ruleset.id,
         reference_version_ids={item.ref_type: item.id for item in references},
         status="REJECTED_INTAKE" if rejection_reason else "QUEUED",
@@ -125,11 +127,6 @@ def scan_landings(db: Session, *, when: datetime | None = None) -> dict:
     for partner in partners:
         campaigns = db.query(Campaign).filter(Campaign.partner_id == partner.id).all()
         for campaign in campaigns:
-            if not (
-                schedule_is_due(partner.delivery_schedule_cron, when)
-                or schedule_is_due(campaign.run_schedule_cron, when)
-            ):
-                continue
             prefix = partner_landing_prefix(partner, campaign)
             for object_key in storage_client.list_keys(prefix):
                 extension = PurePosixPath(object_key).suffix.lower()

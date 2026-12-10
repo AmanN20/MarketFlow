@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 from pathlib import Path
 
@@ -14,9 +15,12 @@ from app.core.config import settings
 from app.core.logging import logger
 from app.core.security import hash_password
 from app.services.encryption import encrypt_text
+from app.services.storage import storage_client
 from app.db.models import (
     Campaign,
     DeceasedRecord,
+    InactiveBankCustomer,
+    DoNotMailRecord,
     DoNotMailRecord,
     Policyholder,
     PriorResponder,
@@ -40,8 +44,75 @@ def init_db() -> None:
     db = SessionLocal()
     try:
         seed_system_users(db)
+        seed_backend_reference_data(db)
     finally:
         db.close()
+
+
+def seed_backend_reference_data(db: Session) -> None:
+    """Seed the simulated reference datasets used silently by the pipeline."""
+    ref_dir = Path(settings.local_storage_path) / "reference"
+    ref_dir.mkdir(parents=True, exist_ok=True)
+    files = {
+        "cass_reference.csv": "address_std,city_std,state,zip5,zip4,dpv_status\n100 MAIN ST,CHICAGO,IL,60601,1234,DELIVERABLE\n200 OAK AVE,COLUMBUS,OH,43215,5678,DELIVERABLE\n",
+        "ncoa_movers.csv": "last_name_std,old_address_std,old_zip5,new_address_std,new_city_std,new_state,new_zip5,new_zip4,move_date\nDOE,100 MAIN ST,60601,500 NEW ST,CHICAGO,IL,60602,1111,2026-01-15\n",
+    }
+    for name, content in files.items():
+        path = ref_dir / name
+        if not path.exists():
+            path.write_text(content, encoding="utf-8")
+        ref_type = "CASS" if name.startswith("cass") else "NCOA"
+        if db.query(ReferenceVersion).filter(ReferenceVersion.ref_type == ref_type).first() is None:
+            db.add(ReferenceVersion(ref_type=ref_type, version_number=1, storage_uri=str(path), checksum_sha256=hashlib.sha256(path.read_bytes()).hexdigest(), record_count=max(0, len(content.splitlines()) - 1), original_file_name=name, status="PUBLISHED", validation_errors_json=[], is_active=True))
+    _publish_expanded_cass_reference(db)
+    exclusion_specs = {
+        "POLICYHOLDERS": (Policyholder, {"policy_number": "POL-1001", "partner_customer_id": "POLICY-1001", "first_name": "Alex", "last_name": "Policy", "address_std": "10 POLICY ST", "zip5": "60601"}),
+        "DECEASED": (DeceasedRecord, {"first_name": "Jordan", "last_name": "Deceased", "address_std": "20 MEMORIAL ST", "zip5": "43215", "date_of_death": "2025-04-01"}),
+        "INACTIVE_BANK_CUSTOMERS": (InactiveBankCustomer, {"customer_id": "INACTIVE-1001", "first_name": "Taylor", "last_name": "Inactive", "address_std": "30 CLOSED AVE", "zip5": "60602", "customer_status": "INACTIVE", "inactive_date": "2025-05-01"}),
+        "DO_NOT_MAIL": (DoNotMailRecord, {"first_name": "Morgan", "last_name": "Optout", "address_std": "40 OPT OUT RD", "zip5": "43215", "requested_date": "2025-06-01"}),
+        "PRIOR_RESPONDERS": (PriorResponder, {"first_name": "Casey", "last_name": "Responder", "address_std": "50 RESPONSE LN", "zip5": "60601", "campaign_id": "PRIOR-2025", "response_date": "2025-07-01"}),
+    }
+    for ref_type, (model, values) in exclusion_specs.items():
+        if db.query(ReferenceVersion).filter(ReferenceVersion.ref_type == ref_type).first() is not None:
+            continue
+        version = ReferenceVersion(ref_type=ref_type, version_number=1, storage_uri=f"database://{ref_type.lower()}/v1", checksum_sha256=hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest(), record_count=1, original_file_name=f"{ref_type.lower()}-backend-v1", status="PUBLISHED", validation_errors_json=[], is_active=True)
+        db.add(version)
+        db.flush()
+        common = {"reference_version_id": version.id, **values, "match_key": "|".join(str(values.get(key) or "").upper().strip() for key in ("first_name", "last_name", "address_std", "zip5")), "is_active": True}
+        db.add(model(**common))
+    db.commit()
+
+
+def _publish_expanded_cass_reference(db: Session) -> None:
+    """Publish expanded simulated CASS coverage without mutating old versions."""
+    if db.query(ReferenceVersion).filter(ReferenceVersion.ref_type == "CASS", ReferenceVersion.version_number >= 2).first():
+        return
+    current = db.query(ReferenceVersion).filter(ReferenceVersion.ref_type == "CASS").order_by(ReferenceVersion.version_number.desc()).first()
+    if current is None:
+        return
+    current_frame = pl.read_csv(io.BytesIO(storage_client.get_bytes(current.storage_uri)), infer_schema_length=100).with_columns(
+        [pl.col(column).cast(pl.Utf8) for column in ["address_std", "city_std", "state", "zip5", "zip4", "dpv_status"]]
+    )
+    additions = pl.DataFrame([
+        {"address_std": "8861 S DANIEL AVE", "city_std": "NEW JACOBPORT", "state": "OH", "zip5": "79828", "zip4": "1001", "dpv_status": "CONFIRMED"},
+        {"address_std": "9085 S KIMBERLY LN", "city_std": "NORTH ANGELA", "state": "MN", "zip5": "73373", "zip4": "1002", "dpv_status": "DELIVERABLE"},
+        {"address_std": "8164 N BAKER ST", "city_std": "CHRISTINEFORT", "state": "IN", "zip5": "20459", "zip4": "1003", "dpv_status": "DELIVERABLE"},
+        {"address_std": "6215 W RAY AVE", "city_std": "ELIZABETHTOWN", "state": "CO", "zip5": "83580", "zip4": "1004", "dpv_status": "DELIVERABLE"},
+        {"address_std": "5032 N STEWART ST", "city_std": "PORT DAVID", "state": "GA", "zip5": "44688", "zip4": "1005", "dpv_status": "DELIVERABLE"},
+        {"address_std": "7544 N MARK DR", "city_std": "OWENSLAND", "state": "IN", "zip5": "91352", "zip4": "1006", "dpv_status": "DELIVERABLE"},
+        {"address_std": "7249 S HOFFMAN LN", "city_std": "ANDRADESTAD", "state": "FL", "zip5": "47763", "zip4": "1007", "dpv_status": "DELIVERABLE"},
+        {"address_std": "245 OAK AVE", "city_std": "COLUMBUS", "state": "OH", "zip5": "43215", "zip4": "1008", "dpv_status": "DELIVERABLE"},
+        {"address_std": "910 CEDAR BLVD", "city_std": "DETROIT", "state": "MI", "zip5": "48201", "zip4": "1009", "dpv_status": "DELIVERABLE"},
+        {"address_std": "33 BIRCH LN", "city_std": "MILWAUKEE", "state": "WI", "zip5": "53202", "zip4": "1010", "dpv_status": "DELIVERABLE"},
+    ])
+    expanded = pl.concat([current_frame, additions], how="diagonal").unique(subset=["address_std", "city_std", "state", "zip5"])
+    data = expanded.write_csv().encode("utf-8")
+    uri = storage_client.put_bytes("reference/cass/v2_cass-expanded.csv", data)
+    for item in db.query(ReferenceVersion).filter(ReferenceVersion.ref_type == "CASS", ReferenceVersion.status == "PUBLISHED").all():
+        item.status = "RETIRED"
+        item.is_active = False
+    db.add(ReferenceVersion(ref_type="CASS", version_number=2, storage_uri=uri, checksum_sha256=hashlib.sha256(data).hexdigest(), record_count=expanded.height, original_file_name="v2_cass-expanded.csv", status="PUBLISHED", validation_errors_json=[], is_active=True))
+    db.flush()
 
 
 def ensure_configuration_schema() -> None:
@@ -70,6 +141,7 @@ def ensure_configuration_schema() -> None:
             "failure_reason": "TEXT",
             "data_purged": "BOOLEAN DEFAULT FALSE",
             "purged_at": "TIMESTAMP WITH TIME ZONE",
+            "campaign_target_states_json": "JSON DEFAULT '[]'::json",
         },
         "prospect_records": {
             "reason_codes_json": "JSON DEFAULT '[]'::json",
@@ -88,6 +160,7 @@ def ensure_configuration_schema() -> None:
         },
         "campaigns": {
             "run_schedule_cron": "VARCHAR(64)",
+            "target_states_json": "JSON DEFAULT '[]'::json",
         },
     }
     with engine.begin() as connection:

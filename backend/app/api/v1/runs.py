@@ -33,6 +33,27 @@ SUPPORTED_EXTENSIONS = {".csv", ".xlsx"}
 # pipeline. Record-level validation rules remain database-configured in MKT-6.
 INTAKE_REQUIRED_STANDARD_FIELDS = ("first_name", "last_name", "address_1", "city", "state", "zip")
 
+REASON_MESSAGES = {
+    "VAL_INVALID_ZIP": "The ZIP code is not in a valid 5-digit or ZIP+4 format.",
+    "VAL_INVALID_STATE": "The state value is not a recognized two-letter state code.",
+    "VAL_JUNK_VALUE": "A required field contains a placeholder or junk value.",
+    "VAL_INVALID_DOB": "The date of birth could not be parsed.",
+    "VAL_FUTURE_DOB": "The date of birth is in the future.",
+    "VAL_AGE_OUT_OF_RANGE": "The calculated age is outside the configured campaign range.",
+    "CASS_UNDELIVERABLE": "The standardized address was not found in the simulated CASS/DPV reference data.",
+    "CASS_MISSING_UNIT": "The address matched CASS, but the simulated DPV data indicates a missing unit.",
+}
+
+def describe_reason(code: str, values: dict[str, object]) -> str:
+    if code == "VAL_MISSING_FIELD":
+        missing = [field for field in INTAKE_REQUIRED_STANDARD_FIELDS if not str(values.get(field) or "").strip()]
+        fields = ", ".join(f"`{field}`" for field in missing) or "a required field"
+        return f"Required field(s) {fields} are empty after applying the active partner layout. Review the source-to-standard mapping."
+    if ":" in code:
+        base, field = code.split(":", 1)
+        return f"{REASON_MESSAGES.get(base, base)} Field: `{field}`."
+    return REASON_MESSAGES.get(code, code.replace("_", " ").capitalize())
+
 
 class RunDecision(BaseModel):
     decision: str
@@ -94,6 +115,57 @@ def _intake_reason(data: bytes, extension: str, layout: PartnerLayout | None, ru
     if missing:
         return f"Missing mandatory column: {missing[0]}" if len(missing) == 1 else f"Missing mandatory columns: {', '.join(missing)}"
     return None
+
+
+def _suggest_layout(columns: list[str]) -> tuple[dict[str, str], list[str]]:
+    aliases = {
+        "first_name": {"first_name", "firstname", "fname", "first"},
+        "last_name": {"last_name", "lastname", "lname", "last", "surname"},
+        "address_1": {"address_1", "address1", "address", "street", "street_address"},
+        "city": {"city", "town"},
+        "state": {"state", "state_code", "province"},
+        "zip": {"zip", "zipcode", "zip_code", "postal", "postal_code", "postalcode"},
+    }
+    mapping: dict[str, str] = {}
+    used_targets: set[str] = set()
+    unmapped: list[str] = []
+    for column in columns:
+        normalized = re.sub(r"[^a-z0-9]", "_", column.strip().lower()).strip("_")
+        target = next((standard for standard, candidates in aliases.items() if normalized in candidates), None)
+        if target and target not in used_targets:
+            mapping[column] = target
+            used_targets.add(target)
+        else:
+            unmapped.append(column)
+    return mapping, unmapped
+
+
+@router.post("/inspect-layout")
+async def inspect_partner_file_layout(
+    file: UploadFile = File(...),
+    partner_id: int | None = Form(default=None),
+    user: User = Depends(require_roles("ADMIN", "DATA_OPS")),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Preview headers and suggest a layout without creating a run or activating a layout."""
+    if partner_id is not None:
+        enforce_partner_scope(user, partner_id)
+    original_name = file.filename or ""
+    extension = "." + original_name.rsplit(".", 1)[-1].lower() if "." in original_name else ""
+    if extension not in SUPPORTED_EXTENSIONS:
+        raise HTTPException(status_code=400, detail="Only CSV and XLSX files are supported")
+    data = await file.read()
+    try:
+        columns, row_count = _inspect_file(data, extension)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Unable to read the file headers") from exc
+    mapping, unmapped = _suggest_layout(columns)
+    active_layout = None
+    active_matches = False
+    if partner_id is not None:
+        active_layout = db.query(PartnerLayout).filter(PartnerLayout.partner_id == partner_id, PartnerLayout.is_active.is_(True)).order_by(PartnerLayout.version.desc()).first()
+        active_matches = bool(active_layout and all(mapping.get(source) == target for source, target in active_layout.column_map_json.items() if source in columns))
+    return {"partner_id": partner_id, "file_name": original_name, "file_format": extension[1:].upper(), "columns": columns, "row_count": row_count, "suggested_mapping": mapping, "unmapped_columns": unmapped, "active_layout_matches": active_matches, "active_layout_version": active_layout.version if active_layout else None}
 
 
 def _serialize_run(run: Run) -> dict:
@@ -190,6 +262,7 @@ async def upload_partner_file(
         id=run_id,
         partner_id=partner_id,
         campaign_id=campaign_id,
+        campaign_target_states_json=campaign.target_states_json or [],
         ruleset_version_id=ruleset.id,
         reference_version_ids=reference_version_ids,
         status="REJECTED_INTAKE" if rejection_reason else "QUEUED",
@@ -463,6 +536,7 @@ def list_runs(
         result.append({
             **_serialize_run(run),
             "partner_name": partner.name if partner else None,
+            "partner_code": partner.code if partner else None,
             "campaign_name": campaign.name if campaign else None,
             "counts": {
                 "input": intake.in_count if intake else len(records),
@@ -524,17 +598,19 @@ def get_run_records(
             "zip_code": record.zip_code,
         }
         lineage = db.query(RecordLineage).filter(RecordLineage.record_id == record.id).order_by(RecordLineage.id).all()
+        reason_codes = record.reason_codes_json or []
         result.append({
             "record_id": record.id,
             "input_row": record.raw_row_num,
             "status": record.status,
             "final_step": record.final_step,
             "reason_code": record.reason_code,
-            "reason_codes": record.reason_codes_json or [],
+            "reason_codes": reason_codes,
+            "reason_details": [describe_reason(code, values) for code in reason_codes],
             "survivor_record_id": record.survivor_record_id,
             "match_key": record.match_key,
             "values": values if user.role in {"ADMIN", "DATA_OPS"} else mask_pii_record(values, user.role),
-            "lineage": [{"step": item.step_name, "status": item.status, "reason_code": item.reason_code, "reason_codes": item.reason_codes_json or []} for item in lineage],
+            "lineage": [{"step": item.step_name, "status": item.status, "reason_code": item.reason_code, "reason_codes": item.reason_codes_json or [], "reason_details": [describe_reason(code, values) for code in (item.reason_codes_json or [])]} for item in lineage],
         })
     return {"run_id": run_id, "records": result, "returned": len(result), "limit": limit}
 

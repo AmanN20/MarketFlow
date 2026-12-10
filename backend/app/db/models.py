@@ -98,6 +98,7 @@ class Campaign(Base):
     max_mail_quantity: Mapped[int] = mapped_column(Integer, default=50000)
     control_group_pct: Mapped[float] = mapped_column(Float, default=5.0)
     drop_date: Mapped[str] = mapped_column(String(32), default="2026-12-15")
+    target_states_json: Mapped[list] = mapped_column(JSON, default=list)
     run_schedule_cron: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
@@ -244,6 +245,7 @@ class Run(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     partner_id: Mapped[int] = mapped_column(ForeignKey("partners.id"), nullable=False, index=True)
     campaign_id: Mapped[int] = mapped_column(ForeignKey("campaigns.id"), nullable=False, index=True)
+    campaign_target_states_json: Mapped[list] = mapped_column(JSON, default=list)
     ruleset_version_id: Mapped[int] = mapped_column(ForeignKey("ruleset_versions.id"), nullable=False)
     reference_version_ids: Mapped[dict] = mapped_column(JSON, default=dict)
     status: Mapped[str] = mapped_column(String(32), default="QUEUED", index=True)

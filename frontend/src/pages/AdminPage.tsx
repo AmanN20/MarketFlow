@@ -7,6 +7,7 @@ import PartnerManagementPanel from "../components/PartnerManagementPanel";
 import ConfigurationManagementPanel from "../components/ConfigurationManagementPanel";
 import RulesSandboxPanel from "../components/RulesSandboxPanel";
 import LayoutApprovalPanel from "../components/LayoutApprovalPanel";
+import AdminLayoutManagementPanel from "../components/AdminLayoutManagementPanel";
 import SuppressionApprovalPanel from "../components/SuppressionApprovalPanel";
 import SuppressionRulesPanel from "../components/SuppressionRulesPanel";
 import RunApprovalPanel from "../components/RunApprovalPanel";
@@ -19,14 +20,13 @@ interface PartnerSummary {
   code: string;
   name: string;
   contacts: Record<string, string>;
-  delivery_schedule_cron: string;
   landing_prefix: string;
   is_active: boolean;
   layout?: { id: number; version: number; file_format: string; column_map: Record<string, string> } | null;
 }
 export default function AdminPage() {
   const [partners, setPartners] = useState<PartnerSummary[]>([]);
-  const [tab, setTab] = useState<"users" | "partners" | "configuration" | "audit" | "sandbox" | "lineage" | "layout-approvals" | "suppression-approvals" | "ruleset-approvals" | "run-approvals" | "run-monitoring">("users");
+  const [tab, setTab] = useState<"users" | "partners" | "configuration" | "audit" | "sandbox" | "lineage" | "layout-management" | "layout-approvals" | "suppression-approvals" | "ruleset-approvals" | "run-approvals" | "run-monitoring">("users");
 
   function refreshPartners() {
     const token = sessionStorage.getItem("mf_token");
@@ -89,6 +89,9 @@ export default function AdminPage() {
             <button type="button" onClick={() => setTab("layout-approvals")} style={tabBtnStyle(tab === "layout-approvals")}>
               <FileCog size={15} /> Layout Approvals
             </button>
+            <button type="button" onClick={() => setTab("layout-management")} style={tabBtnStyle(tab === "layout-management")}>
+              <FileCog size={15} /> Layouts &amp; File Uploads
+            </button>
             <button type="button" onClick={() => setTab("suppression-approvals")} style={tabBtnStyle(tab === "suppression-approvals")}>
               <FileCog size={15} /> Suppression Approvals
             </button>
@@ -117,6 +120,8 @@ export default function AdminPage() {
             <LineageInspectorPanel />
           ) : tab === "layout-approvals" ? (
             <LayoutApprovalPanel />
+          ) : tab === "layout-management" ? (
+            <AdminLayoutManagementPanel />
           ) : tab === "suppression-approvals" ? (
             <SuppressionApprovalPanel />
           ) : tab === "ruleset-approvals" ? (

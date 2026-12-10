@@ -37,7 +37,7 @@ export const ROLE_PORTALS: RolePortalConfig[] = [
     demoEmail: "admin@marketflow.local",
     permissions: [
       "Manage user accounts, RBAC roles, and partner access scopes",
-      "Onboard partners and configure layouts, schedules, and reference datasets",
+      "Onboard partners, configure layouts, and manage reference datasets",
       "Configure validation rules, match keys, and error-rate tolerances",
       "Review and approve sensitive requests submitted by other users (self-approval blocked)",
     ],
@@ -98,7 +98,7 @@ export const ROLE_PORTALS: RolePortalConfig[] = [
     permissions: [
       "Create and update campaign offers",
       "Configure product, quantity, control-group, and drop-date settings",
-      "Manage campaign schedules for automated runs",
+      "Create and update campaign offers used by received files",
       "Review campaign configuration history",
     ],
   },

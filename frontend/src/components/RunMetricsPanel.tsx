@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
 import { Download, RefreshCw } from "lucide-react";
 
-interface Run { run_id: string; partner_id: number; campaign_id: number; status: string; current_step: string; created_at: string | null; }
+interface Run { run_id: string; partner_id: number; partner_name: string | null; partner_code: string | null; campaign_id: number; campaign_name: string | null; raw_file_name: string; received_date: string; status: string; current_step: string; created_at: string | null; }
 interface Metric { step_name: string; metric_name: string; in_count: number; passed_count: number; changed_count: number; rejected_count: number; tolerance_status: string; reason_breakdown: Record<string, number>; }
-interface RecordResult { record_id: string; input_row: number; status: string; final_step: string; reason_code: string | null; reason_codes: string[]; values: Record<string, string | null>; }
+interface RecordResult { record_id: string; input_row: number; status: string; final_step: string; reason_code: string | null; reason_codes: string[]; reason_details?: string[]; values: Record<string, string | null>; }
 interface RunReport { raw_in: number; final_mail_count: number; reject_count: number; reconciliation: { expected_reject_count: number; reconciled: boolean }; rejects_by_step_and_reason: Record<string, Record<string, number>>; }
 
 const PIPELINE_STAGES = ["INTAKE", "VALIDATION", "HYGIENE", "CASS", "NCOA", "MATCH_KEY", "DEDUPLICATION", "SUPPRESSION", "SELECTION", "OUTPUT"];
@@ -72,7 +72,7 @@ export default function RunMetricsPanel() {
 
   return <section style={panelStyle}>
     <div style={headerStyle}><div><h2 style={headingStyle}>Pipeline Run Metrics</h2><p style={descriptionStyle}>Review pipeline progress, station counts, and record-level outcomes.</p></div><button type="button" onClick={() => void refreshRuns()} style={iconButton}><RefreshCw size={15} /></button></div>
-    <label style={labelStyle}>Pipeline run<select value={selected} onChange={(event) => setSelected(event.target.value)} style={inputStyle}><option value="">Select a run</option>{runs.map((run) => <option key={run.run_id} value={run.run_id}>{run.run_id.slice(0, 8)} · Partner {run.partner_id} · {run.status}</option>)}</select></label>
+    <label style={labelStyle}>Pipeline run<select value={selected} onChange={(event) => setSelected(event.target.value)} style={inputStyle}><option value="">Select a run</option>{runs.map((run) => <option key={run.run_id} value={run.run_id}>{run.raw_file_name} · {run.partner_name || `Partner ${run.partner_id}`} ({run.partner_code || run.partner_id}) · {run.campaign_name || `Campaign ${run.campaign_id}`} · received {run.received_date} · {run.status} · {run.run_id.slice(0, 8)}</option>)}</select></label>
     {selectedRun && <PipelineWaterfall run={selectedRun} />}
     {error && <div style={errorStyle}>{error}</div>}
     {selected && <>
@@ -90,7 +90,7 @@ function MetricRow({ metric, records }: { metric: Metric; records: RecordResult[
     <tr style={{ ...bodyRow, cursor: "pointer" }} onClick={() => setExpanded((value) => !value)} aria-expanded={expanded}>
       <td style={tdStyle}><span style={expandIcon}>{expanded ? "▾" : "▸"}</span>{metric.step_name}</td><td style={tdStyle}>{metric.in_count}</td><td style={tdStyle}>{metric.passed_count}</td><td style={tdStyle}>{metric.changed_count}</td><td style={tdStyle}>{metric.rejected_count}</td><td style={tdStyle}><span style={statusStyle(metric.tolerance_status)}>{metric.tolerance_status}</span></td><td style={tdStyle}>{Object.entries(metric.reason_breakdown).map(([reason, count]) => `${reason}: ${count}`).join(", ") || (records.length ? `${records.length} affected record${records.length === 1 ? "" : "s"}` : "—")}</td>
     </tr>
-    {expanded && <tr><td colSpan={7} style={expandedCell}>{records.length === 0 ? <span style={noRecords}>No record-level outcomes are associated with this stage.</span> : <div style={recordTableWrap}><table style={recordTable}><thead><tr><th style={detailTh}>Input row</th><th style={detailTh}>Status</th><th style={detailTh}>Record data</th><th style={detailTh}>Reason</th></tr></thead><tbody>{records.map((record) => <tr key={record.record_id}><td style={detailTd}>{record.input_row}</td><td style={detailTd}>{record.status}</td><td style={detailTd}>{Object.entries(record.values || {}).filter(([, value]) => value).map(([key, value]) => `${key}: ${value}`).join(" · ") || "—"}</td><td style={detailTd}>{record.reason_code || record.reason_codes?.join(", ") || "No rejection reason"}</td></tr>)}</tbody></table></div>}</td></tr>}
+    {expanded && <tr><td colSpan={7} style={expandedCell}>{records.length === 0 ? <span style={noRecords}>No record-level outcomes are associated with this stage.</span> : <div style={recordTableWrap}><table style={recordTable}><thead><tr><th style={detailTh}>Input row</th><th style={detailTh}>Status</th><th style={detailTh}>Record data</th><th style={detailTh}>Reason</th></tr></thead><tbody>{records.map((record) => <tr key={record.record_id}><td style={detailTd}>{record.input_row}</td><td style={detailTd}>{record.status}</td><td style={detailTd}>{Object.entries(record.values || {}).filter(([, value]) => value).map(([key, value]) => `${key}: ${value}`).join(" · ") || "—"}</td><td style={detailTd}>{record.reason_details?.join(" ") || record.reason_code || record.reason_codes?.join(", ") || "No rejection reason"}</td></tr>)}</tbody></table></div>}</td></tr>}
   </>;
 }
 
