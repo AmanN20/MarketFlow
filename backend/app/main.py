@@ -5,7 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 import redis
 from sqlalchemy import text
 
-from app.api.v1 import analytics, audit, auth, campaigns, configuration, notifications, partners, runs, sandbox, users
+from app.api.v1 import analytics, audit, auth, campaigns, configuration, lineage, notifications, partners, runs, sandbox, users
 from app.core.config import settings
 from app.core.logging import configure_logging, logger
 from app.db.seed import init_db
@@ -44,6 +44,7 @@ app.include_router(audit.router)
 app.include_router(configuration.router)
 app.include_router(sandbox.router)
 app.include_router(runs.router)
+app.include_router(lineage.router)
 app.include_router(analytics.router)
 app.include_router(notifications.router)
 

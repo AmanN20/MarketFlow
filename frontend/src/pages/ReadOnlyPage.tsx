@@ -1,5 +1,6 @@
 import RoleLayout from "../components/RoleLayout";
 import NotificationHistoryPanel from "../components/NotificationHistoryPanel";
+import LineageInspectorPanel from "../components/LineageInspectorPanel";
 
 export default function ReadOnlyPage() {
   return (
@@ -40,6 +41,8 @@ export default function ReadOnlyPage() {
           </section>
 
           <NotificationHistoryPanel />
+
+          <LineageInspectorPanel />
         </div>
       )}
     </RoleLayout>

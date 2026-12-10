@@ -12,6 +12,7 @@ import SuppressionRulesPanel from "../components/SuppressionRulesPanel";
 import RunApprovalPanel from "../components/RunApprovalPanel";
 import RunMetricsPanel from "../components/RunMetricsPanel";
 import RulesetApprovalPanel from "../components/RulesetApprovalPanel";
+import LineageInspectorPanel from "../components/LineageInspectorPanel";
 
 interface PartnerSummary {
   id: number;
@@ -25,7 +26,7 @@ interface PartnerSummary {
 }
 export default function AdminPage() {
   const [partners, setPartners] = useState<PartnerSummary[]>([]);
-  const [tab, setTab] = useState<"users" | "partners" | "configuration" | "audit" | "sandbox" | "layout-approvals" | "suppression-approvals" | "ruleset-approvals" | "run-approvals" | "run-monitoring">("users");
+  const [tab, setTab] = useState<"users" | "partners" | "configuration" | "audit" | "sandbox" | "lineage" | "layout-approvals" | "suppression-approvals" | "ruleset-approvals" | "run-approvals" | "run-monitoring">("users");
 
   function refreshPartners() {
     const token = sessionStorage.getItem("mf_token");
@@ -82,6 +83,9 @@ export default function AdminPage() {
             >
               <PlayCircle size={15} /> Rules Sandbox
             </button>
+            <button type="button" onClick={() => setTab("lineage")} style={tabBtnStyle(tab === "lineage")}>
+              <ClipboardList size={15} /> Lineage Inspector
+            </button>
             <button type="button" onClick={() => setTab("layout-approvals")} style={tabBtnStyle(tab === "layout-approvals")}>
               <FileCog size={15} /> Layout Approvals
             </button>
@@ -109,6 +113,8 @@ export default function AdminPage() {
             <AuditLogPanel currentUserId={user.id} />
           ) : tab === "sandbox" ? (
             <RulesSandboxPanel />
+          ) : tab === "lineage" ? (
+            <LineageInspectorPanel />
           ) : tab === "layout-approvals" ? (
             <LayoutApprovalPanel />
           ) : tab === "suppression-approvals" ? (

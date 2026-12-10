@@ -3,6 +3,7 @@ import RulesSandboxPanel from "../components/RulesSandboxPanel";
 import PartnerTrendsPanel from "../components/PartnerTrendsPanel";
 import NotificationHistoryPanel from "../components/NotificationHistoryPanel";
 import RunHistoryPanel from "../components/RunHistoryPanel";
+import LineageInspectorPanel from "../components/LineageInspectorPanel";
 
 export default function AnalystPage() {
   return (
@@ -45,6 +46,8 @@ export default function AnalystPage() {
           <PartnerTrendsPanel />
 
           <RunHistoryPanel />
+
+          <LineageInspectorPanel />
 
           <NotificationHistoryPanel />
 
