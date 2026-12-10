@@ -9,7 +9,7 @@ from collections import defaultdict
 from uuid import uuid4
 
 import polars as pl
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 from openpyxl import load_workbook
@@ -428,6 +428,11 @@ def evaluate_tolerances(
 
 @router.get("")
 def list_runs(
+    status_filter: str | None = Query(default=None, alias="status"),
+    partner_id: int | None = Query(default=None),
+    date_from: date | None = Query(default=None),
+    date_to: date | None = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
     user: User = Depends(require_roles("ADMIN", "DATA_OPS", "ANALYST", "READ_ONLY")),
     db: Session = Depends(get_db),
 ) -> list[dict]:
@@ -435,7 +440,40 @@ def list_runs(
     allowed = get_accessible_partner_ids(user)
     if allowed is not None:
         query = query.filter(Run.partner_id.in_(allowed)) if allowed else query.filter(Run.id == "__none__")
-    return [_serialize_run(run) for run in query.limit(100).all()]
+    if partner_id is not None:
+        enforce_partner_scope(user, partner_id)
+        query = query.filter(Run.partner_id == partner_id)
+    if status_filter:
+        query = query.filter(Run.status == status_filter.strip().upper())
+    if date_from:
+        query = query.filter(Run.received_date >= date_from.isoformat())
+    if date_to:
+        query = query.filter(Run.received_date <= date_to.isoformat())
+
+    runs = query.limit(limit).all()
+    result = []
+    for run in runs:
+        partner = db.query(Partner).filter(Partner.id == run.partner_id).first()
+        campaign = db.query(Campaign).filter(Campaign.id == run.campaign_id).first()
+        metrics = db.query(RunStepMetric).filter(RunStepMetric.run_id == run.id).all()
+        records = db.query(ProspectRecord).filter(ProspectRecord.run_id == run.id).all()
+        intake = next((metric for metric in metrics if metric.step_name == "INTAKE"), None)
+        result.append({
+            **_serialize_run(run),
+            "partner_name": partner.name if partner else None,
+            "campaign_name": campaign.name if campaign else None,
+            "counts": {
+                "input": intake.in_count if intake else len(records),
+                "mail": sum(record.status == "MAILED" for record in records),
+                "rejected": sum(record.status != "MAILED" for record in records),
+            },
+            "tolerance_breaches": [
+                {"step_name": metric.step_name, "status": metric.tolerance_status}
+                for metric in metrics
+                if metric.tolerance_status in {"WARN", "STOP"}
+            ],
+        })
+    return result
 
 
 @router.get("/{run_id}/metrics")
