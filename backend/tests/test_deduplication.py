@@ -1,6 +1,7 @@
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
+import pytest
 
 from app.db.models import Campaign, Partner, ProspectRecord, RecordLineage, RulesetVersion, Run, RunStepMetric
 from app.db.session import Base
@@ -54,6 +55,7 @@ def test_deduplicate_run_groups_same_campaign_and_is_idempotent() -> None:
             raw_file_uri="raw/old.csv",
             raw_checksum_sha256="a" * 64,
             received_date="2026-12-01",
+            status="COMPLETED",
         )
         new_run = Run(
             id="run-new",
@@ -69,7 +71,7 @@ def test_deduplicate_run_groups_same_campaign_and_is_idempotent() -> None:
         db.flush()
         old_record = ProspectRecord(
             id="record-old", run_id=old_run.id, partner_id=partner.id, raw_row_num=1,
-            status="PASSED", final_step="NCOA", match_key="same-key", last_name="Smith", address_1="123 Main St", zip_code="60601",
+            status="MAILED", final_step="SELECTION", match_key="same-key", last_name="Smith", address_1="123 Main St", zip_code="60601",
         )
         new_record = ProspectRecord(
             id="record-new", run_id=new_run.id, partner_id=partner.id, raw_row_num=1,
@@ -94,7 +96,7 @@ def test_deduplicate_run_groups_same_campaign_and_is_idempotent() -> None:
         assert summary.duplicate_count == 1
         # Historical campaign records remain immutable. The new run is
         # rejected against the existing campaign survivor instead.
-        assert old_record.status == "PASSED"
+        assert old_record.status == "MAILED"
         assert old_record.survivor_record_id is None
         assert new_record.status == "DEDUP_DUPLICATE"
         assert new_record.survivor_record_id == old_record.id
@@ -108,5 +110,69 @@ def test_deduplicate_run_groups_same_campaign_and_is_idempotent() -> None:
         assert repeated.duplicate_count == summary.duplicate_count
         assert db.query(RunStepMetric).filter_by(run_id=new_run.id, step_name="DEDUPLICATION").count() == 1
         assert db.query(RecordLineage).filter_by(record_id=new_record.id, step_name="DEDUPLICATION").count() == 1
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize(
+    ("historical_run_status", "historical_record_status"),
+    [
+        ("REJECTED_BY_USER", "MAILED"),
+        ("COMPLETED", "SUPPRESSED"),
+        ("NEEDS_REVIEW", "MAILED"),
+    ],
+)
+def test_deduplication_ignores_ineligible_historical_records(
+    historical_run_status: str, historical_record_status: str,
+) -> None:
+    engine = create_engine(
+        "sqlite+pysqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine)
+    db = Session()
+    try:
+        partner = Partner(code="TEST_BANK", name="Test Bank")
+        db.add(partner)
+        db.flush()
+        campaign = Campaign(partner_id=partner.id, name="Test Campaign", product_code="TEST")
+        db.add(campaign)
+        db.flush()
+        db.add_all([
+            Run(
+                id="historical", partner_id=partner.id, campaign_id=campaign.id,
+                ruleset_version_id=1, raw_file_name="historical.csv",
+                raw_file_uri="raw/historical.csv", raw_checksum_sha256="a" * 64,
+                received_date="2026-12-01", status=historical_run_status,
+            ),
+            Run(
+                id="current", partner_id=partner.id, campaign_id=campaign.id,
+                ruleset_version_id=1, raw_file_name="current.csv",
+                raw_file_uri="raw/current.csv", raw_checksum_sha256="b" * 64,
+                received_date="2026-12-09", status="QUEUED",
+            ),
+        ])
+        db.add_all([
+            ProspectRecord(
+                id="old", run_id="historical", partner_id=partner.id, raw_row_num=1,
+                status=historical_record_status, final_step="SELECTION", match_key="same-key",
+            ),
+            ProspectRecord(
+                id="new", run_id="current", partner_id=partner.id, raw_row_num=1,
+                status="PASSED", final_step="MATCH_KEY", match_key="same-key",
+            ),
+        ])
+        db.commit()
+
+        result = deduplicate_run(
+            db, run_id="current",
+            match_key_config={"fields": ["last_name", "address_1", "zip5"]},
+        )
+
+        assert result.duplicate_count == 0
+        assert db.get(ProspectRecord, "new").status == "PASSED"
+        assert db.get(ProspectRecord, "new").survivor_record_id is None
     finally:
         db.close()

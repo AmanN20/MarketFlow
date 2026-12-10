@@ -78,6 +78,57 @@ def test_ruleset_draft_publish_preserves_previous_version() -> None:
         assert current["validation_rules"]["min_age"] == 21
 
 
+def test_ruleset_draft_accepts_json_object_text_from_older_form() -> None:
+    with TestClient(app) as client:
+        login = _login(client)
+        headers = {"Authorization": f"Bearer {login['access_token']}"}
+        response = client.post(
+            "/api/v1/rulesets",
+            headers=headers,
+            json={
+                "validation_rules": {"required_fields": ["first_name"]},
+                "hygiene_rules": "{}",
+                "match_key_config": {"fields": ["last_name", "zip5"]},
+                "scoring_config": {"base_score": 0},
+            },
+        )
+        assert response.status_code == 201, response.text
+        assert response.json()["hygiene_rules"] == {}
+
+
+def test_future_published_ruleset_does_not_retire_current_ruleset() -> None:
+    from datetime import datetime, timedelta, timezone
+    from app.db.session import SessionLocal
+    from app.services.rulesets import published_ruleset_for
+
+    with TestClient(app) as client:
+        headers = {"Authorization": f"Bearer {_login(client)['access_token']}"}
+        db = SessionLocal()
+        try:
+            current = published_ruleset_for(db)
+            assert current is not None
+            current_id = current.id
+        finally:
+            db.close()
+
+        starts = datetime.now(timezone.utc) + timedelta(days=2)
+        draft = client.post(
+            "/api/v1/rulesets",
+            headers=headers,
+            json={"validation_rules": {}, "hygiene_rules": {}, "match_key_config": {"fields": ["last_name", "zip5"]}, "scoring_config": {}, "effective_from": starts.isoformat()},
+        )
+        assert draft.status_code == 201, draft.text
+        published = client.post(f"/api/v1/rulesets/{draft.json()['id']}/publish", headers=headers)
+        assert published.status_code == 200, published.text
+
+        db = SessionLocal()
+        try:
+            assert published_ruleset_for(db).id == current_id
+            assert published_ruleset_for(db, starts + timedelta(seconds=1)).id == draft.json()["id"]
+        finally:
+            db.close()
+
+
 def test_data_ops_ruleset_publish_requires_admin_checker() -> None:
     with TestClient(app) as client:
         ops = _login_as(client, "ops@marketflow.local")

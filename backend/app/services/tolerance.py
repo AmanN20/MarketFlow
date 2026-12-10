@@ -24,7 +24,7 @@ class ToleranceResult:
     tolerance_rule_id: int | None
 
 
-def _rate(metric: RunStepMetric, metric_name: str) -> float:
+def metric_rate_pct(metric: RunStepMetric, metric_name: str) -> float:
     if metric.in_count <= 0:
         return 0.0
     if metric_name == "reject_rate":
@@ -36,7 +36,7 @@ def _rate(metric: RunStepMetric, metric_name: str) -> float:
     return round((numerator / metric.in_count) * 100, 4)
 
 
-def _rule_for(db: Session, run: Run, metric: RunStepMetric) -> ToleranceRule | None:
+def tolerance_rule_for(db: Session, run: Run, metric: RunStepMetric) -> ToleranceRule | None:
     partner_rule = db.query(ToleranceRule).filter(
         ToleranceRule.ruleset_version_id == run.ruleset_version_id,
         ToleranceRule.partner_id == run.partner_id,
@@ -61,7 +61,7 @@ def evaluate_run_tolerances(db: Session, *, run_id: str) -> list[ToleranceResult
     results: list[ToleranceResult] = []
     metrics = db.query(RunStepMetric).filter(RunStepMetric.run_id == run_id).order_by(RunStepMetric.id).all()
     for metric in metrics:
-        rule = _rule_for(db, run, metric)
+        rule = tolerance_rule_for(db, run, metric)
         if rule is None:
             metric.tolerance_status = "OK"
             results.append(ToleranceResult(
@@ -71,14 +71,14 @@ def evaluate_run_tolerances(db: Session, *, run_id: str) -> list[ToleranceResult
                 passed_count=metric.passed_count,
                 changed_count=metric.changed_count,
                 rejected_count=metric.rejected_count,
-                rate_pct=_rate(metric, metric.metric_name),
+                rate_pct=metric_rate_pct(metric, metric.metric_name),
                 tolerance_status="OK",
                 warn_threshold_pct=None,
                 stop_threshold_pct=None,
                 tolerance_rule_id=None,
             ))
             continue
-        rate_pct = _rate(metric, rule.metric_name)
+        rate_pct = metric_rate_pct(metric, rule.metric_name)
         if rate_pct > rule.stop_threshold_pct:
             status = "STOP"
         elif rate_pct > rule.warn_threshold_pct:

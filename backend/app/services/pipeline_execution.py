@@ -98,6 +98,7 @@ def _checkpoint(db, run: Run, step: str, *, counts: dict, started: float) -> Non
     metric.checkpoint_uri = uri
     metric.duration_ms = int((time.monotonic() - started) * 1000)
     run.current_step = step
+    db.flush()
     evaluate_run_tolerances(db, run_id=run.id)
     if metric.tolerance_status == "WARN":
         notify_run_event(db, run, "TOLERANCE_WARNING", step_name=step)
@@ -224,7 +225,6 @@ def _run_selection(db, run: Run, campaign: Campaign, ruleset: RulesetVersion) ->
         raise ValueError("Partner is unavailable for key-code assignment")
     config = ruleset.scoring_config_json or {}
     preferred_states = {str(value).upper() for value in config.get("preferred_states", [])}
-    base_score = float(config.get("base_score", 0))
     state_boost = float(config.get("state_boost", 0))
     age_bands = config.get("age_bands", [])
     partner_boosts = config.get("partner_boosts", {})
@@ -255,7 +255,7 @@ def _run_selection(db, run: Run, campaign: Campaign, ruleset: RulesetVersion) ->
 
     for record in records:
         segments: list[str] = []
-        score = base_score
+        score = 0.0
         state = (record.state or "").upper()
         if state in preferred_states:
             score += state_boost

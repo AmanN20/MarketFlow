@@ -10,6 +10,7 @@ from typing import Mapping
 from sqlalchemy.orm import Session
 
 from app.db.models import ProspectRecord, RecordLineage
+from app.services.state_codes import normalize_state
 
 
 DEFAULT_REQUIRED_FIELDS = ("first_name", "last_name", "address_1", "city", "state", "zip")
@@ -126,7 +127,7 @@ def validate_record(record: Mapping[str, object], rules: Mapping[str, object], *
     if zip_value and not ZIP_PATTERN.fullmatch(zip_value):
         reason_codes.append("VAL_INVALID_ZIP")
 
-    state_value = _text(record.get("state")).upper()
+    state_value = normalize_state(record.get("state"))
     if state_value and state_value not in state_codes:
         reason_codes.append("VAL_INVALID_STATE")
 

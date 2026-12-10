@@ -13,6 +13,10 @@ export default function PartnerTrendsPanel() {
   const [error, setError] = useState("");
 
   async function refresh() {
+    if (dateFrom && dateTo && dateTo < dateFrom) {
+      setError("To date cannot be earlier than From date.");
+      return;
+    }
     const params = new URLSearchParams();
     if (partnerId) params.set("partner_id", partnerId);
     if (dateFrom) params.set("date_from", dateFrom);
@@ -29,8 +33,21 @@ export default function PartnerTrendsPanel() {
     <div style={headerStyle}><div><h2 style={headingStyle}>Partner Error-Rate Trends</h2><p style={descriptionStyle}>Compare configured pipeline quality metrics across historical runs. Partner isolation is enforced by the API.</p></div><button type="button" onClick={() => void refresh()} style={buttonStyle}>Refresh</button></div>
     <div style={filtersStyle}>
       <label style={labelStyle}>Partner<select value={partnerId} onChange={(event) => setPartnerId(event.target.value)} style={inputStyle}><option value="">All authorised partners</option>{partnerOptions.map((partner) => <option key={partner.id} value={partner.id}>{partner.label}</option>)}</select></label>
-      <label style={labelStyle}>From<input type="date" value={dateFrom} onChange={(event) => setDateFrom(event.target.value)} style={inputStyle} /></label>
-      <label style={labelStyle}>To<input type="date" value={dateTo} onChange={(event) => setDateTo(event.target.value)} style={inputStyle} /></label>
+      <label style={labelStyle}>From<input type="date" value={dateFrom} onChange={(event) => {
+        const nextFrom = event.target.value;
+        setError("");
+        setDateFrom(nextFrom);
+        setDateTo((currentTo) => currentTo && nextFrom && currentTo < nextFrom ? nextFrom : currentTo);
+      }} style={inputStyle} /></label>
+      <label style={labelStyle}>To<input type="date" value={dateTo} min={dateFrom || undefined} onChange={(event) => {
+        const nextTo = event.target.value;
+        if (nextTo && dateFrom && nextTo < dateFrom) {
+          setError("To date cannot be earlier than From date.");
+          return;
+        }
+        setError("");
+        setDateTo(nextTo);
+      }} style={inputStyle} /></label>
     </div>
     {error && <div style={errorStyle}>{error}</div>}
     {data.partners.length === 0 && !error && <div style={emptyStyle}>No historical run metrics are available for the selected filters.</div>}

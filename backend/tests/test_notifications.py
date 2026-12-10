@@ -2,7 +2,7 @@ import uuid
 
 from fastapi.testclient import TestClient
 
-from app.db.models import Campaign, Notification, Partner, RulesetVersion, Run, User
+from app.db.models import Campaign, Notification, Partner, RulesetVersion, Run, User, UserPartnerAccess
 from app.db.session import SessionLocal
 from app.main import app
 from app.services.notifications import notify_run_event
@@ -106,6 +106,48 @@ def test_notification_history_obeys_partner_scope() -> None:
         )
         assert response.status_code == 200, response.text
         assert all(item["partner_id"] != partner_id for item in response.json())
+
+
+def test_notifications_identify_each_authorized_partner_by_name_and_code() -> None:
+    db = SessionLocal()
+    expected: dict[str, tuple[int, str, str]] = {}
+    try:
+        analyst = db.query(User).filter(User.email == "analyst@marketflow.local").one()
+        partners = db.query(Partner).join(Campaign, Campaign.partner_id == Partner.id).order_by(Partner.id).limit(2).all()
+        assert len(partners) == 2
+        if partners[1].id not in analyst.partner_ids:
+            db.add(UserPartnerAccess(user_id=analyst.id, partner_id=partners[1].id))
+        ruleset = db.query(RulesetVersion).filter(RulesetVersion.status == "PUBLISHED").first()
+        assert ruleset is not None
+        for partner in partners:
+            campaign = db.query(Campaign).filter(Campaign.partner_id == partner.id).first()
+            run = Run(
+                id=str(uuid.uuid4()), partner_id=partner.id, campaign_id=campaign.id,
+                ruleset_version_id=ruleset.id, raw_file_name="partner-notification.csv",
+                raw_file_uri="raw/partner-notification.csv",
+                raw_checksum_sha256=uuid.uuid4().hex + uuid.uuid4().hex[:32],
+                status="COMPLETED",
+            )
+            db.add(run)
+            db.flush()
+            db.add(Notification(
+                user_id=analyst.id, run_id=run.id, partner_id=partner.id,
+                event_key="RUN_COMPLETED:RUN", event_type="RUN_COMPLETED",
+                channel="IN_APP", status="SENT", payload_json={},
+            ))
+            expected[run.id] = (partner.id, partner.name, partner.code)
+        db.commit()
+    finally:
+        db.close()
+
+    with TestClient(app) as client:
+        response = client.get("/api/v1/notifications", headers=_login(client, "analyst@marketflow.local"))
+        assert response.status_code == 200, response.text
+        by_run = {item["run_id"]: item for item in response.json()}
+        for run_id, (partner_id, partner_name, partner_code) in expected.items():
+            assert by_run[run_id]["partner_name"] == partner_name
+            assert by_run[run_id]["partner_code"] == partner_code
+            assert by_run[run_id]["partner_id"] == partner_id
 
 
 def test_all_required_run_events_are_persisted_without_pii() -> None:

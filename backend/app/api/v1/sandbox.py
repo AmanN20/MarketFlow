@@ -244,7 +244,6 @@ def simulate_sandbox(payload: SandboxSimulationRequest, user: User = Depends(req
         frame = _read_input(run.raw_file_uri, run.raw_file_name)
     except (FileNotFoundError, OSError) as exc:
         raise HTTPException(status_code=400, detail="Historical run has no accessible stored raw input") from exc
-    ruleset = db.query(RulesetVersion).filter(RulesetVersion.id == run.ruleset_version_id).first()
     original = _original_summary(db, run.id, frame.height)
     simulated = _simulate(db, run, payload, frame)
     tolerance_results = _tolerance_results(simulated, payload.tolerances)

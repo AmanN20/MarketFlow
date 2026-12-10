@@ -1,14 +1,15 @@
 import { useState } from "react";
-import { Bell, ClipboardList, FileCog, LayoutDashboard, Upload } from "lucide-react";
+import { Bell, ClipboardCheck, ClipboardList, FileCog, LayoutDashboard, Upload } from "lucide-react";
 import RoleLayout from "../components/RoleLayout";
 import PartnerFileUploadPanel from "../components/PartnerFileUploadPanel";
 import PartnerLayoutPanel from "../components/PartnerLayoutPanel";
 import SuppressionManagementPanel from "../components/SuppressionManagementPanel";
 import RunMetricsPanel from "../components/RunMetricsPanel";
 import NotificationHistoryPanel from "../components/NotificationHistoryPanel";
+import RunApprovalRequestsPanel from "../components/RunApprovalRequestsPanel";
 
 export default function OperationsPage() {
-  const [tab, setTab] = useState<"overview" | "intake" | "configuration" | "monitoring" | "notifications">("overview");
+  const [tab, setTab] = useState<"overview" | "intake" | "configuration" | "monitoring" | "run-requests" | "notifications">("overview");
 
   return (
     <RoleLayout
@@ -17,7 +18,7 @@ export default function OperationsPage() {
       subtitle="Partner file intake, layout submission, pipeline execution & breach investigation"
       accentColor="#C0E1D2"
     >
-      {() => (
+      {(user) => (
         <div style={{ display: "grid", gap: 20 }}>
           {tab === "overview" && <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 14 }}>
             <div style={panelStyle}>
@@ -52,6 +53,7 @@ export default function OperationsPage() {
             <TabButton active={tab === "intake"} onClick={() => setTab("intake")}><Upload size={15} /> File Intake</TabButton>
             <TabButton active={tab === "configuration"} onClick={() => setTab("configuration")}><FileCog size={15} /> Layouts &amp; Suppression</TabButton>
             <TabButton active={tab === "monitoring"} onClick={() => setTab("monitoring")}><ClipboardList size={15} /> Run Monitoring</TabButton>
+            <TabButton active={tab === "run-requests"} onClick={() => setTab("run-requests")}><ClipboardCheck size={15} /> Run Approval Requests</TabButton>
             <TabButton active={tab === "notifications"} onClick={() => setTab("notifications")}><Bell size={15} /> Notifications</TabButton>
           </div>
 
@@ -59,6 +61,7 @@ export default function OperationsPage() {
           {tab === "intake" && <PartnerFileUploadPanel />}
           {tab === "configuration" && <div style={{ display: "grid", gap: 20 }}><PartnerLayoutPanel /><SuppressionManagementPanel /></div>}
           {tab === "monitoring" && <RunMetricsPanel />}
+          {tab === "run-requests" && <RunApprovalRequestsPanel currentUserId={user.id} />}
           {tab === "notifications" && <NotificationHistoryPanel />}
         </div>
       )}

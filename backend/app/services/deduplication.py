@@ -170,9 +170,10 @@ def deduplicate_run(db: Session, *, run_id: str, match_key_config: Mapping[str, 
         .join(Run, ProspectRecord.run_id == Run.id)
         .filter(
             Run.campaign_id == run.campaign_id,
+            Run.status == "COMPLETED",
             ProspectRecord.run_id != run_id,
             ProspectRecord.match_key.is_not(None),
-            ProspectRecord.status != DUPLICATE_STATUS,
+            ProspectRecord.status == "MAILED",
         )
         .order_by(Run.received_date.desc(), ProspectRecord.raw_row_num)
         .all()

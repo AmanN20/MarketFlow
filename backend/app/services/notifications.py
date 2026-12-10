@@ -8,7 +8,7 @@ import httpx
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.db.models import Notification, Run, User
+from app.db.models import Notification, Partner, Run, User
 
 
 def _authorized_recipients(db: Session, partner_id: int) -> list[User]:
@@ -101,11 +101,13 @@ def notify_run_event(
     return created
 
 
-def serialize_notification(item: Notification) -> dict:
+def serialize_notification(item: Notification, partner: Partner | None = None) -> dict:
     return {
         "id": item.id,
         "run_id": item.run_id,
         "partner_id": item.partner_id,
+        "partner_name": partner.name if partner else None,
+        "partner_code": partner.code if partner else None,
         "event_type": item.event_type,
         "channel": item.channel,
         "status": item.status,

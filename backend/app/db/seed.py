@@ -21,7 +21,6 @@ from app.db.models import (
     DeceasedRecord,
     InactiveBankCustomer,
     DoNotMailRecord,
-    DoNotMailRecord,
     Policyholder,
     PriorResponder,
     Partner,
@@ -37,13 +36,12 @@ from app.db.session import Base, SessionLocal, engine
 
 
 def init_db() -> None:
-    """Create database tables and seed only the required system accounts."""
+    """Create schema and reference data; the first Admin signs up separately."""
     Base.metadata.create_all(bind=engine)
     ensure_configuration_schema()
     ensure_pii_schema()
     db = SessionLocal()
     try:
-        seed_system_users(db)
         seed_backend_reference_data(db)
     finally:
         db.close()
@@ -217,34 +215,6 @@ def ensure_pii_schema() -> None:
                     )
 
 
-def seed_system_users(db: Session) -> None:
-    """Ensure local development login accounts exist without demo domain data.
-
-    Partners, campaigns, layouts, rules, reference datasets, and runs are
-    intentionally created through their respective admin/operations flows.
-    Keeping those records out of application startup prevents the UI from
-    being repopulated with synthetic data after a restart.
-    """
-    logger.info("ensuring_system_users")
-    default_pw = hash_password("MarketFlow!2026")
-    user_defs = [
-        ("admin@marketflow.local", "System Admin", "ADMIN"),
-        ("ops@marketflow.local", "Data Ops Lead", "DATA_OPS"),
-        ("analyst@marketflow.local", "Priya Analyst", "ANALYST"),
-        ("viewer@marketflow.local", "Audit ReadOnly", "READ_ONLY"),
-        ("campaign@marketflow.local", "Campaign Creator", "CAMPAIGN_CREATOR"),
-    ]
-    for email, full_name, role in user_defs:
-        user = db.query(User).filter(User.email == email).first()
-        if user is None:
-            db.add(User(email=email, full_name=full_name, password_hash=default_pw, role=role))
-        else:
-            # These accounts are global until an administrator assigns partner
-            # access through the UI. Never recreate demo partner associations.
-            user.partner_id = None
-    db.commit()
-
-
 def seed_initial_data(db: Session) -> None:
     """Create baseline records by natural key without overwriting user data."""
     logger.info("ensuring_initial_database")
@@ -399,7 +369,7 @@ def seed_initial_data(db: Session) -> None:
                 "unit_designators": {"APARTMENT": "APT", "SUITE": "STE", "UNIT": "UNIT", "#": "APT"},
             },
             match_key_config_json={"fields": ["last_name", "address_1", "zip5"], "level": "INDIVIDUAL"},
-            scoring_config_json={"base_score": 50, "preferred_states": ["IL", "OH", "MI", "WI"], "state_boost": 20},
+            scoring_config_json={"base_score": 0, "preferred_states": ["IL", "OH", "MI", "WI"], "state_boost": 20},
             is_active=True,
             status="PUBLISHED",
             created_by=users[0].id,

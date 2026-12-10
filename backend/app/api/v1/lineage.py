@@ -66,7 +66,7 @@ def _serialize_lineage_record(record: ProspectRecord, run: Run, partner: Partner
     )
     return {
         "record_id": record.id,
-        "input_row": record.raw_row_num,
+        "input_row": record.raw_row_num + 1,
         "status": record.status,
         "final_step": record.final_step,
         "reason_code": record.reason_code,

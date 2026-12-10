@@ -4,6 +4,8 @@ from fastapi.testclient import TestClient
 
 from app.main import app
 from app.services.storage import storage_client
+from app.services.rulesets import published_ruleset_for
+from app.db.session import SessionLocal
 
 
 def _login(client: TestClient, email: str) -> dict:
@@ -45,6 +47,11 @@ def test_data_ops_upload_archives_raw_file_and_creates_run() -> None:
         assert run["raw_file_name"] == filename
         assert run["raw_checksum_sha256"] == storage_client.sha256_bytes(content)
         assert storage_client.get_bytes(run["raw_file_uri"]) == content
+        db = SessionLocal()
+        try:
+            assert run["ruleset_version_id"] == published_ruleset_for(db).id
+        finally:
+            db.close()
 
 
 def test_run_history_returns_filterable_summary_without_record_data() -> None:
@@ -72,7 +79,7 @@ def test_run_history_returns_filterable_summary_without_record_data() -> None:
         summary = next(item for item in history.json() if item["run_id"] == run_id)
         assert summary["partner_name"] == partner["name"]
         assert summary["campaign_name"] == campaign["name"]
-        assert summary["counts"] == {"input": 0, "mail": 0, "rejected": 0}
+        assert summary["counts"] == {"input": 0, "mail": 0, "rejected": 0, "pending": 0}
         assert summary["tolerance_breaches"] == []
         assert "first_name" not in summary
 

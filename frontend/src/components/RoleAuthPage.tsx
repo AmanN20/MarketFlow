@@ -1,7 +1,7 @@
 import { FormEvent, useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Check, Database, Lock, Shield, UserPlus } from "lucide-react";
-import { AuthUser, PartnerOption, RolePortalConfig } from "../types/auth";
+import { AuthUser, RolePortalConfig } from "../types/auth";
 
 interface RoleAuthPageProps {
   portal: RolePortalConfig;
@@ -14,33 +14,21 @@ export default function RoleAuthPage({ portal }: RoleAuthPageProps) {
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [fullName, setFullName] = useState("");
-  const [partnerId, setPartnerId] = useState<string>("");
-  const [partners, setPartners] = useState<PartnerOption[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
-  const needsPartner = portal.role === "ANALYST" || portal.role === "READ_ONLY";
+  const canSignUp = portal.role === "ADMIN" || portal.role === "CAMPAIGN_CREATOR";
 
   useEffect(() => {
+    setMode("login");
     setError(null);
-    if (needsPartner) {
-      fetch("/api/v1/auth/partners")
-        .then((r) => (r.ok ? r.json() : []))
-        .then((data: PartnerOption[]) => {
-          setPartners(data);
-          if (data.length > 0 && !partnerId) {
-            setPartnerId(String(data[0].id));
-          }
-        })
-        .catch(() => {});
-    }
-  }, [portal.role, needsPartner]);
+  }, [portal.role]);
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     setError(null);
 
-    if (mode === "signup" && password !== confirmPassword) {
+    if (mode === "signup" && canSignUp && password !== confirmPassword) {
       setError("Passwords do not match.");
       return;
     }
@@ -48,17 +36,17 @@ export default function RoleAuthPage({ portal }: RoleAuthPageProps) {
     setLoading(true);
 
     try {
-      const endpoint = mode === "login" ? "/api/v1/auth/login" : "/api/v1/auth/register";
+      const signingUp = canSignUp && mode === "signup";
+      const endpoint = signingUp ? "/api/v1/auth/register" : "/api/v1/auth/login";
       const body =
-        mode === "login"
-          ? { email, password, expected_role: portal.role }
-          : {
+        signingUp
+          ? {
               email,
               full_name: fullName,
               password,
               role: portal.role,
-              partner_id: needsPartner && partnerId ? Number(partnerId) : null,
-            };
+            }
+          : { email, password, expected_role: portal.role };
 
       const res = await fetch(endpoint, {
         method: "POST",
@@ -250,7 +238,7 @@ export default function RoleAuthPage({ portal }: RoleAuthPageProps) {
           <section style={{ padding: "36px 32px", background: "#FFFFFF" }}>
             <div style={{ marginBottom: 24 }}>
               <h2 style={{ fontSize: 18, fontWeight: 700, margin: "0 0 4px", color: "#0F172A" }}>
-                {mode === "login" ? "Sign in to your workspace" : "Register new role account"}
+                {canSignUp && mode === "signup" ? "Register new role account" : "Sign in to your workspace"}
               </h2>
               <p style={{ margin: 0, fontSize: 13, color: "#64748B" }}>
                 Access is logged to the immutable audit trail.
@@ -258,7 +246,7 @@ export default function RoleAuthPage({ portal }: RoleAuthPageProps) {
             </div>
 
             {/* Segmented Control */}
-            <div
+            {canSignUp && <div
               style={{
                 display: "grid",
                 gridTemplateColumns: "1fr 1fr",
@@ -316,10 +304,15 @@ export default function RoleAuthPage({ portal }: RoleAuthPageProps) {
               >
                 <UserPlus size={13} /> Sign Up
               </button>
-            </div>
+            </div>}
 
             <form onSubmit={handleSubmit} style={{ display: "grid", gap: 15 }}>
-              {mode === "signup" && (
+              {canSignUp && mode === "signup" && portal.role === "ADMIN" && (
+                <p style={{ margin: 0, fontSize: 12, color: "#64748B" }}>
+                  Initial Admin setup only. If an Admin account already exists, sign in instead.
+                </p>
+              )}
+              {canSignUp && mode === "signup" && (
                 <div>
                   <label style={labelStyle}>Full Name</label>
                   <input
@@ -358,7 +351,7 @@ export default function RoleAuthPage({ portal }: RoleAuthPageProps) {
                 />
               </div>
 
-              {mode === "signup" && (
+              {canSignUp && mode === "signup" && (
                 <div>
                   <label style={labelStyle}>Confirm Password</label>
                   <input
@@ -370,24 +363,6 @@ export default function RoleAuthPage({ portal }: RoleAuthPageProps) {
                     placeholder="Re-enter password"
                     style={inputStyle}
                   />
-                </div>
-              )}
-
-              {mode === "signup" && needsPartner && (
-                <div>
-                  <label style={labelStyle}>Partner Scope (Data Isolation)</label>
-                  <select
-                    value={partnerId}
-                    onChange={(e) => setPartnerId(e.target.value)}
-                    required
-                    style={inputStyle}
-                  >
-                    {partners.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name} ({p.code})
-                      </option>
-                    ))}
-                  </select>
                 </div>
               )}
 
@@ -425,7 +400,7 @@ export default function RoleAuthPage({ portal }: RoleAuthPageProps) {
               >
                 {loading
                   ? "Authenticating..."
-                  : mode === "login"
+                  : !canSignUp || mode === "login"
                   ? `Sign In — ${portal.role}`
                   : `Create ${portal.role} Account`}
               </button>

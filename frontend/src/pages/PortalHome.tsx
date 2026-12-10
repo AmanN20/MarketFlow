@@ -158,7 +158,7 @@ export default function PortalHome() {
                   fontSize: 13,
                 }}
               >
-                <span>Sign In / Register</span>
+                <span>{portal.role === "ADMIN" || portal.role === "CAMPAIGN_CREATOR" ? "Sign In / Register" : "Sign In"}</span>
                 <ArrowRight size={14} />
               </Link>
             </div>

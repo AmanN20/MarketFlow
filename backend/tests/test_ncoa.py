@@ -1,4 +1,5 @@
 import polars as pl
+from pathlib import Path
 
 from app.services.ncoa import process_ncoa_record, process_ncoa_records
 
@@ -48,3 +49,17 @@ def test_ncoa_batch_preserves_record_count() -> None:
     results = process_ncoa_records([{"last_name": "Stone", "address_1": "123 N MAIN ST", "zip": "62701"}, {"last_name": "Unknown", "address_1": "999 UNKNOWN RD", "zip": "00000"}], _reference(), reference_version_id=9)
     assert len(results) == 2
     assert [result.matched for result in results] == [True, False]
+
+
+def test_expanded_axis_demo_reference_moves_anderson_after_cass() -> None:
+    reference_path = Path(__file__).resolve().parents[1] / "app" / "db" / "demo_data" / "ncoa_axis_expanded.csv"
+    reference = pl.read_csv(reference_path, infer_schema_length=100)
+    result = process_ncoa_record(
+        {"last_name": "Anderson", "address_1": "8164 N BAKER ST", "city": "Christinefort", "state": "IN", "zip": "20459-1003"},
+        reference,
+        reference_version_id=1,
+    )
+    assert result.matched is True
+    assert result.processed_record["address_1"] == "200 N RILEY AVE"
+    assert result.processed_record["state"] == "WI"
+    assert result.processed_record["zip"] == "88908-2000"

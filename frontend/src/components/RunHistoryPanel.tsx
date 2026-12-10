@@ -9,7 +9,7 @@ interface RunSummary {
   status: string;
   received_date: string;
   created_at: string | null;
-  counts: { input: number; mail: number; rejected: number };
+  counts: { input: number; mail: number; rejected: number; pending: number };
   tolerance_breaches: { step_name: string; status: string }[];
 }
 
@@ -61,9 +61,9 @@ export default function RunHistoryPanel() {
       <button type="button" onClick={() => void refresh()} style={primaryButton}>Apply filters</button>
     </div>
     {error && <div style={errorStyle}>{error}</div>}
-    <div style={{ overflowX: "auto" }}><table style={tableStyle}><thead><tr style={headerRow}><th style={thStyle}>Run</th><th style={thStyle}>Partner</th><th style={thStyle}>Campaign</th><th style={thStyle}>Status</th><th style={thStyle}>Input</th><th style={thStyle}>Mail</th><th style={thStyle}>Rejected</th><th style={thStyle}>Tolerance</th><th style={thStyle}>Report</th></tr></thead><tbody>
-      {runs.map((run) => <tr key={run.run_id} style={bodyRow}><td style={tdStyle}>{run.run_id.slice(0, 8)}<div style={mutedStyle}>{run.received_date}</div></td><td style={tdStyle}>{run.partner_name || `Partner #${run.partner_id}`}</td><td style={tdStyle}>{run.campaign_name || `Campaign #${run.campaign_id}`}</td><td style={tdStyle}><span style={statusBadge(run.status)}>{run.status}</span></td><td style={tdStyle}>{run.counts.input}</td><td style={tdStyle}>{run.counts.mail}</td><td style={tdStyle}>{run.counts.rejected}</td><td style={tdStyle}>{run.tolerance_breaches.length ? run.tolerance_breaches.map((item) => <span key={`${item.step_name}-${item.status}`} style={badge(item.status)}>{item.step_name} {item.status}</span>) : <span style={badge("OK")}>OK</span>}</td><td style={tdStyle}><button type="button" onClick={() => void openReport(run.run_id)} style={linkButton}>View report</button></td></tr>)}
-      {!runs.length && <tr><td colSpan={9} style={emptyCell}>No runs match the selected filters.</td></tr>}
+    <div style={{ overflowX: "auto" }}><table style={tableStyle}><thead><tr style={headerRow}><th style={thStyle}>Run</th><th style={thStyle}>Partner</th><th style={thStyle}>Campaign</th><th style={thStyle}>Status</th><th style={thStyle}>Input</th><th style={thStyle}>Final mail</th><th style={thStyle}>Rejected</th><th style={thStyle}>Awaiting outcome</th><th style={thStyle}>Tolerance</th><th style={thStyle}>Report</th></tr></thead><tbody>
+      {runs.map((run) => <tr key={run.run_id} style={bodyRow}><td style={tdStyle}>{run.run_id.slice(0, 8)}<div style={mutedStyle}>{run.received_date}</div></td><td style={tdStyle}>{run.partner_name || `Partner #${run.partner_id}`}</td><td style={tdStyle}>{run.campaign_name || `Campaign #${run.campaign_id}`}</td><td style={tdStyle}><span style={statusBadge(run.status)}>{run.status}</span></td><td style={tdStyle}>{run.counts.input}</td><td style={tdStyle}>{run.status === "COMPLETED" ? run.counts.mail : "Pending"}</td><td style={tdStyle}>{run.counts.rejected}</td><td style={tdStyle}>{run.counts.pending}</td><td style={tdStyle}>{run.tolerance_breaches.length ? run.tolerance_breaches.map((item) => <span key={`${item.step_name}-${item.status}`} style={badge(item.status)}>{item.step_name} {item.status}</span>) : <span style={badge("OK")}>OK</span>}</td><td style={tdStyle}><button type="button" onClick={() => void openReport(run.run_id)} style={linkButton}>View report</button></td></tr>)}
+      {!runs.length && <tr><td colSpan={10} style={emptyCell}>No runs match the selected filters.</td></tr>}
     </tbody></table></div>
     {report && <div style={reportStyle}><strong>Run report · {report.run_id.slice(0, 8)} · {report.status}</strong><table style={{ ...tableStyle, marginTop: 8 }}><thead><tr style={headerRow}><th style={thStyle}>Step</th><th style={thStyle}>In</th><th style={thStyle}>Passed</th><th style={thStyle}>Rejected</th><th style={thStyle}>Tolerance</th></tr></thead><tbody>{report.metrics.map((metric) => <tr key={metric.step_name} style={bodyRow}><td style={tdStyle}>{metric.step_name}</td><td style={tdStyle}>{metric.in_count}</td><td style={tdStyle}>{metric.passed_count}</td><td style={tdStyle}>{metric.rejected_count}</td><td style={tdStyle}><span style={badge(metric.tolerance_status)}>{metric.tolerance_status}</span></td></tr>)}</tbody></table></div>}
   </section>;

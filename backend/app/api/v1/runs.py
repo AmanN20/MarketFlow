@@ -21,9 +21,10 @@ from app.db.session import get_db
 from app.services.audit import log_audit
 from app.services.deduplication import deduplicate_run
 from app.services.suppression import suppress_run
-from app.services.tolerance import evaluate_run_tolerances, serialize_tolerance_result
+from app.services.tolerance import evaluate_run_tolerances, metric_rate_pct, serialize_tolerance_result, tolerance_rule_for
 from app.services.storage import storage_client
 from app.services.notifications import notify_run_event
+from app.services.rulesets import published_ruleset_for
 from app.worker.celery_app import process_pipeline
 
 router = APIRouter(prefix="/api/v1/runs", tags=["Pipeline Runs"])
@@ -46,9 +47,13 @@ REASON_MESSAGES = {
 
 def describe_reason(code: str, values: dict[str, object]) -> str:
     if code == "VAL_MISSING_FIELD":
-        missing = [field for field in INTAKE_REQUIRED_STANDARD_FIELDS if not str(values.get(field) or "").strip()]
+        missing = [
+            field
+            for field in INTAKE_REQUIRED_STANDARD_FIELDS
+            if not str(values.get("zip_code" if field == "zip" else field) or "").strip()
+        ]
         fields = ", ".join(f"`{field}`" for field in missing) or "a required field"
-        return f"Required field(s) {fields} are empty after applying the active partner layout. Review the source-to-standard mapping."
+        return f"Required field(s) {fields} are empty in this input row. Check the source value or partner layout mapping."
     if ":" in code:
         base, field = code.split(":", 1)
         return f"{REASON_MESSAGES.get(base, base)} Field: `{field}`."
@@ -200,7 +205,8 @@ def _serialize_deduplication(summary) -> dict:
     }
 
 
-def _serialize_run_metric(metric) -> dict:
+def _serialize_run_metric(db: Session, run: Run, metric: RunStepMetric) -> dict:
+    rule = tolerance_rule_for(db, run, metric)
     return {
         "id": metric.id,
         "step_name": metric.step_name,
@@ -210,6 +216,9 @@ def _serialize_run_metric(metric) -> dict:
         "changed_count": metric.changed_count,
         "rejected_count": metric.rejected_count,
         "tolerance_status": metric.tolerance_status,
+        "rate_pct": metric_rate_pct(metric, metric.metric_name),
+        "warn_threshold_pct": rule.warn_threshold_pct if rule else None,
+        "stop_threshold_pct": rule.stop_threshold_pct if rule else None,
         "reason_breakdown": metric.reason_breakdown_json or {},
         "created_at": metric.created_at.isoformat() if metric.created_at else None,
     }
@@ -244,9 +253,9 @@ async def upload_partner_file(
         raise HTTPException(status_code=400, detail="Only CSV and XLSX files are supported")
     data = await file.read()
 
-    ruleset = db.query(RulesetVersion).filter(RulesetVersion.status == "PUBLISHED", RulesetVersion.is_active.is_(True)).order_by(RulesetVersion.version_number.desc()).first()
+    ruleset = published_ruleset_for(db)
     if not ruleset:
-        raise HTTPException(status_code=409, detail="No published ruleset is available for this run")
+        raise HTTPException(status_code=409, detail="No published ruleset is effective at this time")
     layout = db.query(PartnerLayout).filter(PartnerLayout.partner_id == partner_id, PartnerLayout.is_active.is_(True)).order_by(PartnerLayout.version.desc()).first()
     rejection_reason = _intake_reason(data, extension, layout, ruleset)
 
@@ -424,13 +433,18 @@ def list_run_approvals(
     user: User = Depends(require_roles("ADMIN", "DATA_OPS")),
     db: Session = Depends(get_db),
 ) -> list[dict]:
-    query = db.query(ApprovalRequest).filter(ApprovalRequest.entity_type == "RUN_OVERRIDE").order_by(ApprovalRequest.created_at.desc())
+    query = db.query(ApprovalRequest, Run).join(Run, Run.id == ApprovalRequest.entity_id).filter(ApprovalRequest.entity_type == "RUN_OVERRIDE").order_by(ApprovalRequest.created_at.desc())
     if user.role != "ADMIN":
-        query = query.filter(ApprovalRequest.maker_id == user.id)
+        allowed = get_accessible_partner_ids(user)
+        if allowed is not None:
+            query = query.filter(Run.partner_id.in_(allowed)) if allowed else query.filter(Run.id == "__none__")
     return [
         {
             "id": request.id,
             "run_id": request.entity_id,
+            "partner_id": run.partner_id,
+            "raw_file_name": run.raw_file_name,
+            "run_status": run.status,
             "status": request.status,
             "maker_id": request.maker_id,
             "checker_id": request.checker_id,
@@ -439,7 +453,7 @@ def list_run_approvals(
             "created_at": request.created_at.isoformat(),
             "decided_at": request.decided_at.isoformat() if request.decided_at else None,
         }
-        for request in query.all()
+        for request, run in query.all()
     ]
 
 
@@ -447,7 +461,7 @@ def list_run_approvals(
 def decide_run_approval(
     approval_id: int,
     payload: ApprovalDecision,
-    admin: User = Depends(require_roles("ADMIN")),
+    checker: User = Depends(require_roles("ADMIN", "DATA_OPS")),
     db: Session = Depends(get_db),
 ) -> dict:
     request = db.query(ApprovalRequest).filter(ApprovalRequest.id == approval_id, ApprovalRequest.entity_type == "RUN_OVERRIDE").first()
@@ -455,25 +469,26 @@ def decide_run_approval(
         raise HTTPException(status_code=404, detail="Run approval request not found")
     if request.status != "PENDING":
         raise HTTPException(status_code=400, detail="Run approval request is already decided")
-    if request.maker_id == admin.id:
-        raise HTTPException(status_code=403, detail="Maker cannot approve their own run decision")
+    if request.maker_id == checker.id:
+        raise HTTPException(status_code=403, detail="Maker cannot decide their own run decision")
     run = db.query(Run).filter(Run.id == request.entity_id).first()
     if run is None:
         raise HTTPException(status_code=404, detail="Run not found")
+    enforce_partner_scope(checker, run.partner_id)
     request.status = "APPROVED" if payload.decision == "APPROVE" else "REJECTED"
-    request.checker_id = admin.id
+    request.checker_id = checker.id
     request.comment = payload.comment
     request.decided_at = datetime.now(timezone.utc)
     requested_decision = (request.payload_json or {}).get("requested_decision")
     if payload.decision == "APPROVE":
-        run.reviewed_by = admin.id
+        run.reviewed_by = checker.id
         run.review_comment = payload.comment
         if requested_decision == "APPROVE":
             run.status = "RUNNING"
             run.current_step = (request.payload_json or {}).get("stop_step", run.current_step)
         else:
             run.status = "REJECTED_BY_USER"
-    log_audit(db, user_id=admin.id, action="RUN_DECISION_APPROVED" if payload.decision == "APPROVE" else "RUN_DECISION_REJECTED", entity_type="APPROVAL_REQUEST", entity_id=request.id, new_value={"run_id": run.id, "request_status": request.status, "requested_decision": requested_decision, "comment": payload.comment})
+    log_audit(db, user_id=checker.id, action="RUN_DECISION_APPROVED" if payload.decision == "APPROVE" else "RUN_DECISION_REJECTED", entity_type="APPROVAL_REQUEST", entity_id=request.id, new_value={"run_id": run.id, "request_status": request.status, "requested_decision": requested_decision, "comment": payload.comment})
     db.commit()
     if payload.decision == "APPROVE" and requested_decision == "APPROVE":
         process_pipeline.delay(run.id)
@@ -541,7 +556,8 @@ def list_runs(
             "counts": {
                 "input": intake.in_count if intake else len(records),
                 "mail": sum(record.status == "MAILED" for record in records),
-                "rejected": sum(record.status != "MAILED" for record in records),
+                "rejected": sum(record.status not in {"MAILED", "PASSED"} for record in records),
+                "pending": sum(record.status == "PASSED" for record in records),
             },
             "tolerance_breaches": [
                 {"step_name": metric.step_name, "status": metric.tolerance_status}
@@ -563,7 +579,7 @@ def get_run_metrics(
         raise HTTPException(status_code=404, detail="Run not found")
     enforce_partner_scope(user, run.partner_id)
     metrics = db.query(RunStepMetric).filter(RunStepMetric.run_id == run_id).order_by(RunStepMetric.id).all()
-    return {"run_id": run_id, "metrics": [_serialize_run_metric(metric) for metric in metrics]}
+    return {"run_id": run_id, "metrics": [_serialize_run_metric(db, run, metric) for metric in metrics]}
 
 
 @router.get("/{run_id}/records")
@@ -601,7 +617,7 @@ def get_run_records(
         reason_codes = record.reason_codes_json or []
         result.append({
             "record_id": record.id,
-            "input_row": record.raw_row_num,
+            "input_row": record.raw_row_num + 1,
             "status": record.status,
             "final_step": record.final_step,
             "reason_code": record.reason_code,
@@ -631,26 +647,30 @@ def get_run_report(
     records = db.query(ProspectRecord).filter(ProspectRecord.run_id == run_id).all()
     intake = next((metric for metric in metrics if metric.step_name == "INTAKE"), None)
     final_mail_count = sum(record.status == "MAILED" for record in records)
+    pending_count = sum(record.status == "PASSED" for record in records)
     rejects_by_step_and_reason: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     for record in records:
-        if record.status == "MAILED":
+        if record.status in {"MAILED", "PASSED"}:
             continue
         reason = record.reason_code or ((record.reason_codes_json or ["UNKNOWN"])[0])
         rejects_by_step_and_reason[record.final_step][reason] += 1
 
     total_rejects = sum(sum(reasons.values()) for reasons in rejects_by_step_and_reason.values())
     raw_in = intake.in_count if intake else len(records)
+    output_ready = run.status == "COMPLETED"
     return {
         "run_id": run.id,
         "status": run.status,
         "raw_in": raw_in,
         "final_mail_count": final_mail_count,
         "reject_count": total_rejects,
+        "pending_count": pending_count,
+        "output_ready": output_ready,
         "reconciliation": {
-            "expected_reject_count": max(0, raw_in - final_mail_count),
-            "reconciled": raw_in == final_mail_count + total_rejects,
+            "expected_reject_count": max(0, raw_in - final_mail_count) if output_ready else None,
+            "reconciled": raw_in == final_mail_count + total_rejects if output_ready else None,
         },
-        "metrics": [_serialize_run_metric(metric) for metric in metrics],
+        "metrics": [_serialize_run_metric(db, run, metric) for metric in metrics],
         "rejects_by_step_and_reason": {
             step: dict(reasons) for step, reasons in rejects_by_step_and_reason.items()
         },

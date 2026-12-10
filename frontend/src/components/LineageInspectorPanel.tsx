@@ -1,4 +1,4 @@
-import { FormEvent, useState } from "react";
+import { FormEvent, Fragment, useState } from "react";
 
 interface LineageEvent {
   id: number;
@@ -65,8 +65,13 @@ export default function LineageInspectorPanel() {
       <button type="submit" style={primaryButton} disabled={loading}>{loading ? "Searching..." : "Search lineage"}</button>
     </form>
     {error && <div style={errorStyle}>{error}</div>}
-    {records.length > 0 && <div style={{ overflowX: "auto", marginTop: 16 }}><table style={tableStyle}><thead><tr style={headerRow}><th style={thStyle}>Record</th><th style={thStyle}>Run / file</th><th style={thStyle}>Final status</th><th style={thStyle}>Reason</th><th style={thStyle}>Action</th></tr></thead><tbody>{records.map((item) => <tr key={item.record_id} style={bodyRow}><td style={tdStyle}><code>{item.record_id}</code><div style={mutedStyle}>Input row {item.input_row}</div></td><td style={tdStyle}><code>{item.run.run_id.slice(0, 8)}</code><div style={mutedStyle}>{item.run.raw_file_name}</div></td><td style={tdStyle}>{item.status}<div style={mutedStyle}>{item.final_step}</div></td><td style={tdStyle}>{item.reason_code || item.reason_codes.join(", ") || "—"}</td><td style={tdStyle}><button type="button" onClick={() => setSelected(item)} style={smallButton}>Inspect</button></td></tr>)}</tbody></table></div>}
-    {selected && <LineageDetail item={selected} />}
+    {records.length > 0 && <div style={{ overflowX: "auto", marginTop: 16 }}><table style={tableStyle}><thead><tr style={headerRow}><th style={thStyle}>Record</th><th style={thStyle}>Run / file</th><th style={thStyle}>Final status</th><th style={thStyle}>Reason</th><th style={thStyle}>Action</th></tr></thead><tbody>{records.map((item) => {
+      const expanded = selected?.record_id === item.record_id;
+      return <Fragment key={item.record_id}>
+        <tr style={bodyRow}><td style={tdStyle}><code>{item.record_id}</code><div style={mutedStyle}>Input row {item.input_row}</div></td><td style={tdStyle}><code>{item.run.run_id.slice(0, 8)}</code><div style={mutedStyle}>{item.run.raw_file_name}</div></td><td style={tdStyle}>{item.status}<div style={mutedStyle}>{item.final_step}</div></td><td style={tdStyle}>{item.reason_code || item.reason_codes.join(", ") || "—"}</td><td style={tdStyle}><button type="button" aria-expanded={expanded} onClick={() => setSelected(expanded ? null : item)} style={smallButton}>{expanded ? "Hide details" : "Inspect"}</button></td></tr>
+        {expanded && <tr><td colSpan={5} style={expandedCell}><LineageDetail item={item} /></td></tr>}
+      </Fragment>;
+    })}</tbody></table></div>}
   </section>;
 }
 
@@ -75,9 +80,25 @@ function Field({ label, value, onChange, placeholder }: { label: string; value: 
 }
 
 function LineageDetail({ item }: { item: LineageRecord }) {
-  return <div style={detailStyle}><div style={runSummary}><div><strong>Run {item.run.run_id}</strong><div style={mutedStyle}>{item.run.partner_name || `Partner #${item.run.partner_id}`} · {item.run.raw_file_name} · received {item.run.received_date}</div></div><div style={mutedStyle}>Ruleset v{item.run.ruleset_version_id} · {item.run.status}</div></div><div style={valueGrid}>{Object.entries(item.values).map(([key, value]) => <div key={key}><span style={mutedStyle}>{key}</span><div>{value || "—"}</div></div>)}</div><h3 style={subheadingStyle}>Processing history</h3><div style={{ display: "grid", gap: 8 }}>{item.lineage.map((event) => <details key={event.id} open><summary style={summaryStyle}><strong>{event.step}</strong><span>{event.status}</span><span>{event.reason_code || "No reason code"}</span><span style={mutedStyle}>{event.created_at ? new Date(event.created_at).toLocaleString() : ""}</span></summary><div style={snapshotGrid}><Snapshot title="Before" value={event.before} /><Snapshot title="After" value={event.after} /></div></details>)}</div></div>;
-}
+  const cassUnmatched = item.lineage.some((event) => event.step === "CASS" && event.reason_code === "CASS_UNDELIVERABLE");
+  const cassReferenceId = item.run.reference_version_ids.CASS;
+  const masked = item.values.address_1 === "[MASKED]";
 
+  return <div style={detailStyle}>
+    <div style={runSummary}>
+      <div><strong>Run {item.run.run_id}</strong><div style={mutedStyle}>{item.run.partner_name || `Partner #${item.run.partner_id}`} · {item.run.raw_file_name} · received {item.run.received_date}</div></div>
+      <div style={mutedStyle}>Ruleset v{item.run.ruleset_version_id} · {item.run.status}</div>
+    </div>
+    {cassUnmatched && <div style={diagnosisStyle}>
+      <strong>Why CASS failed</strong>
+      <div>The normalized street, city, state, and five-digit ZIP had no exact match in simulated CASS reference ID {cassReferenceId ?? "unknown"}. This may be a gap in the reference data or a difference in the input address; this result cannot identify which field differs or establish that the address is invalid.</div>
+      {masked && <div>Personal fields are masked for this role. Data Operations or Admin can inspect the unmasked record and compare it with the reference used by this run.</div>}
+    </div>}
+    <div style={valueGrid}>{Object.entries(item.values).map(([key, value]) => <div key={key}><span style={mutedStyle}>{key}</span><div>{value || "—"}</div></div>)}</div>
+    <h3 style={subheadingStyle}>Processing history</h3>
+    <div style={{ display: "grid", gap: 8 }}>{item.lineage.map((event) => <details key={event.id} open><summary style={summaryStyle}><strong>{event.step}</strong><span>{event.status}</span><span>{event.reason_code || "No reason code"}</span><span style={mutedStyle}>{event.created_at ? new Date(event.created_at).toLocaleString() : ""}</span></summary><div style={snapshotGrid}><Snapshot title="Before" value={event.before} /><Snapshot title="After" value={event.after} /></div></details>)}</div>
+  </div>;
+}
 function Snapshot({ title, value }: { title: string; value: Record<string, unknown> }) { return <div><strong>{title}</strong><pre style={snapshotStyle}>{JSON.stringify(value, null, 2)}</pre></div>; }
 
 const panelStyle: React.CSSProperties = { background: "#FFFFFF", border: "1px solid #D5DDD6", borderRadius: 8, padding: 20, boxShadow: "0 1px 2px rgba(15,23,42,0.04)" };
@@ -95,10 +116,12 @@ const headerRow: React.CSSProperties = { background: "#E5EEE4", textAlign: "left
 const bodyRow: React.CSSProperties = { borderTop: "1px solid #E2E8F0" };
 const thStyle: React.CSSProperties = { padding: "9px 10px", color: "#334155", fontWeight: 600 };
 const tdStyle: React.CSSProperties = { padding: "9px 10px", color: "#1E293B", verticalAlign: "top" };
+const expandedCell: React.CSSProperties = { padding: "0 10px 14px", borderBottom: "1px solid #E2E8F0" };
 const smallButton: React.CSSProperties = { padding: "5px 9px", border: "1px solid #C0E1D2", borderRadius: 4, background: "#E5EEE4", color: "#162623", fontSize: 11.5, fontWeight: 600, cursor: "pointer" };
 const mutedStyle: React.CSSProperties = { marginTop: 3, color: "#64748B", fontSize: 11 };
 const detailStyle: React.CSSProperties = { marginTop: 16, padding: 14, background: "#F8FBF7", border: "1px solid #D5DDD6", borderRadius: 6 };
 const runSummary: React.CSSProperties = { display: "flex", justifyContent: "space-between", gap: 12, flexWrap: "wrap", color: "#0F172A", fontSize: 12.5 };
+const diagnosisStyle: React.CSSProperties = { display: "grid", gap: 6, marginTop: 14, padding: 12, background: "#FFF8E6", border: "1px solid #E7D7A8", borderRadius: 5, color: "#594716", fontSize: 12.5, lineHeight: 1.5 };
 const valueGrid: React.CSSProperties = { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(130px, 1fr))", gap: 10, marginTop: 14, padding: 10, background: "#FFFFFF", borderRadius: 5 };
 const subheadingStyle: React.CSSProperties = { margin: "16px 0 8px", fontSize: 13, color: "#0F172A" };
 const summaryStyle: React.CSSProperties = { display: "grid", gridTemplateColumns: "1.1fr 1fr 1.4fr 1.5fr", gap: 8, padding: "9px 10px", background: "#FFFFFF", border: "1px solid #D5DDD6", borderRadius: 5, cursor: "pointer", fontSize: 11.5, color: "#334155" };

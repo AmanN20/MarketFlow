@@ -1,20 +1,33 @@
 import { ChangeEvent, useEffect, useState } from "react";
 import { CheckCircle2, FileUp, Plus, Upload, XCircle } from "lucide-react";
+import RulesetFields from "./RulesetFields";
 
 type ReferenceType = "CASS" | "NCOA" | "POLICYHOLDERS" | "DECEASED" | "INACTIVE_BANK_CUSTOMERS" | "DO_NOT_MAIL" | "PRIOR_RESPONDERS";
 interface ReferenceVersion { id: number; ref_type: ReferenceType | "SUPPRESSION"; version_number: number; original_file_name: string | null; checksum_sha256: string; record_count: number; status: string; validation_errors: string[]; effective_from: string | null; published_at: string | null; }
 interface Ruleset { id: number; version_number: number; status: string; is_active: boolean; effective_from: string | null; effective_to: string | null; published_at: string | null; validation_rules: Record<string, unknown>; hygiene_rules: Record<string, unknown>; match_key_config: Record<string, unknown>; scoring_config: Record<string, unknown>; }
 interface Props { onAuditEvent?: () => void; }
-interface RuleForm { validation: string; hygiene: string; matchKey: string; scoring: string; effectiveFrom: string; effectiveTo: string; }
+interface RuleForm { validation: Record<string, unknown>; hygiene: Record<string, unknown>; matchKey: Record<string, unknown>; scoring: Record<string, unknown>; effectiveFrom: string; effectiveTo: string; }
+
+function localDateTimeInput(value?: string | null): string {
+  const date = value ? new Date(value) : new Date();
+  const pad = (part: number) => String(part).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
 
 const DEFAULT_RULE_FORM: RuleForm = {
-  validation: JSON.stringify({ required_fields: ["first_name", "last_name", "address_1", "city", "state", "zip"], min_age: 18, max_age: 95, junk_values: ["TEST", "N/A", "NA", "UNKNOWN"] }, null, 2),
-  hygiene: JSON.stringify({}, null, 2),
-  matchKey: JSON.stringify({ fields: ["last_name", "address_1", "zip5"], level: "INDIVIDUAL" }, null, 2),
-  scoring: JSON.stringify({ base_score: 50, preferred_states: ["IL", "OH", "MI", "WI"], state_boost: 20 }, null, 2),
-  effectiveFrom: new Date().toISOString().slice(0, 16),
+  validation: { required_fields: ["first_name", "last_name", "address_1", "city", "state", "zip"], min_age: 18, max_age: 95, junk_values: ["TEST", "N/A", "NA", "UNKNOWN"] },
+  hygiene: {},
+  matchKey: { fields: ["last_name", "address_1", "zip5"], level: "INDIVIDUAL" },
+  scoring: { base_score: 0, preferred_states: ["IL", "OH", "MI", "WI"], state_boost: 20 },
+  effectiveFrom: localDateTimeInput(),
   effectiveTo: "",
 };
+
+function rulesObject(value: unknown): Record<string, unknown> {
+  const parsed = typeof value === "string" ? JSON.parse(value) : value;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Each rules section must be an object.");
+  return parsed as Record<string, unknown>;
+}
 
 export default function ConfigurationManagementPanel(_: Props) {
   const [references, setReferences] = useState<ReferenceVersion[]>([]);
@@ -51,17 +64,31 @@ export default function ConfigurationManagementPanel(_: Props) {
 
   function selectRuleset(item: Ruleset) {
     setEditingId(item.status === "DRAFT" ? item.id : null);
-    setForm({ validation: JSON.stringify(item.validation_rules, null, 2), hygiene: JSON.stringify(item.hygiene_rules, null, 2), matchKey: JSON.stringify(item.match_key_config, null, 2), scoring: JSON.stringify(item.scoring_config, null, 2), effectiveFrom: item.effective_from ? item.effective_from.slice(0, 16) : "", effectiveTo: item.effective_to ? item.effective_to.slice(0, 16) : "" });
+    try {
+      setForm({ validation: rulesObject(item.validation_rules || {}), hygiene: rulesObject(item.hygiene_rules || {}), matchKey: rulesObject(item.match_key_config || {}), scoring: { ...rulesObject(item.scoring_config || {}), base_score: 0 }, effectiveFrom: item.effective_from ? localDateTimeInput(item.effective_from) : "", effectiveTo: item.effective_to ? localDateTimeInput(item.effective_to) : "" });
+      setError("");
+    } catch { setError("This ruleset contains an invalid rules section and cannot be edited."); }
   }
 
   async function saveRuleset() {
     setError(""); setMessage("");
     try {
-      const payload = { validation_rules: JSON.parse(form.validation), hygiene_rules: JSON.parse(form.hygiene), match_key_config: JSON.parse(form.matchKey), scoring_config: JSON.parse(form.scoring), effective_from: form.effectiveFrom ? new Date(form.effectiveFrom).toISOString() : null, effective_to: form.effectiveTo ? new Date(form.effectiveTo).toISOString() : null };
+      const validation = rulesObject(form.validation);
+      const hygiene = rulesObject(form.hygiene);
+      const matchKey = rulesObject(form.matchKey);
+      const scoring = rulesObject(form.scoring);
+      if (!Array.isArray(matchKey.fields) || matchKey.fields.length === 0) throw new Error("Choose at least one match-key field.");
+      if (!Array.isArray(validation.required_fields) || validation.required_fields.length === 0) throw new Error("Choose at least one required field.");
+      if (validation.min_age !== undefined && validation.max_age !== undefined && Number(validation.min_age) > Number(validation.max_age)) throw new Error("Minimum age must not exceed maximum age.");
+      if (Array.isArray(scoring.age_bands) && scoring.age_bands.some((band) => { const item = band as Record<string, unknown>; return !Number.isFinite(Number(item.min_age)) || !Number.isFinite(Number(item.max_age)) || Number(item.min_age) > Number(item.max_age); })) throw new Error("Each age band needs a valid age range.");
+      if (form.effectiveFrom && form.effectiveTo && new Date(form.effectiveTo) <= new Date(form.effectiveFrom)) throw new Error("Effective to must be after effective from.");
+      const payload = { validation_rules: validation, hygiene_rules: hygiene, match_key_config: matchKey, scoring_config: { ...scoring, base_score: 0 }, effective_from: form.effectiveFrom ? new Date(form.effectiveFrom).toISOString() : null, effective_to: form.effectiveTo ? new Date(form.effectiveTo).toISOString() : null };
       const response = await fetch(editingId ? `/api/v1/rulesets/${editingId}` : "/api/v1/rulesets", { method: editingId ? "PUT" : "POST", headers: { ...headers(), "Content-Type": "application/json" }, body: JSON.stringify(payload) });
       if (!response.ok) throw new Error(await response.text());
+      const saved: Ruleset = await response.json();
+      setEditingId(saved.id);
       setMessage(editingId ? "Draft ruleset updated." : "Draft ruleset created."); await refresh();
-    } catch (err) { setError(err instanceof Error ? err.message : "Rules must contain valid JSON."); }
+    } catch (err) { setError(err instanceof Error ? err.message : "Could not save the ruleset."); }
   }
 
   async function publishRuleset() {
@@ -73,11 +100,19 @@ export default function ConfigurationManagementPanel(_: Props) {
   return <div data-config-panel="true" style={{ display: "grid", gap: 20 }}><style>{`[data-config-panel="true"] > section:first-of-type { display: none; }`}</style>
     {error && <div style={errorStyle}>{error}</div>}{message && <div style={messageStyle}>{message}</div>}
     <section style={panelStyle}><div style={sectionHeader}><div><h2 style={h2Style}>Reference Data Management</h2><p style={descriptionStyle}>Manage simulated postal data and separately versioned business datasets used to remove ineligible records during suppression.</p></div><FileUp size={20} color="#162623" /></div><div style={referenceGrid}>{REFERENCE_TYPES.map((item) => <div key={item.type} style={referenceCard}><strong>{item.label}</strong><p style={descriptionStyle}>{item.description}</p><label style={uploadButton}><Upload size={14} /> Upload<input type="file" accept=".csv,.parquet,.xlsx" onChange={(event) => void upload(item.type, event)} style={{ display: "none" }} /></label></div>)}</div><h3 style={h3Style}>Version history</h3><table style={tableStyle}><thead><tr style={headerRow}><th style={thStyle}>Type</th><th style={thStyle}>Version</th><th style={thStyle}>File</th><th style={thStyle}>Rows</th><th style={thStyle}>Status</th><th style={thStyle}>Action</th></tr></thead><tbody>{displayReferences.map((item) => <tr key={item.id} style={bodyRow}><td style={tdStyle}>{item.ref_type}</td><td style={tdStyle}>v{item.version_number}</td><td style={tdStyle}>{item.original_file_name || "—"}</td><td style={tdStyle}>{item.record_count.toLocaleString()}</td><td style={tdStyle}><Status status={item.status} />{item.validation_errors.length > 0 && <div style={smallError}>{item.validation_errors.join(" ")}</div>}</td><td style={tdStyle}>{item.status === "VALIDATED" && <button type="button" onClick={() => void publishReference(item.id)} style={smallButton}>Publish</button>}</td></tr>)}{displayReferences.length === 0 && <tr><td colSpan={6} style={emptyCell}>No reference versions yet.</td></tr>}</tbody></table></section>
-    <section style={panelStyle}><div style={sectionHeader}><div><h2 style={h2Style}>Business Rules Management</h2><p style={descriptionStyle}>Create immutable ruleset drafts, configure effective dates, and publish versions for future runs.</p></div><button type="button" onClick={() => { setEditingId(null); setForm(DEFAULT_RULE_FORM); }} style={smallButton}><Plus size={14} /> New draft</button></div><div style={{ display: "grid", gridTemplateColumns: "minmax(220px, .75fr) minmax(0, 1.5fr)", gap: 18 }}><div><h3 style={h3Style}>Ruleset history</h3>{rulesets.map((item) => <button key={item.id} type="button" onClick={() => selectRuleset(item)} style={ruleVersionButton(item.id === editingId)}><span>Version {item.version_number}</span><Status status={item.status} /><small>{item.effective_from ? new Date(item.effective_from).toLocaleString() : "No effective date"}</small></button>)}{rulesets.length === 0 && <p style={descriptionStyle}>No rulesets yet.</p>}</div><div><h3 style={h3Style}>{editingId ? "Edit draft ruleset" : "New draft ruleset"}</h3><div style={dateGrid}><label style={labelStyle}>Effective from<input type="datetime-local" value={form.effectiveFrom} onChange={(e) => setForm({ ...form, effectiveFrom: e.target.value })} style={inputStyle} /></label><label style={labelStyle}>Effective to<input type="datetime-local" value={form.effectiveTo} onChange={(e) => setForm({ ...form, effectiveTo: e.target.value })} style={inputStyle} /></label></div><JsonField label="Validation rules" value={form.validation} onChange={(value) => setForm({ ...form, validation: value })} /><JsonField label="Hygiene rules" value={form.hygiene} onChange={(value) => setForm({ ...form, hygiene: value })} /><JsonField label="Match-key configuration" value={form.matchKey} onChange={(value) => setForm({ ...form, matchKey: value })} /><JsonField label="Scoring configuration" value={form.scoring} onChange={(value) => setForm({ ...form, scoring: value })} /><div style={{ display: "flex", gap: 8, marginTop: 12 }}><button type="button" onClick={() => void saveRuleset()} style={primaryButtonStyle}>Save draft</button>{editingId && <button type="button" onClick={() => void publishRuleset()} style={publishButtonStyle}>Publish version</button>}</div></div></div></section>
+    <section style={panelStyle}>
+      <div style={sectionHeader}><div><h2 style={h2Style}>Business Rules Management</h2><p style={descriptionStyle}>Set validation, address cleanup, matching, and scoring rules for future runs.</p></div><button type="button" onClick={() => { setEditingId(null); setForm({ ...DEFAULT_RULE_FORM, effectiveFrom: localDateTimeInput() }); }} style={smallButton}><Plus size={14} /> New draft</button></div>
+      <div style={{ display: "grid", gridTemplateColumns: "minmax(220px, .75fr) minmax(0, 1.5fr)", gap: 18 }}>
+        <div><h3 style={h3Style}>Ruleset history</h3>{rulesets.map((item) => <button key={item.id} type="button" onClick={() => selectRuleset(item)} style={ruleVersionButton(item.id === editingId)}><span>Version {item.version_number}</span><Status status={item.status} /><small>{item.effective_from ? new Date(item.effective_from).toLocaleString() : "No effective date"}</small></button>)}{rulesets.length === 0 && <p style={descriptionStyle}>No rulesets yet.</p>}</div>
+        <div><h3 style={h3Style}>{editingId ? "Edit draft ruleset" : "New draft ruleset"}</h3><div style={dateGrid}><label style={labelStyle}>Effective from<input type="datetime-local" value={form.effectiveFrom} onChange={(e) => setForm({ ...form, effectiveFrom: e.target.value })} style={inputStyle} /></label><label style={labelStyle}>Effective to (optional)<input type="datetime-local" value={form.effectiveTo} onChange={(e) => setForm({ ...form, effectiveTo: e.target.value })} style={inputStyle} /></label></div><p style={descriptionStyle}>Published rules apply to new runs from the start time until, but not including, the end time. Times use your local timezone.</p>
+          <RulesetFields form={form} onChange={(change) => setForm((current) => ({ ...current, ...change }))} />
+          <div style={{ display: "flex", gap: 8, marginTop: 12 }}><button type="button" onClick={() => void saveRuleset()} style={primaryButtonStyle}>Save draft</button>{editingId && <button type="button" onClick={() => void publishRuleset()} style={publishButtonStyle}>Publish version</button>}</div>
+        </div>
+      </div>
+    </section>
   </div>;
 }
 
-function JsonField({ label, value, onChange }: { label: string; value: string; onChange: (value: string) => void }) { return <label style={{ ...labelStyle, marginTop: 10 }}>{label}<textarea value={value} onChange={(event) => onChange(event.target.value)} style={jsonInputStyle} /></label>; }
 function Status({ status }: { status: string }) { return <span style={status === "PUBLISHED" ? publishedBadge : status === "VALIDATED" ? validatedBadge : status === "INVALID" ? invalidBadge : draftBadge}>{status}</span>; }
 const REFERENCE_TYPES: { type: ReferenceType; label: string; description: string }[] = [
   { type: "CASS", label: "CASS reference data", description: "Address, ZIP+4, and DPV simulation data." },
@@ -104,7 +139,6 @@ const tdStyle: React.CSSProperties = { padding: "9px 10px", color: "#1E293B", ve
 const emptyCell: React.CSSProperties = { padding: 20, textAlign: "center", color: "#64748B" };
 const labelStyle: React.CSSProperties = { display: "grid", gap: 5, color: "#334155", fontSize: 12, fontWeight: 600 };
 const inputStyle: React.CSSProperties = { padding: "8px 9px", border: "1px solid #CBD5E1", borderRadius: 4, fontSize: 12.5 };
-const jsonInputStyle: React.CSSProperties = { minHeight: 90, padding: 8, border: "1px solid #CBD5E1", borderRadius: 4, fontFamily: "monospace", fontSize: 11.5, resize: "vertical" };
 const dateGrid: React.CSSProperties = { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 10 };
 const buttonBase = { display: "inline-flex", alignItems: "center", gap: 6, padding: "7px 11px", borderRadius: 5, fontSize: 12, fontWeight: 600, cursor: "pointer" };
 const smallButton: React.CSSProperties = { ...buttonBase, border: "1px solid #C0E1D2", background: "#E5EEE4", color: "#162623" };

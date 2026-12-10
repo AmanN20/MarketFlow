@@ -13,6 +13,13 @@ def test_valid_record_passes_with_configured_rules() -> None:
     assert result.reason_codes == ()
 
 
+def test_full_state_name_passes_but_unknown_state_still_fails() -> None:
+    record = {"first_name": "Marcus", "last_name": "Reed", "address_1": "9085 S KIMBERLY LN", "city": "North Angela", "state": "teXAS", "zip": "73373"}
+    assert validate_record(record, {}).passed
+    assert validate_record({**record, "state": "Texass"}, {}).reason_codes == ("VAL_INVALID_STATE",)
+    assert validate_record(record, {"valid_state_codes": ["OH"]}).reason_codes == ("VAL_INVALID_STATE",)
+
+
 def test_record_returns_multiple_validation_reason_codes() -> None:
     result = validate_record(
         {"first_name": "TEST", "last_name": "", "address_1": "1 Main St", "city": "Chicago", "state": "ZZ", "zip": "123", "dob": "2030-01-01"},

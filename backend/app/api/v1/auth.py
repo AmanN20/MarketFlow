@@ -9,7 +9,7 @@ from app.core.security import (
     hash_password,
     verify_password,
 )
-from app.db.models import Partner, User, UserPartnerAccess
+from app.db.models import Partner, User
 from app.db.session import get_db
 from app.services.audit import log_audit
 
@@ -54,10 +54,14 @@ def list_public_partners(db: Session = Depends(get_db)) -> list[dict]:
 
 @router.post("/register", response_model=TokenResponse, status_code=status.HTTP_201_CREATED)
 def register(payload: RegisterRequest, db: Session = Depends(get_db)) -> TokenResponse:
-    """Register a user for a specific RBAC role and issue JWT token."""
+    """Allow first-Admin setup and Campaign Creator self-registration only."""
     role = payload.role.upper()
     if role not in ROLES:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid role: {payload.role}")
+    if role not in {"ADMIN", "CAMPAIGN_CREATOR"}:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This role must be created by an Admin")
+    if role == "ADMIN" and db.query(User.id).filter(User.role == "ADMIN").first():
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Initial Admin setup is complete. Sign in or ask an Admin to create your account")
 
     if len(payload.password) < 8:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Password must be at least 8 characters")
@@ -65,32 +69,22 @@ def register(payload: RegisterRequest, db: Session = Depends(get_db)) -> TokenRe
     if db.query(User).filter(User.email == payload.email).first():
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Email is already registered")
 
-    partner_id = payload.partner_id
-    if role in ("ANALYST", "READ_ONLY") and partner_id is not None:
-        if not db.query(Partner).filter(Partner.id == partner_id, Partner.is_active.is_(True)).first():
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Selected partner not found")
-    elif role in ("ADMIN", "DATA_OPS"):
-        partner_id = None
-
     user = User(
         email=payload.email,
         full_name=payload.full_name,
         password_hash=hash_password(payload.password),
         role=role,
-        partner_id=partner_id,
+        partner_id=None,
     )
     db.add(user)
     db.flush()
-    if partner_id is not None:
-        db.add(UserPartnerAccess(user_id=user.id, partner_id=partner_id))
-        db.flush()
     log_audit(
         db,
         user_id=user.id,
         action="USER_REGISTERED",
         entity_type="USER",
         entity_id=user.id,
-        new_value={"email": user.email, "role": user.role, "partner_id": user.partner_id},
+        new_value={"email": user.email, "role": user.role, "partner_id": None},
     )
     db.commit()
 

@@ -2,9 +2,10 @@ import uuid
 
 from fastapi.testclient import TestClient
 
-from app.db.models import Campaign, Partner, ProspectRecord, RulesetVersion, Run, RunStepMetric
+from app.db.models import Campaign, Partner, ProspectRecord, RulesetVersion, Run, RunStepMetric, ToleranceRule
 from app.db.session import SessionLocal
 from app.main import app
+from app.api.v1.runs import describe_reason
 
 
 def _login(client: TestClient, email: str) -> dict:
@@ -78,6 +79,8 @@ def test_run_report_reconciles_outputs_and_reason_breakdown() -> None:
         assert body["raw_in"] == 4
         assert body["final_mail_count"] == 1
         assert body["reject_count"] == 3
+        assert body["pending_count"] == 0
+        assert body["output_ready"] is True
         assert body["reconciliation"] == {"expected_reject_count": 3, "reconciled": True}
         assert body["rejects_by_step_and_reason"] == {
             "VALIDATION": {"VAL_INVALID_ZIP": 1},
@@ -86,5 +89,87 @@ def test_run_report_reconciles_outputs_and_reason_breakdown() -> None:
         }
         assert "first_name" not in body
         assert "address_1" not in body
+
+        with TestClient(app) as client:
+            response = client.get(
+                f"/api/v1/runs/{run_id}/records",
+                headers=_login(client, "admin@marketflow.local"),
+            )
+        assert response.status_code == 200, response.text
+        assert [record["input_row"] for record in response.json()["records"]] == [2, 3, 4, 5]
     finally:
         db.close()
+
+
+def test_paused_run_reports_pending_records_and_no_final_reconciliation() -> None:
+    db = SessionLocal()
+    run_id = str(uuid.uuid4())
+    try:
+        campaign = db.query(Campaign).order_by(Campaign.id).first()
+        rule = db.query(ToleranceRule).filter(ToleranceRule.step_name == "VALIDATION", ToleranceRule.metric_name == "reject_rate", ToleranceRule.partner_id.is_(None)).order_by(ToleranceRule.id.desc()).first()
+        assert campaign is not None and rule is not None
+        db.add(Run(
+            id=run_id,
+            partner_id=campaign.partner_id,
+            campaign_id=campaign.id,
+            ruleset_version_id=rule.ruleset_version_id,
+            raw_file_name="paused-report.csv",
+            raw_file_uri="raw/paused-report.csv",
+            raw_checksum_sha256="f" * 64,
+            status="NEEDS_REVIEW",
+            current_step="VALIDATION",
+        ))
+        db.flush()
+        db.add(RunStepMetric(run_id=run_id, step_name="INTAKE", in_count=15, passed_count=15))
+        db.add(RunStepMetric(run_id=run_id, step_name="VALIDATION", in_count=15, passed_count=12, rejected_count=3, tolerance_status="STOP"))
+        for row in range(15):
+            failed = row >= 12
+            db.add(ProspectRecord(
+                id=str(uuid.uuid4()),
+                run_id=run_id,
+                partner_id=campaign.partner_id,
+                raw_row_num=row,
+                status="FAILED_VALIDATION" if failed else "PASSED",
+                final_step="VALIDATION",
+                reason_code="VAL_INVALID_ZIP" if failed else None,
+            ))
+        db.commit()
+
+        with TestClient(app) as client:
+            headers = _login(client, "admin@marketflow.local")
+            report_response = client.get(f"/api/v1/runs/{run_id}/report", headers=headers)
+            metrics_response = client.get(f"/api/v1/runs/{run_id}/metrics", headers=headers)
+            runs_response = client.get("/api/v1/runs", headers=headers)
+        assert report_response.status_code == 200, report_response.text
+        assert metrics_response.status_code == 200, metrics_response.text
+        assert runs_response.status_code == 200, runs_response.text
+        report = report_response.json()
+        assert report["raw_in"] == 15
+        assert report["final_mail_count"] == 0
+        assert report["reject_count"] == 3
+        assert report["pending_count"] == 12
+        assert report["output_ready"] is False
+        assert report["reconciliation"] == {"expected_reject_count": None, "reconciled": None}
+        assert report["rejects_by_step_and_reason"] == {"VALIDATION": {"VAL_INVALID_ZIP": 3}}
+        validation = next(metric for metric in metrics_response.json()["metrics"] if metric["step_name"] == "VALIDATION")
+        assert validation["rate_pct"] == 20.0
+        assert validation["stop_threshold_pct"] == rule.stop_threshold_pct
+        listed = next(item for item in runs_response.json() if item["run_id"] == run_id)
+        assert listed["counts"] == {"input": 15, "mail": 0, "rejected": 3, "pending": 12}
+    finally:
+        db.close()
+
+
+def test_missing_field_reason_uses_stored_zip_code() -> None:
+    values = {
+        "first_name": None,
+        "last_name": "NoFirstName",
+        "address_1": "77 Pine Street",
+        "city": "Chicago",
+        "state": "IL",
+        "zip_code": "60614",
+    }
+    reason = describe_reason("VAL_MISSING_FIELD", values)
+    assert "`first_name`" in reason
+    assert "`zip`" not in reason
+    assert "active partner layout" not in reason

@@ -58,6 +58,10 @@ curl.exe http://localhost:8000/docs
 docker compose exec backend pytest
 ```
 
+Pytest creates a disposable PostgreSQL database and temporary storage for each
+suite run. Test uploads and published test rules never alter the running local
+development data. Run the suite after the Docker stack is healthy.
+
 Useful commands:
 
 ```powershell

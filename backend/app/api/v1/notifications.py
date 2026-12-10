@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
 from app.core.security import get_accessible_partner_ids, require_roles
-from app.db.models import Notification, User
+from app.db.models import Notification, Partner, User
 from app.db.session import get_db
 from app.services.notifications import serialize_notification
 
@@ -26,4 +26,10 @@ def list_notifications(
             if allowed
             else query.filter(Notification.id == -1)
         )
-    return [serialize_notification(item) for item in query.limit(limit).all()]
+    items = query.limit(limit).all()
+    partner_ids = {item.partner_id for item in items}
+    partners = {
+        partner.id: partner
+        for partner in db.query(Partner).filter(Partner.id.in_(partner_ids)).all()
+    } if partner_ids else {}
+    return [serialize_notification(item, partners.get(item.partner_id)) for item in items]

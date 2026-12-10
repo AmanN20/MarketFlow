@@ -86,7 +86,7 @@ def test_selection_uses_configured_state_and_age_segments_for_scoring() -> None:
 
         assert counts == {"in_count": 2, "passed_count": 1, "changed_count": 2, "rejected_count": 1, "control_group_count": 0}
         assert records[0].status == "MAILED"
-        assert records[0].propensity_score == 80
+        assert records[0].propensity_score == 70
         assert records[0].decile == 1
         assert records[0].key_code == "TEST_SELECT_BANK_1"
         assert records[1].status == "OVER_CAP"
@@ -117,6 +117,7 @@ def test_selection_holds_out_configured_control_group_deterministically() -> Non
         assert record.status == "CONTROL_GROUP"
         assert record.reason_code == "SELECTION_CONTROL_GROUP"
         assert record.reason_codes_json == ["SELECTION_CONTROL_GROUP"]
+        assert record.propensity_score == 0
     finally:
         db.close()
 

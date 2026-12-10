@@ -2,9 +2,9 @@ import { useEffect, useState } from "react";
 import { Download, RefreshCw } from "lucide-react";
 
 interface Run { run_id: string; partner_id: number; partner_name: string | null; partner_code: string | null; campaign_id: number; campaign_name: string | null; raw_file_name: string; received_date: string; status: string; current_step: string; created_at: string | null; }
-interface Metric { step_name: string; metric_name: string; in_count: number; passed_count: number; changed_count: number; rejected_count: number; tolerance_status: string; reason_breakdown: Record<string, number>; }
+interface Metric { step_name: string; metric_name: string; in_count: number; passed_count: number; changed_count: number; rejected_count: number; tolerance_status: string; rate_pct: number; stop_threshold_pct: number | null; reason_breakdown: Record<string, number>; }
 interface RecordResult { record_id: string; input_row: number; status: string; final_step: string; reason_code: string | null; reason_codes: string[]; reason_details?: string[]; values: Record<string, string | null>; }
-interface RunReport { raw_in: number; final_mail_count: number; reject_count: number; reconciliation: { expected_reject_count: number; reconciled: boolean }; rejects_by_step_and_reason: Record<string, Record<string, number>>; }
+interface RunReport { status: string; raw_in: number; final_mail_count: number; reject_count: number; pending_count: number; output_ready: boolean; reconciliation: { expected_reject_count: number | null; reconciled: boolean | null }; rejects_by_step_and_reason: Record<string, Record<string, number>>; }
 
 const PIPELINE_STAGES = ["INTAKE", "VALIDATION", "HYGIENE", "CASS", "NCOA", "MATCH_KEY", "DEDUPLICATION", "SUPPRESSION", "SELECTION", "OUTPUT"];
 
@@ -19,6 +19,8 @@ export default function RunMetricsPanel() {
   const token = () => sessionStorage.getItem("mf_token") || "";
   const headers = () => ({ Authorization: `Bearer ${token()}` });
   const selectedRun = runs.find((run) => run.run_id === selected);
+  const stopMetric = metrics.find((metric) => metric.tolerance_status === "STOP");
+  const outputUnavailable = report !== null && ["FAILED", "REJECTED_INTAKE", "REJECTED_BY_USER"].includes(report.status);
 
   async function refreshRuns() {
     const response = await fetch("/api/v1/runs", { headers: headers() });
@@ -43,7 +45,7 @@ export default function RunMetricsPanel() {
   useEffect(() => { void refreshMetrics(selected); void refreshRecords(selected); void refreshReport(selected); }, [selected]);
   useEffect(() => {
     if (!selected || !selectedRun || ["COMPLETED", "FAILED", "REJECTED_INTAKE", "REJECTED_BY_USER"].includes(selectedRun.status)) return;
-    const timer = window.setInterval(() => { void refreshRuns(); void refreshMetrics(selected); void refreshRecords(selected); }, 3000);
+    const timer = window.setInterval(() => { void refreshRuns(); void refreshMetrics(selected); void refreshRecords(selected); void refreshReport(selected); }, 3000);
     return () => window.clearInterval(timer);
   }, [selected, selectedRun?.status, selectedRun?.current_step]);
 
@@ -76,8 +78,8 @@ export default function RunMetricsPanel() {
     {selectedRun && <PipelineWaterfall run={selectedRun} />}
     {error && <div style={errorStyle}>{error}</div>}
     {selected && <>
-      {selectedRun?.status === "NEEDS_REVIEW" && <div style={reviewBox}><strong>Stop threshold breached</strong><p style={descriptionStyle}>Submit a continuation or rejection request. An Admin checker must approve the decision.</p><textarea value={reviewComment} onChange={(event) => setReviewComment(event.target.value)} placeholder="Explain the review decision" style={textareaStyle} /><div style={{ display: "flex", gap: 8, marginTop: 8 }}><button type="button" onClick={() => void submitDecision("APPROVE")} style={primaryButton}>Request continuation</button><button type="button" onClick={() => void submitDecision("REJECT")} style={rejectButton}>Request rejection</button></div></div>}
-      {report && <div style={reportStyle}><strong>Run reconciliation</strong><div style={reportGrid}><span>Raw input <b>{report.raw_in}</b></span><span>Final mail <b>{report.final_mail_count}</b></span><span>Rejects <b>{report.reject_count}</b></span><span style={{ color: report.reconciliation.reconciled ? "#166534" : "#991B1B" }}>{report.reconciliation.reconciled ? "Reconciled" : "Needs investigation"}</span></div></div>}
+      {selectedRun?.status === "NEEDS_REVIEW" && <div style={reviewBox}><strong>Stop threshold breached</strong><p style={descriptionStyle}>{stopMetric && stopMetric.stop_threshold_pct !== null ? `${stopMetric.step_name} ${stopMetric.metric_name.replace("_", " ")}: ${stopMetric.rejected_count} of ${stopMetric.in_count} (${stopMetric.rate_pct}%) exceeded the ${stopMetric.stop_threshold_pct}% stop limit. ` : ""}Submit a continuation or rejection request. A different Admin or Operations user must approve the decision.</p><textarea value={reviewComment} onChange={(event) => setReviewComment(event.target.value)} placeholder="Explain the review decision" style={textareaStyle} /><div style={{ display: "flex", gap: 8, marginTop: 8 }}><button type="button" onClick={() => void submitDecision("APPROVE")} style={primaryButton}>Request continuation</button><button type="button" onClick={() => void submitDecision("REJECT")} style={rejectButton}>Request rejection</button></div></div>}
+      {report && <div style={reportStyle}><strong>{report.output_ready ? "Run reconciliation" : outputUnavailable ? "Run stopped before output" : "Run progress (output pending)"}</strong><div style={reportGrid}><span>Raw input <b>{report.raw_in}</b></span><span>Rejected so far <b>{report.reject_count}</b></span><span>Awaiting outcome <b>{report.pending_count}</b></span><span>Final mail <b>{report.output_ready ? report.final_mail_count : outputUnavailable ? "Unavailable" : "Pending"}</b></span><span style={{ color: report.reconciliation.reconciled === null ? "#92400E" : report.reconciliation.reconciled ? "#166534" : "#991B1B" }}>{report.reconciliation.reconciled === null ? outputUnavailable ? "Reconciliation unavailable" : "Reconciliation pending" : report.reconciliation.reconciled ? "Reconciled" : "Needs investigation"}</span></div></div>}
       <div style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap", marginTop: 12 }}><button type="button" onClick={() => void evaluate()} style={primaryButton}>Evaluate tolerances</button>{selectedRun?.status === "COMPLETED" && <div style={{ display: "flex", gap: 8 }}><button type="button" onClick={() => void downloadOutput("mail")} style={downloadButton}><Download size={13} /> Final mail file</button><button type="button" onClick={() => void downloadOutput("rejects")} style={downloadButton}><Download size={13} /> Reject file</button></div>}</div>
       <div style={{ overflowX: "auto", marginTop: 14 }}><table style={tableStyle}><thead><tr style={headerRow}><th style={thStyle}>Step</th><th style={thStyle}>In</th><th style={thStyle}>Passed</th><th style={thStyle}>Changed</th><th style={thStyle}>Rejected</th><th style={thStyle}>Tolerance</th><th style={thStyle}>Reasons</th></tr></thead><tbody>{metrics.map((metric) => <MetricRow key={`${metric.step_name}-${metric.metric_name}`} metric={metric} records={records.filter((record) => record.final_step === metric.step_name)} />)}{metrics.length === 0 && <tr><td colSpan={7} style={emptyCell}>No completed step metrics for this run yet.</td></tr>}</tbody></table></div>
     </>}
@@ -88,7 +90,7 @@ function MetricRow({ metric, records }: { metric: Metric; records: RecordResult[
   const [expanded, setExpanded] = useState(false);
   return <>
     <tr style={{ ...bodyRow, cursor: "pointer" }} onClick={() => setExpanded((value) => !value)} aria-expanded={expanded}>
-      <td style={tdStyle}><span style={expandIcon}>{expanded ? "▾" : "▸"}</span>{metric.step_name}</td><td style={tdStyle}>{metric.in_count}</td><td style={tdStyle}>{metric.passed_count}</td><td style={tdStyle}>{metric.changed_count}</td><td style={tdStyle}>{metric.rejected_count}</td><td style={tdStyle}><span style={statusStyle(metric.tolerance_status)}>{metric.tolerance_status}</span></td><td style={tdStyle}>{Object.entries(metric.reason_breakdown).map(([reason, count]) => `${reason}: ${count}`).join(", ") || (records.length ? `${records.length} affected record${records.length === 1 ? "" : "s"}` : "—")}</td>
+      <td style={tdStyle}><span style={expandIcon}>{expanded ? "▾" : "▸"}</span>{metric.step_name}</td><td style={tdStyle}>{metric.in_count}</td><td style={tdStyle}>{metric.passed_count}</td><td style={tdStyle}>{metric.changed_count}</td><td style={tdStyle}>{metric.rejected_count}</td><td style={tdStyle}><span style={statusStyle(metric.tolerance_status)}>{metric.tolerance_status}</span>{metric.stop_threshold_pct !== null && <div style={toleranceDetail}>{metric.rate_pct}% / stop &gt; {metric.stop_threshold_pct}%</div>}</td><td style={tdStyle}>{Object.entries(metric.reason_breakdown).map(([reason, count]) => `${reason}: ${count}`).join(", ") || (records.length ? `${records.length} affected record${records.length === 1 ? "" : "s"}` : "—")}</td>
     </tr>
     {expanded && <tr><td colSpan={7} style={expandedCell}>{records.length === 0 ? <span style={noRecords}>No record-level outcomes are associated with this stage.</span> : <div style={recordTableWrap}><table style={recordTable}><thead><tr><th style={detailTh}>Input row</th><th style={detailTh}>Status</th><th style={detailTh}>Record data</th><th style={detailTh}>Reason</th></tr></thead><tbody>{records.map((record) => <tr key={record.record_id}><td style={detailTd}>{record.input_row}</td><td style={detailTd}>{record.status}</td><td style={detailTd}>{Object.entries(record.values || {}).filter(([, value]) => value).map(([key, value]) => `${key}: ${value}`).join(" · ") || "—"}</td><td style={detailTd}>{record.reason_details?.join(" ") || record.reason_code || record.reason_codes?.join(", ") || "No rejection reason"}</td></tr>)}</tbody></table></div>}</td></tr>}
   </>;
@@ -138,6 +140,7 @@ const headerRow: React.CSSProperties = { background: "#E5EEE4", textAlign: "left
 const bodyRow: React.CSSProperties = { borderTop: "1px solid #E2E8F0" };
 const thStyle: React.CSSProperties = { padding: "9px 10px", color: "#334155", fontWeight: 600 };
 const tdStyle: React.CSSProperties = { padding: "9px 10px", color: "#1E293B", verticalAlign: "top" };
+const toleranceDetail: React.CSSProperties = { marginTop: 4, color: "#64748B", fontSize: 11, whiteSpace: "nowrap" };
 const expandIcon: React.CSSProperties = { display: "inline-block", width: 16, color: "#236B55", fontWeight: 700 };
 const expandedCell: React.CSSProperties = { padding: 0, background: "#F8FBF7", borderTop: "1px solid #D5DDD6" };
 const recordTableWrap: React.CSSProperties = { padding: "10px 14px 12px 32px", overflowX: "auto" };

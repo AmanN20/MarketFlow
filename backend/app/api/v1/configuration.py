@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import io
+import json
 import re
 from pathlib import PurePath
 
@@ -29,6 +30,7 @@ from app.db.models import (
 from app.db.session import get_db
 from app.services.audit import log_audit
 from app.services.storage import storage_client
+from app.services.rulesets import published_ruleset_for
 
 router = APIRouter(prefix="/api/v1", tags=["Rules & Reference Data"])
 
@@ -53,6 +55,18 @@ class RulesetPayload(BaseModel):
     scoring_config: dict = Field(default_factory=dict)
     effective_from: datetime | None = None
     effective_to: datetime | None = None
+
+    @field_validator("validation_rules", "hygiene_rules", "match_key_config", "scoring_config", mode="before")
+    @classmethod
+    def accept_json_object_text(cls, value: object) -> object:
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except json.JSONDecodeError as exc:
+                raise ValueError("Rules must contain a valid JSON object") from exc
+        if not isinstance(value, dict):
+            raise ValueError("Rules must be an object")
+        return value
 
 
 class SuppressionDecision(BaseModel):
@@ -367,7 +381,7 @@ def decide_suppression_request(
 
 
 def _active_ruleset(db: Session) -> RulesetVersion | None:
-    return db.query(RulesetVersion).filter(RulesetVersion.status == "PUBLISHED", RulesetVersion.is_active.is_(True)).order_by(RulesetVersion.version_number.desc()).first()
+    return published_ruleset_for(db)
 
 
 def _clone_ruleset(
@@ -416,9 +430,6 @@ def _clone_ruleset(
             warn_threshold_pct=tolerance.warn_threshold_pct,
             stop_threshold_pct=tolerance.stop_threshold_pct,
         ))
-    for published in db.query(RulesetVersion).filter(RulesetVersion.status == "PUBLISHED", RulesetVersion.id != ruleset.id).all():
-        published.status = "RETIRED"
-        published.is_active = False
     db.flush()
     return ruleset
 
@@ -591,10 +602,6 @@ def publish_ruleset(
         if response is not None:
             response.status_code = status.HTTP_202_ACCEPTED
         return {"approval_status": "PENDING", "approval_request_id": request.id, **_serialize_ruleset(item)}
-    previous = db.query(RulesetVersion).filter(RulesetVersion.status == "PUBLISHED").all()
-    for version in previous:
-        version.status = "RETIRED"
-        version.is_active = False
     item.status = "PUBLISHED"
     item.is_active = True
     item.approved_by = maker.id
@@ -655,10 +662,6 @@ def decide_ruleset_request(
     if payload.decision == "APPROVE":
         if item.status != "DRAFT":
             raise HTTPException(status_code=409, detail="Ruleset is no longer a draft")
-        previous = db.query(RulesetVersion).filter(RulesetVersion.status == "PUBLISHED").all()
-        for version in previous:
-            version.status = "RETIRED"
-            version.is_active = False
         item.status = "PUBLISHED"
         item.is_active = True
         item.approved_by = admin.id

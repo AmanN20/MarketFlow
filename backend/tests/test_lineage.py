@@ -71,6 +71,7 @@ def test_lineage_query_returns_stage_snapshots_and_masks_analyst_pii() -> None:
         body = response.json()
         result = body["records"][0]
         assert result["record_id"] == record_id
+        assert result["input_row"] == 8
         assert result["run"]["raw_file_name"] == "lineage-test.csv"
         assert result["lineage"][0]["step"] == "NCOA"
         assert result["lineage"][0]["before"]["address_1"] == "[MASKED]"

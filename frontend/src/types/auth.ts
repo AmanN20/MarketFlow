@@ -55,6 +55,7 @@ export const ROLE_PORTALS: RolePortalConfig[] = [
       "Submit new layout configurations and suppression lists for Admin approval",
       "Start, monitor, and retry failed pipeline processing steps",
       "Investigate tolerance breaches and download authorized mail/reject files",
+      "Approve or reject run decision requests submitted by another user",
     ],
   },
   {

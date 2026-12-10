@@ -1,9 +1,12 @@
+import time
+
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.db.models import Campaign, Partner, RulesetVersion, Run, RunStepMetric, ToleranceRule
 from app.db.session import Base
+from app.services.pipeline_execution import _checkpoint
 from app.services.tolerance import evaluate_run_tolerances
 
 
@@ -98,5 +101,66 @@ def test_tolerance_thresholds_are_configuration_driven_and_strictly_exceeded() -
         assert result.rate_pct == 5
         assert result.tolerance_status == "OK"
         assert run.status == "QUEUED"
+    finally:
+        db.close()
+
+
+def test_checkpoint_applies_current_step_stop_before_next_station(monkeypatch) -> None:
+    engine = create_engine(
+        "sqlite+pysqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    db = sessionmaker(bind=engine, autoflush=False)()
+    try:
+        partner = Partner(code="GATE_BANK", name="Gate Bank")
+        db.add(partner)
+        db.flush()
+        campaign = Campaign(partner_id=partner.id, name="Gate Campaign", product_code="TEST")
+        ruleset = RulesetVersion(
+            version_number=9203,
+            validation_rules_json={},
+            hygiene_rules_json={},
+            match_key_config_json={},
+            scoring_config_json={},
+        )
+        db.add_all([campaign, ruleset])
+        db.flush()
+        run = Run(
+            id="gate-run",
+            partner_id=partner.id,
+            campaign_id=campaign.id,
+            ruleset_version_id=ruleset.id,
+            status="RUNNING",
+            raw_file_name="gate.csv",
+            raw_file_uri="raw/gate.csv",
+            raw_checksum_sha256="a" * 64,
+        )
+        db.add_all([
+            run,
+            ToleranceRule(
+                ruleset_version_id=ruleset.id,
+                step_name="VALIDATION",
+                metric_name="reject_rate",
+                warn_threshold_pct=5,
+                stop_threshold_pct=10,
+            ),
+        ])
+        db.flush()
+        monkeypatch.setattr("app.services.pipeline_execution.storage_client.put_bytes", lambda *_: "checkpoint.json")
+        monkeypatch.setattr("app.services.pipeline_execution.notify_run_event", lambda *_, **__: 0)
+
+        _checkpoint(
+            db,
+            run,
+            "VALIDATION",
+            counts={"in_count": 15, "passed_count": 11, "changed_count": 0, "rejected_count": 4},
+            started=time.monotonic(),
+        )
+
+        assert run.status == "NEEDS_REVIEW"
+        assert run.current_step == "VALIDATION"
+        assert db.query(RunStepMetric).filter_by(run_id=run.id).one().tolerance_status == "STOP"
     finally:
         db.close()
