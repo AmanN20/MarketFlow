@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import date, datetime, timezone
 import io
 import re
+from collections import defaultdict
 from uuid import uuid4
 
 import polars as pl
@@ -496,6 +497,48 @@ def get_run_records(
             "lineage": [{"step": item.step_name, "status": item.status, "reason_code": item.reason_code, "reason_codes": item.reason_codes_json or []} for item in lineage],
         })
     return {"run_id": run_id, "records": result, "returned": len(result), "limit": limit}
+
+
+@router.get("/{run_id}/report")
+def get_run_report(
+    run_id: str,
+    user: User = Depends(require_roles("ADMIN", "DATA_OPS", "ANALYST", "READ_ONLY")),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Return an aggregate waterfall report without exposing customer fields."""
+    run = db.query(Run).filter(Run.id == run_id).first()
+    if run is None:
+        raise HTTPException(status_code=404, detail="Run not found")
+    enforce_partner_scope(user, run.partner_id)
+
+    metrics = db.query(RunStepMetric).filter(RunStepMetric.run_id == run_id).order_by(RunStepMetric.id).all()
+    records = db.query(ProspectRecord).filter(ProspectRecord.run_id == run_id).all()
+    intake = next((metric for metric in metrics if metric.step_name == "INTAKE"), None)
+    final_mail_count = sum(record.status == "MAILED" for record in records)
+    rejects_by_step_and_reason: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    for record in records:
+        if record.status == "MAILED":
+            continue
+        reason = record.reason_code or ((record.reason_codes_json or ["UNKNOWN"])[0])
+        rejects_by_step_and_reason[record.final_step][reason] += 1
+
+    total_rejects = sum(sum(reasons.values()) for reasons in rejects_by_step_and_reason.values())
+    raw_in = intake.in_count if intake else len(records)
+    return {
+        "run_id": run.id,
+        "status": run.status,
+        "raw_in": raw_in,
+        "final_mail_count": final_mail_count,
+        "reject_count": total_rejects,
+        "reconciliation": {
+            "expected_reject_count": max(0, raw_in - final_mail_count),
+            "reconciled": raw_in == final_mail_count + total_rejects,
+        },
+        "metrics": [_serialize_run_metric(metric) for metric in metrics],
+        "rejects_by_step_and_reason": {
+            step: dict(reasons) for step, reasons in rejects_by_step_and_reason.items()
+        },
+    }
 
 
 @router.get("/{run_id}/downloads/{file_kind}")
