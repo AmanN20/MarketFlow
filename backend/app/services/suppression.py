@@ -7,8 +7,10 @@ from collections.abc import Mapping
 from datetime import date
 
 from sqlalchemy.orm import Session
+from sqlalchemy import false
 
-from app.db.models import Campaign, DeceasedRecord, DoNotMailRecord, InactiveBankCustomer, Policyholder, PriorResponder, ProspectRecord, RecordLineage, Run, RunStepMetric, SuppressionRule
+from app.db.models import Campaign, DeceasedRecord, DoNotMailRecord, InactiveBankCustomer, Policyholder, PriorResponder, ProspectRecord, RecordLineage, ReferenceVersion, Run, RunStepMetric, SuppressionRule
+from app.services.reference_scope import pinned_keys_for
 from app.services.tolerance import evaluate_run_tolerances
 
 
@@ -42,6 +44,8 @@ def find_suppression_reasons(
     *,
     partner_id: int | None = None,
     reference_version_ids: Mapping[str, object] | None = None,
+    product_code: str | None = None,
+    matched_reference_versions: dict[str, list[int]] | None = None,
 ) -> list[str]:
     """Return every matching exclusion reason without deleting the input record.
 
@@ -52,28 +56,42 @@ def find_suppression_reasons(
     match_key = build_match_key(record)
     reasons: list[str] = []
     pinned = reference_version_ids or {}
+    product_code = product_code.strip().upper() if product_code else None
 
     def version_filter(model, ref_type: str):
-        version_id = pinned.get(ref_type)
-        if version_id is not None:
-            return model.reference_version_id == int(version_id)
-        return model.is_active.is_(True)
+        if reference_version_ids is not None:
+            keys = pinned_keys_for(ref_type, product_code, pinned)
+            version_ids = [int(pinned[key]) for key in keys if pinned.get(key) is not None]
+            return model.reference_version_id.in_(version_ids) if version_ids else false()
+        scoped_versions = db.query(ReferenceVersion.id).filter(
+            ReferenceVersion.ref_type == ref_type,
+            ReferenceVersion.status == "PUBLISHED",
+            ReferenceVersion.is_active.is_(True),
+            (ReferenceVersion.product_code.is_(None) | (ReferenceVersion.product_code == product_code)) if product_code else ReferenceVersion.product_code.is_(None),
+        )
+        return model.reference_version_id.in_(scoped_versions)
 
-    if db.query(DeceasedRecord.id).filter(DeceasedRecord.match_key == match_key, version_filter(DeceasedRecord, "DECEASED")).first():
+    def record_matches(query, reason: str) -> bool:
+        versions = sorted({version_id for (version_id,) in query.all()})
+        if versions and matched_reference_versions is not None:
+            matched_reference_versions[reason] = versions
+        return bool(versions)
+
+    if record_matches(db.query(DeceasedRecord.reference_version_id).filter(DeceasedRecord.match_key == match_key, version_filter(DeceasedRecord, "DECEASED")), "SUPP_DECEASED"):
         reasons.append("SUPP_DECEASED")
-    if db.query(DoNotMailRecord.id).filter(DoNotMailRecord.match_key == match_key, version_filter(DoNotMailRecord, "DO_NOT_MAIL")).first():
+    if record_matches(db.query(DoNotMailRecord.reference_version_id).filter(DoNotMailRecord.match_key == match_key, version_filter(DoNotMailRecord, "DO_NOT_MAIL")), "SUPP_DO_NOT_MAIL"):
         reasons.append("SUPP_DO_NOT_MAIL")
-    policyholder_query = db.query(Policyholder.id).filter(Policyholder.match_key == match_key, version_filter(Policyholder, "POLICYHOLDERS"))
+    policyholder_query = db.query(Policyholder.reference_version_id).filter(Policyholder.match_key == match_key, version_filter(Policyholder, "POLICYHOLDERS"))
     if partner_id is not None:
         policyholder_query = policyholder_query.filter((Policyholder.partner_id == partner_id) | (Policyholder.partner_id.is_(None)))
-    if policyholder_query.first():
+    if record_matches(policyholder_query, "SUPP_EXISTING_POLICYHOLDER"):
         reasons.append("SUPP_EXISTING_POLICYHOLDER")
-    inactive_query = db.query(InactiveBankCustomer.id).filter(InactiveBankCustomer.match_key == match_key, version_filter(InactiveBankCustomer, "INACTIVE_BANK_CUSTOMERS"))
+    inactive_query = db.query(InactiveBankCustomer.reference_version_id).filter(InactiveBankCustomer.match_key == match_key, version_filter(InactiveBankCustomer, "INACTIVE_BANK_CUSTOMERS"))
     if partner_id is not None:
         inactive_query = inactive_query.filter((InactiveBankCustomer.partner_id == partner_id) | (InactiveBankCustomer.partner_id.is_(None)))
-    if inactive_query.first():
+    if record_matches(inactive_query, "SUPP_INACTIVE_BANK_CUSTOMER"):
         reasons.append("SUPP_INACTIVE_BANK_CUSTOMER")
-    if db.query(PriorResponder.id).filter(PriorResponder.match_key == match_key, version_filter(PriorResponder, "PRIOR_RESPONDERS")).first():
+    if record_matches(db.query(PriorResponder.reference_version_id).filter(PriorResponder.match_key == match_key, version_filter(PriorResponder, "PRIOR_RESPONDERS")), "SUPP_PRIOR_RESPONDER"):
         reasons.append("SUPP_PRIOR_RESPONDER")
     return reasons
 
@@ -151,17 +169,20 @@ def suppress_run(db: Session, *, run_id: str, partner_id: int) -> SuppressionSum
     suppressed_count = 0
     for record in records:
         record_values = _record_values(record)
+        matched_versions: dict[str, list[int]] = {}
         list_reasons = find_suppression_reasons(
             db,
             record_values,
             partner_id=partner_id,
             reference_version_ids=run.reference_version_ids or {},
+            product_code=run.product_code or campaign.product_code,
+            matched_reference_versions=matched_versions,
         )
         configured_reasons = find_configured_exclusions(
             db,
             record_values,
             ruleset_version_id=run.ruleset_version_id,
-            product_code=campaign.product_code,
+            product_code=run.product_code or campaign.product_code,
             as_of=run.received_date,
         )
         state = str(record_values.get("state") or "").strip().upper()
@@ -187,7 +208,7 @@ def suppress_run(db: Session, *, run_id: str, partner_id: int) -> SuppressionSum
             reason_code=reasons[0] if reasons else None,
             reason_codes_json=reasons,
             before_snapshot_json={"status": "PASSED"},
-            after_snapshot_json={"status": lineage_status, "suppression_reasons": reasons},
+            after_snapshot_json={"status": lineage_status, "suppression_reasons": reasons, "matched_reference_version_ids": matched_versions},
             suppression_rule_id=rule_ids[0] if rule_ids else None,
         ))
 

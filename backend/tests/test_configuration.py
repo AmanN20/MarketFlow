@@ -1,9 +1,11 @@
 from fastapi.testclient import TestClient
 
 from app.main import app
-from app.db.models import ReferenceVersion
+from app.db.models import Policyholder, ReferenceVersion, User
 from app.db.session import SessionLocal
+from app.core.security import hash_password
 from app.services.suppression import find_suppression_reasons
+from app.services.reference_scope import pinned_reference_versions
 
 
 def _login(client: TestClient) -> dict:
@@ -166,9 +168,46 @@ def test_data_ops_ruleset_publish_requires_admin_checker() -> None:
         assert decided.json()["ruleset"]["status"] == "PUBLISHED"
 
 
+def test_submitted_ruleset_cannot_change_during_admin_review() -> None:
+    payload = {
+        "validation_rules": {"required_fields": ["first_name"]},
+        "hygiene_rules": {},
+        "match_key_config": {"fields": ["last_name", "zip5"]},
+        "scoring_config": {},
+    }
+    with TestClient(app) as client:
+        ops = _login_as(client, "ops@marketflow.local")
+        ops_headers = {"Authorization": f"Bearer {ops['access_token']}"}
+        admin_headers = {"Authorization": f"Bearer {_login(client)['access_token']}"}
+        created = client.post("/api/v1/rulesets", headers=ops_headers, json=payload)
+        assert created.status_code == 201, created.text
+        ruleset_id = created.json()["id"]
+
+        other_maker_edit = client.put(f"/api/v1/rulesets/{ruleset_id}", headers=admin_headers, json=payload)
+        assert other_maker_edit.status_code == 403
+        submitted = client.post(f"/api/v1/rulesets/{ruleset_id}/publish", headers=ops_headers)
+        assert submitted.status_code == 202, submitted.text
+        pending_edit = client.put(f"/api/v1/rulesets/{ruleset_id}", headers=ops_headers, json={**payload, "validation_rules": {"required_fields": ["zip"]}})
+        assert pending_edit.status_code == 409
+        other_maker_publish = client.post(f"/api/v1/rulesets/{ruleset_id}/publish", headers=admin_headers)
+        assert other_maker_publish.status_code == 403
+        own_requests = client.get("/api/v1/ruleset-requests", headers=ops_headers)
+        assert own_requests.status_code == 200
+        assert any(item["id"] == submitted.json()["approval_request_id"] for item in own_requests.json())
+
+        decided = client.post(
+            f"/api/v1/ruleset-requests/{submitted.json()['approval_request_id']}/decide",
+            headers=admin_headers,
+            json={"decision": "REJECT", "comment": "Please adjust the required fields."},
+        )
+        assert decided.status_code == 200, decided.text
+        revised = client.put(f"/api/v1/rulesets/{ruleset_id}", headers=ops_headers, json=payload)
+        assert revised.status_code == 200, revised.text
+
+
 def test_named_exclusion_dataset_is_persisted_and_used_by_suppression_lookup() -> None:
     with TestClient(app) as client:
-        login = _login(client)
+        login = _login_as(client, "ops@marketflow.local")
         headers = {"Authorization": f"Bearer {login['access_token']}"}
         response = client.post(
             "/api/v1/reference-data/DECEASED/upload",
@@ -184,8 +223,14 @@ def test_named_exclusion_dataset_is_persisted_and_used_by_suppression_lookup() -
         assert response.status_code == 201, response.text
         item = response.json()
         assert item["status"] == "VALIDATED"
-        published = client.post(f"/api/v1/reference-data/{item['id']}/publish", headers=headers)
-        assert published.status_code == 200, published.text
+        assert item["approval_status"] == "PENDING"
+        admin_headers = {"Authorization": f"Bearer {_login(client)['access_token']}"}
+        approved = client.post(
+            f"/api/v1/suppression-requests/{item['approval_request_id']}/decide",
+            headers=admin_headers,
+            json={"decision": "APPROVE", "comment": "Validated test source."},
+        )
+        assert approved.status_code == 200, approved.text
 
         db = SessionLocal()
         try:
@@ -224,6 +269,12 @@ def test_data_ops_suppression_upload_requires_admin_approval() -> None:
         requests = client.get("/api/v1/suppression-requests", headers=admin_headers)
         assert requests.status_code == 200, requests.text
         request = next(item for item in requests.json() if item["id"] == response.json()["approval_request_id"])
+        assert request["maker_role"] == "DATA_OPS"
+        assert client.post(
+            f"/api/v1/suppression-requests/{request['id']}/decide",
+            headers=ops_headers,
+            json={"decision": "APPROVE", "comment": "Self approval must fail."},
+        ).status_code == 403
         decided = client.post(
             f"/api/v1/suppression-requests/{request['id']}/decide",
             headers=admin_headers,
@@ -237,6 +288,129 @@ def test_data_ops_suppression_upload_requires_admin_approval() -> None:
             active = db.query(ReferenceVersion).filter_by(id=item["id"]).first()
             assert active.status == "PUBLISHED"
             assert active.is_active is True
+        finally:
+            db.close()
+
+
+def test_database_source_creates_named_list_for_approval_and_run_selection() -> None:
+    with TestClient(app) as client:
+        ops_headers = {"Authorization": f"Bearer {_login_as(client, 'ops@marketflow.local')['access_token']}"}
+        admin_headers = {"Authorization": f"Bearer {_login(client)['access_token']}"}
+        partners = client.get("/api/v1/partners", headers=admin_headers).json()
+        product = next(campaign["product_code"] for partner in partners for campaign in partner["campaigns"])
+        sources = client.get("/api/v1/reference-data", headers=admin_headers).json()
+        source = next(item for item in sources if item["ref_type"] == "POLICYHOLDERS" and item["status"] == "PUBLISHED" and item["product_code"] is None)
+        response = client.post(
+            "/api/v1/suppression-lists/from-database",
+            headers=ops_headers,
+            json={"source_reference_version_id": source["id"], "dataset_name": "Axis database exclusions", "product_code": product},
+        )
+        assert response.status_code == 201, response.text
+        item = response.json()
+        assert item["status"] == "VALIDATED" and item["approval_status"] == "PENDING"
+        assert item["dataset_name"] == "AXIS DATABASE EXCLUSIONS"
+        assert item["storage_uri"] == f"database://suppression-source/{source['id']}"
+        assert item["record_count"] == source["record_count"]
+        assert client.post(f"/api/v1/reference-data/{item['id']}/publish", headers=admin_headers).status_code == 409
+
+        db = SessionLocal()
+        try:
+            source_keys = {row.match_key for row in db.query(Policyholder).filter_by(reference_version_id=source["id"]).all()}
+            copied = db.query(Policyholder).filter_by(reference_version_id=item["id"]).all()
+            assert {row.match_key for row in copied} == source_keys
+            assert all(not row.is_active for row in copied)
+            assert item["id"] not in pinned_reference_versions(db, product).values()
+        finally:
+            db.close()
+
+        approved = client.post(
+            f"/api/v1/suppression-requests/{item['approval_request_id']}/decide",
+            headers=admin_headers,
+            json={"decision": "APPROVE", "comment": "Verified database source and product scope."},
+        )
+        assert approved.status_code == 200, approved.text
+        db = SessionLocal()
+        try:
+            assert item["id"] in pinned_reference_versions(db, product).values()
+            assert item["id"] not in pinned_reference_versions(db, "OTHER_PRODUCT").values()
+            assert all(row.is_active for row in db.query(Policyholder).filter_by(reference_version_id=item["id"]).all())
+        finally:
+            db.close()
+
+
+def test_admin_suppression_submission_is_reviewed_by_operations() -> None:
+    with TestClient(app) as client:
+        admin_headers = {"Authorization": f"Bearer {_login(client)['access_token']}"}
+        ops_login = _login_as(client, "ops@marketflow.local")
+        ops_headers = {"Authorization": f"Bearer {ops_login['access_token']}"}
+        source = next(item for item in client.get("/api/v1/reference-data", headers=admin_headers).json() if item["ref_type"] == "DO_NOT_MAIL" and item["status"] == "PUBLISHED" and item["product_code"] is None)
+        submitted = client.post(
+            "/api/v1/suppression-lists/from-database",
+            headers=admin_headers,
+            json={"source_reference_version_id": source["id"], "dataset_name": "Operations review example"},
+        )
+        assert submitted.status_code == 201, submitted.text
+        item = submitted.json()
+        request_id = item["approval_request_id"]
+        assert item["status"] == "VALIDATED"
+
+        db = SessionLocal()
+        try:
+            partner_id = client.get("/api/v1/partners", headers=admin_headers).json()[0]["id"]
+            scoped_ops = User(email="scoped-reviewer@example.test", full_name="Scoped Reviewer", password_hash=hash_password("MarketFlow!2026"), role="DATA_OPS", partner_id=partner_id)
+            second_admin = User(email="second-admin@example.test", full_name="Second Admin", password_hash=hash_password("MarketFlow!2026"), role="ADMIN")
+            db.add_all([scoped_ops, second_admin])
+            db.commit()
+        finally:
+            db.close()
+        scoped_headers = {"Authorization": f"Bearer {_login_as(client, 'scoped-reviewer@example.test')['access_token']}"}
+        second_admin_headers = {"Authorization": f"Bearer {_login_as(client, 'second-admin@example.test')['access_token']}"}
+        assert request_id not in {request["id"] for request in client.get("/api/v1/suppression-requests", headers=scoped_headers).json()}
+
+        ops_requests = client.get("/api/v1/suppression-requests", headers=ops_headers)
+        assert ops_requests.status_code == 200, ops_requests.text
+        review = next(request for request in ops_requests.json() if request["id"] == request_id)
+        assert review["maker_role"] == "ADMIN" and review["status"] == "PENDING"
+        assert client.post(f"/api/v1/suppression-requests/{request_id}/decide", headers=admin_headers, json={"decision": "APPROVE", "comment": "Self approval"}).status_code == 403
+        assert client.post(f"/api/v1/suppression-requests/{request_id}/decide", headers=second_admin_headers, json={"decision": "APPROVE", "comment": "Same role"}).status_code == 403
+        assert client.post(f"/api/v1/suppression-requests/{request_id}/decide", headers=scoped_headers, json={"decision": "APPROVE", "comment": "Wrong scope"}).status_code == 403
+        approved = client.post(f"/api/v1/suppression-requests/{request_id}/decide", headers=ops_headers, json={"decision": "APPROVE", "comment": "Database rows and global scope verified."})
+        assert approved.status_code == 200, approved.text
+        assert approved.json()["status"] == "APPROVED"
+        db = SessionLocal()
+        try:
+            published = db.query(ReferenceVersion).filter_by(id=item["id"]).one()
+            assert published.status == "PUBLISHED" and published.is_active
+            assert published.published_by == db.query(User).filter_by(email="ops@marketflow.local").one().id
+            assert item["id"] in pinned_reference_versions(db, "ANY_PRODUCT").values()
+        finally:
+            db.close()
+
+
+def test_operations_can_reject_admin_suppression_submission() -> None:
+    with TestClient(app) as client:
+        admin_headers = {"Authorization": f"Bearer {_login(client)['access_token']}"}
+        ops_headers = {"Authorization": f"Bearer {_login_as(client, 'ops@marketflow.local')['access_token']}"}
+        source = next(item for item in client.get("/api/v1/reference-data", headers=admin_headers).json() if item["ref_type"] == "DECEASED" and item["status"] == "PUBLISHED" and item["product_code"] is None)
+        submitted = client.post(
+            "/api/v1/suppression-lists/from-database",
+            headers=admin_headers,
+            json={"source_reference_version_id": source["id"], "dataset_name": "Review rejection example"},
+        )
+        assert submitted.status_code == 201, submitted.text
+        item = submitted.json()
+        rejected = client.post(
+            f"/api/v1/suppression-requests/{item['approval_request_id']}/decide",
+            headers=ops_headers,
+            json={"decision": "REJECT", "comment": "Needs a different source list."},
+        )
+        assert rejected.status_code == 200, rejected.text
+        assert rejected.json()["status"] == "REJECTED"
+        db = SessionLocal()
+        try:
+            version = db.query(ReferenceVersion).filter_by(id=item["id"]).one()
+            assert version.status == "RETIRED" and not version.is_active
+            assert item["id"] not in pinned_reference_versions(db, "ANY_PRODUCT").values()
         finally:
             db.close()
 

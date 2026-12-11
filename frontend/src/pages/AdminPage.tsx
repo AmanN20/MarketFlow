@@ -9,6 +9,7 @@ import RulesSandboxPanel from "../components/RulesSandboxPanel";
 import LayoutApprovalPanel from "../components/LayoutApprovalPanel";
 import AdminLayoutManagementPanel from "../components/AdminLayoutManagementPanel";
 import SuppressionApprovalPanel from "../components/SuppressionApprovalPanel";
+import SuppressionManagementPanel from "../components/SuppressionManagementPanel";
 import SuppressionRulesPanel from "../components/SuppressionRulesPanel";
 import RunApprovalPanel from "../components/RunApprovalPanel";
 import RunMetricsPanel from "../components/RunMetricsPanel";
@@ -27,6 +28,13 @@ interface PartnerSummary {
 export default function AdminPage() {
   const [partners, setPartners] = useState<PartnerSummary[]>([]);
   const [tab, setTab] = useState<"users" | "partners" | "configuration" | "audit" | "sandbox" | "lineage" | "layout-management" | "layout-approvals" | "suppression-approvals" | "ruleset-approvals" | "run-approvals" | "run-monitoring">("users");
+  const [newRunId, setNewRunId] = useState("");
+
+  function showNewRun(runId: string) {
+    setNewRunId(runId);
+    setTab("run-monitoring");
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
 
   function refreshPartners() {
     const token = sessionStorage.getItem("mf_token");
@@ -121,15 +129,15 @@ export default function AdminPage() {
           ) : tab === "layout-approvals" ? (
             <LayoutApprovalPanel />
           ) : tab === "layout-management" ? (
-            <AdminLayoutManagementPanel />
+            <AdminLayoutManagementPanel onRunCreated={showNewRun} />
           ) : tab === "suppression-approvals" ? (
-            <SuppressionApprovalPanel />
+            <div style={{ display: "grid", gap: 20 }}><SuppressionManagementPanel currentUserId={user.id} currentRole="ADMIN" /><SuppressionApprovalPanel currentUserId={user.id} currentRole="ADMIN" /></div>
           ) : tab === "ruleset-approvals" ? (
             <RulesetApprovalPanel />
           ) : tab === "run-approvals" ? (
             <RunApprovalPanel />
           ) : (
-            <RunMetricsPanel />
+            <RunMetricsPanel initialRunId={newRunId} />
           )}
         </div>
       )}

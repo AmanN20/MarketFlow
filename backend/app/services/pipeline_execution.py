@@ -133,8 +133,9 @@ def _load_input(run: Run, layout: PartnerLayout) -> list[dict]:
             else pl.DataFrame()
         )
     mapping = layout.column_map_json if layout else {}
+    source_names = {column.casefold(): column for column in frame.columns}
     return [
-        {standard: row.get(source) for source, standard in mapping.items()}
+        {standard: row.get(source_names.get(source.casefold(), source)) for source, standard in mapping.items()}
         for row in frame.to_dicts()
     ]
 
@@ -392,13 +393,13 @@ def execute_pipeline(run_id: str) -> dict:
             db.query(RulesetVersion).filter(RulesetVersion.id == run.ruleset_version_id).first()
         )
         campaign = db.query(Campaign).filter(Campaign.id == run.campaign_id).first()
-        layout = (
+        layout = db.query(PartnerLayout).filter(PartnerLayout.id == run.layout_version_id).first() if run.layout_version_id else (
             db.query(PartnerLayout)
             .filter(PartnerLayout.partner_id == run.partner_id, PartnerLayout.is_active.is_(True))
             .order_by(PartnerLayout.version.desc())
             .first()
         )
-        if not ruleset or not campaign:
+        if not ruleset or not campaign or not layout:
             raise ValueError("Run configuration is unavailable")
         run.status = "RUNNING"
         run.started_at = run.started_at or datetime.now(timezone.utc)

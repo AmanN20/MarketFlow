@@ -38,7 +38,7 @@ export default function ConfigurationManagementPanel(_: Props) {
   const [message, setMessage] = useState("");
   const token = () => sessionStorage.getItem("mf_token") || "";
   const headers = () => ({ Authorization: `Bearer ${token()}` });
-  const displayReferences = references.filter((item) => item.ref_type !== "SUPPRESSION");
+  const displayReferences = references.filter((item) => item.ref_type !== "SUPPRESSION" && item.ref_type !== "INACTIVE_BANK_CUSTOMERS");
 
   async function refresh() {
     const [referenceResponse, rulesetResponse] = await Promise.all([fetch("/api/v1/reference-data", { headers: headers() }), fetch("/api/v1/rulesets", { headers: headers() })]);
@@ -119,7 +119,6 @@ const REFERENCE_TYPES: { type: ReferenceType; label: string; description: string
   { type: "NCOA", label: "NCOA reference data", description: "Mover and new-address simulation data." },
   { type: "POLICYHOLDERS", label: "Policyholders", description: "People who already hold policies and should not receive acquisition mail." },
   { type: "DECEASED", label: "Deceased records", description: "Records used to remove deceased people from mailing." },
-  { type: "INACTIVE_BANK_CUSTOMERS", label: "Inactive bank customers", description: "Inactive customer records unlikely to respond." },
   { type: "DO_NOT_MAIL", label: "Do-not-mail records", description: "People who opted out of postal contact." },
   { type: "PRIOR_RESPONDERS", label: "Prior responders", description: "People who already responded to an earlier campaign." },
 ];

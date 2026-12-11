@@ -46,6 +46,8 @@ docker compose ps
 
 The Compose stack contains six services: PostgreSQL, Redis, FastAPI, a Celery worker, the Celery scheduler, and the React development server. The API accepts uploads and queues work; the worker executes the pipeline; the scheduler scans landing folders, monitors slow runs, and runs the daily retention job.
 
+In local development, FastAPI reloads source changes automatically, but the Celery worker and scheduler do not. After changing backend pipeline or intake code, wait for active jobs to finish and run `docker compose restart worker scheduler` before uploading another file. This ensures the API and background processes use the same code.
+
 Verify the API after startup:
 
 ```powershell

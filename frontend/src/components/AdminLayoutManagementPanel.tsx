@@ -6,7 +6,7 @@ type Partner = { id: number; code: string; name: string; layout?: { version: num
 type Layout = { id: number; partner_id: number; partner_code: string; partner_name: string; version: number; file_format: string; column_map: Record<string, string> };
 type LayoutPreview = { partner_id: number | null; file_name: string; file_format: string; row_count: number; suggested_mapping: Record<string, string>; unmapped_columns: string[] };
 
-export default function AdminLayoutManagementPanel() {
+export default function AdminLayoutManagementPanel({ onRunCreated }: { onRunCreated?: (runId: string) => void }) {
   const [partners, setPartners] = useState<Partner[]>([]);
   const [layouts, setLayouts] = useState<Layout[]>([]);
   const [partnerId, setPartnerId] = useState("");
@@ -86,8 +86,8 @@ export default function AdminLayoutManagementPanel() {
   const selectedPartner = partners.find((partner) => String(partner.id) === partnerId);
 
   return <div style={{ display: "grid", gap: 16 }}>
-    <PartnerFileUploadPanel />
-    <section style={panelStyle}>
+    <PartnerFileUploadPanel allowSuppressionSelection onRunCreated={onRunCreated} />
+    <section id="layout-management" style={panelStyle}>
       <div style={sectionHeader}>
         <div><h2 style={h2Style}>Layout Management</h2><p style={descriptionStyle}>Create or reuse a partner file layout. Admin changes are activated immediately; Data Operations submissions still follow Admin approval.</p></div>
         <button type="button" onClick={() => void refresh()} style={iconButtonStyle} title="Refresh layouts"><RefreshCw size={16} /></button>

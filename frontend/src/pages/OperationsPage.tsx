@@ -1,15 +1,24 @@
 import { useState } from "react";
-import { Bell, ClipboardCheck, ClipboardList, FileCog, LayoutDashboard, Upload } from "lucide-react";
+import { Bell, ClipboardCheck, ClipboardList, FileCog, LayoutDashboard, ScrollText, Upload } from "lucide-react";
 import RoleLayout from "../components/RoleLayout";
 import PartnerFileUploadPanel from "../components/PartnerFileUploadPanel";
 import PartnerLayoutPanel from "../components/PartnerLayoutPanel";
 import SuppressionManagementPanel from "../components/SuppressionManagementPanel";
+import SuppressionApprovalPanel from "../components/SuppressionApprovalPanel";
 import RunMetricsPanel from "../components/RunMetricsPanel";
 import NotificationHistoryPanel from "../components/NotificationHistoryPanel";
 import RunApprovalRequestsPanel from "../components/RunApprovalRequestsPanel";
+import OperationsRulesetPanel from "../components/OperationsRulesetPanel";
 
 export default function OperationsPage() {
-  const [tab, setTab] = useState<"overview" | "intake" | "configuration" | "monitoring" | "run-requests" | "notifications">("overview");
+  const [tab, setTab] = useState<"overview" | "intake" | "configuration" | "suppression-reviews" | "rulesets" | "monitoring" | "run-requests" | "notifications">("overview");
+  const [newRunId, setNewRunId] = useState("");
+
+  function showNewRun(runId: string) {
+    setNewRunId(runId);
+    setTab("monitoring");
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
 
   return (
     <RoleLayout
@@ -43,7 +52,7 @@ export default function OperationsPage() {
               Operations Console
             </h2>
             <p style={{ margin: 0, fontSize: 13.5, color: "#475569", lineHeight: 1.6 }}>
-              Authorized for file uploads, applying partner layouts, submitting new layouts and suppression lists for Admin approval,
+              Authorized for file uploads, applying partner layouts, submitting suppression lists for Admin approval, reviewing Admin suppression submissions,
               monitoring/retrying failed runs, and downloading final mail &amp; reject files.
             </p>
           </section>}
@@ -52,15 +61,19 @@ export default function OperationsPage() {
             <TabButton active={tab === "overview"} onClick={() => setTab("overview")}><LayoutDashboard size={15} /> Overview</TabButton>
             <TabButton active={tab === "intake"} onClick={() => setTab("intake")}><Upload size={15} /> File Intake</TabButton>
             <TabButton active={tab === "configuration"} onClick={() => setTab("configuration")}><FileCog size={15} /> Layouts &amp; Suppression</TabButton>
+            <TabButton active={tab === "suppression-reviews"} onClick={() => setTab("suppression-reviews")}><ClipboardCheck size={15} /> Suppression Reviews</TabButton>
+            <TabButton active={tab === "rulesets"} onClick={() => setTab("rulesets")}><ScrollText size={15} /> Business Rules</TabButton>
             <TabButton active={tab === "monitoring"} onClick={() => setTab("monitoring")}><ClipboardList size={15} /> Run Monitoring</TabButton>
             <TabButton active={tab === "run-requests"} onClick={() => setTab("run-requests")}><ClipboardCheck size={15} /> Run Approval Requests</TabButton>
             <TabButton active={tab === "notifications"} onClick={() => setTab("notifications")}><Bell size={15} /> Notifications</TabButton>
           </div>
 
           {tab === "overview" && <div style={overviewHintStyle}>Choose a section above to work with file intake, configuration, run monitoring, or notifications.</div>}
-          {tab === "intake" && <PartnerFileUploadPanel />}
-          {tab === "configuration" && <div style={{ display: "grid", gap: 20 }}><PartnerLayoutPanel /><SuppressionManagementPanel /></div>}
-          {tab === "monitoring" && <RunMetricsPanel />}
+          {tab === "intake" && <PartnerFileUploadPanel allowSuppressionSelection onRunCreated={showNewRun} />}
+          {tab === "configuration" && <div style={{ display: "grid", gap: 20 }}><PartnerLayoutPanel /><SuppressionManagementPanel currentUserId={user.id} currentRole="DATA_OPS" /></div>}
+          {tab === "suppression-reviews" && <SuppressionApprovalPanel currentUserId={user.id} currentRole="DATA_OPS" />}
+          {tab === "rulesets" && <OperationsRulesetPanel userId={user.id} />}
+          {tab === "monitoring" && <RunMetricsPanel initialRunId={newRunId} />}
           {tab === "run-requests" && <RunApprovalRequestsPanel currentUserId={user.id} />}
           {tab === "notifications" && <NotificationHistoryPanel />}
         </div>

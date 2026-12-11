@@ -1,25 +1,40 @@
 import { useEffect, useState } from "react";
 import { Download, RefreshCw } from "lucide-react";
 
-interface Run { run_id: string; partner_id: number; partner_name: string | null; partner_code: string | null; campaign_id: number; campaign_name: string | null; raw_file_name: string; received_date: string; status: string; current_step: string; created_at: string | null; }
+interface Run { run_id: string; run_number: number; partner_id: number; partner_name: string | null; partner_code: string | null; campaign_id: number; campaign_name: string | null; product_code: string | null; raw_file_name: string; received_date: string; status: string; current_step: string; created_at: string | null; }
 interface Metric { step_name: string; metric_name: string; in_count: number; passed_count: number; changed_count: number; rejected_count: number; tolerance_status: string; rate_pct: number; stop_threshold_pct: number | null; reason_breakdown: Record<string, number>; }
 interface RecordResult { record_id: string; input_row: number; status: string; final_step: string; reason_code: string | null; reason_codes: string[]; reason_details?: string[]; values: Record<string, string | null>; }
 interface RunReport { status: string; raw_in: number; final_mail_count: number; reject_count: number; pending_count: number; output_ready: boolean; reconciliation: { expected_reject_count: number | null; reconciled: boolean | null }; rejects_by_step_and_reason: Record<string, Record<string, number>>; }
+interface RunApproval { id: number; run_id: string; status: string; payload: { requested_decision?: string }; comment: string | null; }
 
 const PIPELINE_STAGES = ["INTAKE", "VALIDATION", "HYGIENE", "CASS", "NCOA", "MATCH_KEY", "DEDUPLICATION", "SUPPRESSION", "SELECTION", "OUTPUT"];
 
-export default function RunMetricsPanel() {
+export default function RunMetricsPanel({ initialRunId = "" }: { initialRunId?: string }) {
   const [runs, setRuns] = useState<Run[]>([]);
-  const [selected, setSelected] = useState("");
+  const [selected, setSelected] = useState(initialRunId);
+  const [partnerFilter, setPartnerFilter] = useState("");
+  const [productFilter, setProductFilter] = useState("");
   const [metrics, setMetrics] = useState<Metric[]>([]);
   const [report, setReport] = useState<RunReport | null>(null);
   const [records, setRecords] = useState<RecordResult[]>([]);
   const [reviewComment, setReviewComment] = useState("");
+  const [approvals, setApprovals] = useState<RunApproval[]>([]);
+  const [approvalsLoaded, setApprovalsLoaded] = useState(false);
+  const [submittingDecision, setSubmittingDecision] = useState(false);
   const [error, setError] = useState("");
   const token = () => sessionStorage.getItem("mf_token") || "";
   const headers = () => ({ Authorization: `Bearer ${token()}` });
   const selectedRun = runs.find((run) => run.run_id === selected);
+  const partnerOptions = Array.from(new Map(runs.map((run) => [run.partner_id, { id: run.partner_id, name: run.partner_name || `Partner ${run.partner_id}`, code: run.partner_code }])).values()).sort((a, b) => a.name.localeCompare(b.name));
+  const activePartnerId = partnerFilter || String(selectedRun?.partner_id || runs[0]?.partner_id || "");
+  const partnerRuns = runs.filter((run) => String(run.partner_id) === activePartnerId);
+  const productOptions = Array.from(new Set(partnerRuns.map((run) => run.product_code || "Unspecified product"))).sort();
+  const activeProduct = productFilter || (selectedRun && String(selectedRun.partner_id) === activePartnerId ? selectedRun.product_code || "Unspecified product" : productOptions[0] || "");
+  const visibleRuns = partnerRuns.filter((run) => (run.product_code || "Unspecified product") === activeProduct);
   const stopMetric = metrics.find((metric) => metric.tolerance_status === "STOP");
+  const runApprovals = approvals.filter((approval) => approval.run_id === selected);
+  const pendingApproval = runApprovals.find((approval) => approval.status === "PENDING");
+  const lastDecidedApproval = runApprovals.find((approval) => approval.status !== "PENDING");
   const outputUnavailable = report !== null && ["FAILED", "REJECTED_INTAKE", "REJECTED_BY_USER"].includes(report.status);
 
   async function refreshRuns() {
@@ -41,11 +56,16 @@ export default function RunMetricsPanel() {
     const response = await fetch(`/api/v1/runs/${runId}/report`, { headers: headers() });
     if (response.ok) setReport(await response.json());
   }
+  async function refreshApprovals() {
+    const response = await fetch("/api/v1/runs/approvals", { headers: headers() });
+    if (response.ok) { setApprovals(await response.json()); setApprovalsLoaded(true); }
+    else { setApprovalsLoaded(false); setError("Unable to load run approval status. Refresh before requesting another decision."); }
+  }
   useEffect(() => { void refreshRuns(); }, []);
-  useEffect(() => { void refreshMetrics(selected); void refreshRecords(selected); void refreshReport(selected); }, [selected]);
+  useEffect(() => { void refreshMetrics(selected); void refreshRecords(selected); void refreshReport(selected); if (selected) { setApprovalsLoaded(false); void refreshApprovals(); } }, [selected]);
   useEffect(() => {
     if (!selected || !selectedRun || ["COMPLETED", "FAILED", "REJECTED_INTAKE", "REJECTED_BY_USER"].includes(selectedRun.status)) return;
-    const timer = window.setInterval(() => { void refreshRuns(); void refreshMetrics(selected); void refreshRecords(selected); void refreshReport(selected); }, 3000);
+    const timer = window.setInterval(() => { void refreshRuns(); void refreshMetrics(selected); void refreshRecords(selected); void refreshReport(selected); if (selectedRun.status === "NEEDS_REVIEW") void refreshApprovals(); }, 3000);
     return () => window.clearInterval(timer);
   }, [selected, selectedRun?.status, selectedRun?.current_step]);
 
@@ -56,8 +76,18 @@ export default function RunMetricsPanel() {
   }
   async function submitDecision(decision: "APPROVE" | "REJECT") {
     if (!selected || !reviewComment.trim()) { setError("A decision comment is required."); return; }
-    const response = await fetch(`/api/v1/runs/${selected}/decision`, { method: "POST", headers: { ...headers(), "Content-Type": "application/json" }, body: JSON.stringify({ decision, comment: reviewComment.trim() }) });
-    if (!response.ok) setError(await response.text()); else { setError(""); setReviewComment(""); await refreshRuns(); }
+    if (!approvalsLoaded || pendingApproval || submittingDecision) return;
+    setSubmittingDecision(true);
+    try {
+      const response = await fetch(`/api/v1/runs/${selected}/decision`, { method: "POST", headers: { ...headers(), "Content-Type": "application/json" }, body: JSON.stringify({ decision, comment: reviewComment.trim() }) });
+      if (!response.ok) { const body = await response.json().catch(() => null); throw new Error(body?.detail || "Unable to submit decision request."); }
+      const request = await response.json();
+      setApprovals((current) => [{ id: request.approval_id, run_id: selected, status: "PENDING", payload: { requested_decision: decision }, comment: null }, ...current]);
+      setError(""); setReviewComment("");
+      await refreshRuns();
+      await refreshApprovals();
+    } catch (cause) { setError(cause instanceof Error ? cause.message : "Unable to submit decision request."); }
+    finally { setSubmittingDecision(false); }
   }
   async function downloadOutput(kind: "mail" | "rejects") {
     if (!selected) return;
@@ -74,11 +104,17 @@ export default function RunMetricsPanel() {
 
   return <section style={panelStyle}>
     <div style={headerStyle}><div><h2 style={headingStyle}>Pipeline Run Metrics</h2><p style={descriptionStyle}>Review pipeline progress, station counts, and record-level outcomes.</p></div><button type="button" onClick={() => void refreshRuns()} style={iconButton}><RefreshCw size={15} /></button></div>
-    <label style={labelStyle}>Pipeline run<select value={selected} onChange={(event) => setSelected(event.target.value)} style={inputStyle}><option value="">Select a run</option>{runs.map((run) => <option key={run.run_id} value={run.run_id}>{run.raw_file_name} · {run.partner_name || `Partner ${run.partner_id}`} ({run.partner_code || run.partner_id}) · {run.campaign_name || `Campaign ${run.campaign_id}`} · received {run.received_date} · {run.status} · {run.run_id.slice(0, 8)}</option>)}</select></label>
+    <div style={runFiltersStyle}>
+      <label style={labelStyle}>Partner<select value={activePartnerId} onChange={(event) => { setPartnerFilter(event.target.value); setProductFilter(""); setSelected(""); }} style={inputStyle}>{partnerOptions.map((partner) => <option key={partner.id} value={partner.id}>{partner.name} ({partner.code || partner.id})</option>)}</select></label>
+      <label style={labelStyle}>Product<select value={activeProduct} onChange={(event) => { setProductFilter(event.target.value); setSelected(""); }} style={inputStyle}>{productOptions.map((product) => <option key={product} value={product}>{product}</option>)}</select></label>
+      <label style={labelStyle}>Run<select value={visibleRuns.some((run) => run.run_id === selected) ? selected : ""} onChange={(event) => setSelected(event.target.value)} style={inputStyle}><option value="">Select a run</option>{visibleRuns.map((run) => <option key={run.run_id} value={run.run_id}>#{String(run.run_number).padStart(4, "0")} · {run.status} · {run.raw_file_name}</option>)}</select></label>
+    </div>
+    {selectedRun && <div style={runIdentityStyle}>Run #{String(selectedRun.run_number).padStart(4, "0")} · {selectedRun.campaign_name || `Campaign ${selectedRun.campaign_id}`} · created {selectedRun.created_at ? new Date(selectedRun.created_at).toLocaleString() : selectedRun.received_date} · ID <code>{selectedRun.run_id}</code></div>}
     {selectedRun && <PipelineWaterfall run={selectedRun} />}
     {error && <div style={errorStyle}>{error}</div>}
     {selected && <>
-      {selectedRun?.status === "NEEDS_REVIEW" && <div style={reviewBox}><strong>Stop threshold breached</strong><p style={descriptionStyle}>{stopMetric && stopMetric.stop_threshold_pct !== null ? `${stopMetric.step_name} ${stopMetric.metric_name.replace("_", " ")}: ${stopMetric.rejected_count} of ${stopMetric.in_count} (${stopMetric.rate_pct}%) exceeded the ${stopMetric.stop_threshold_pct}% stop limit. ` : ""}Submit a continuation or rejection request. A different Admin or Operations user must approve the decision.</p><textarea value={reviewComment} onChange={(event) => setReviewComment(event.target.value)} placeholder="Explain the review decision" style={textareaStyle} /><div style={{ display: "flex", gap: 8, marginTop: 8 }}><button type="button" onClick={() => void submitDecision("APPROVE")} style={primaryButton}>Request continuation</button><button type="button" onClick={() => void submitDecision("REJECT")} style={rejectButton}>Request rejection</button></div></div>}
+      {selectedRun?.status === "NEEDS_REVIEW" && <div style={reviewBox}><strong>Stop threshold breached</strong><p style={descriptionStyle}>{stopMetric && stopMetric.stop_threshold_pct !== null ? `${stopMetric.step_name} ${stopMetric.metric_name.replace("_", " ")}: ${stopMetric.rejected_count} of ${stopMetric.in_count} (${stopMetric.rate_pct}%) exceeded the ${stopMetric.stop_threshold_pct}% stop limit. ` : ""}A different Admin or Operations user must approve the decision.</p>{!approvalsLoaded ? <p style={descriptionStyle}>Checking approval status…</p> : pendingApproval ? <p role="status" style={descriptionStyle}>Request #{pendingApproval.id} to {pendingApproval.payload.requested_decision === "APPROVE" ? "continue" : "reject"} this run is awaiting review. Check Run Approvals for the checker decision.</p> : <>{lastDecidedApproval?.status === "REJECTED" && <p role="status" style={descriptionStyle}>Request #{lastDecidedApproval.id} was declined by the checker. {lastDecidedApproval.comment || "You may submit a new request."}</p>}<textarea value={reviewComment} onChange={(event) => setReviewComment(event.target.value)} placeholder="Explain the review decision" style={textareaStyle} /><div style={{ display: "flex", gap: 8, marginTop: 8 }}><button type="button" disabled={submittingDecision} onClick={() => void submitDecision("APPROVE")} style={primaryButton}>Request continuation</button><button type="button" disabled={submittingDecision} onClick={() => void submitDecision("REJECT")} style={rejectButton}>Request rejection</button></div></>}</div>}
+      {selectedRun?.status === "COMPLETED" && stopMetric && <div style={reviewBox}><strong>Completed run exceeded a stop threshold</strong><p style={descriptionStyle}>{stopMetric.step_name} rejected {stopMetric.rejected_count} of {stopMetric.in_count} records ({stopMetric.rate_pct}%), above the {stopMetric.stop_threshold_pct}% stop limit. Check this run's layout and review history before using its output. Re-upload the original file to process it with the corrected gate.</p></div>}
       {report && <div style={reportStyle}><strong>{report.output_ready ? "Run reconciliation" : outputUnavailable ? "Run stopped before output" : "Run progress (output pending)"}</strong><div style={reportGrid}><span>Raw input <b>{report.raw_in}</b></span><span>Rejected so far <b>{report.reject_count}</b></span><span>Awaiting outcome <b>{report.pending_count}</b></span><span>Final mail <b>{report.output_ready ? report.final_mail_count : outputUnavailable ? "Unavailable" : "Pending"}</b></span><span style={{ color: report.reconciliation.reconciled === null ? "#92400E" : report.reconciliation.reconciled ? "#166534" : "#991B1B" }}>{report.reconciliation.reconciled === null ? outputUnavailable ? "Reconciliation unavailable" : "Reconciliation pending" : report.reconciliation.reconciled ? "Reconciled" : "Needs investigation"}</span></div></div>}
       <div style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap", marginTop: 12 }}><button type="button" onClick={() => void evaluate()} style={primaryButton}>Evaluate tolerances</button>{selectedRun?.status === "COMPLETED" && <div style={{ display: "flex", gap: 8 }}><button type="button" onClick={() => void downloadOutput("mail")} style={downloadButton}><Download size={13} /> Final mail file</button><button type="button" onClick={() => void downloadOutput("rejects")} style={downloadButton}><Download size={13} /> Reject file</button></div>}</div>
       <div style={{ overflowX: "auto", marginTop: 14 }}><table style={tableStyle}><thead><tr style={headerRow}><th style={thStyle}>Step</th><th style={thStyle}>In</th><th style={thStyle}>Passed</th><th style={thStyle}>Changed</th><th style={thStyle}>Rejected</th><th style={thStyle}>Tolerance</th><th style={thStyle}>Reasons</th></tr></thead><tbody>{metrics.map((metric) => <MetricRow key={`${metric.step_name}-${metric.metric_name}`} metric={metric} records={records.filter((record) => record.final_step === metric.step_name)} />)}{metrics.length === 0 && <tr><td colSpan={7} style={emptyCell}>No completed step metrics for this run yet.</td></tr>}</tbody></table></div>
@@ -131,8 +167,10 @@ const panelStyle: React.CSSProperties = { background: "#FFFFFF", border: "1px so
 const headerStyle: React.CSSProperties = { display: "flex", justifyContent: "space-between", gap: 12, alignItems: "flex-start" };
 const headingStyle: React.CSSProperties = { margin: 0, fontSize: 16, color: "#0F172A" };
 const descriptionStyle: React.CSSProperties = { margin: "5px 0 14px", color: "#475569", fontSize: 13, lineHeight: 1.45 };
-const labelStyle: React.CSSProperties = { display: "grid", gap: 5, color: "#334155", fontSize: 12, fontWeight: 600 };
-const inputStyle: React.CSSProperties = { padding: "8px 9px", border: "1px solid #CBD5E1", borderRadius: 4, fontSize: 12.5 };
+const labelStyle: React.CSSProperties = { display: "grid", gap: 5, minWidth: 0, color: "#334155", fontSize: 12, fontWeight: 600 };
+const runFiltersStyle: React.CSSProperties = { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 12, marginTop: 14 };
+const runIdentityStyle: React.CSSProperties = { marginTop: 10, color: "#475569", fontSize: 12, overflowWrap: "anywhere" };
+const inputStyle: React.CSSProperties = { width: "100%", minWidth: 0, boxSizing: "border-box", padding: "8px 9px", border: "1px solid #CBD5E1", borderRadius: 4, fontSize: 12.5 };
 const iconButton: React.CSSProperties = { display: "inline-flex", padding: 8, border: "1px solid #CBD5E1", borderRadius: 5, background: "#FFFFFF", cursor: "pointer" };
 const primaryButton: React.CSSProperties = { padding: "8px 11px", border: "1px solid #162623", borderRadius: 5, background: "#162623", color: "#F6F4E8", fontSize: 12, fontWeight: 600, cursor: "pointer" };
 const tableStyle: React.CSSProperties = { width: "100%", borderCollapse: "collapse", fontSize: 12.5 };
@@ -168,5 +206,5 @@ const stageDetails: React.CSSProperties = { gridColumn: "1 / -1", width: "min(52
 const recordRow: React.CSSProperties = { display: "grid", gridTemplateColumns: "60px 1fr 2fr", gap: 8, padding: "5px 0", borderBottom: "1px solid #F1F5F9", fontSize: 10.5, color: "#334155" };
 const noRecords: React.CSSProperties = { display: "block", padding: 6, color: "#64748B", fontSize: 10.5 };
 const waterfallCaption: React.CSSProperties = { marginTop: 12, color: "#64748B", fontSize: 11.5 };
-function statusStyle(status: string): React.CSSProperties { const stop = status === "STOP"; const warn = status === "WARN"; return { display: "inline-block", borderRadius: 10, padding: "3px 7px", fontSize: 10.5, fontWeight: 700, color: stop ? "#991B1B" : warn ? "#92400E" : "#166534", background: stop ? "#FEE2E2" : warn ? "#FEF3C7" : "#DCFCE7" }; }
+function statusStyle(status: string): React.CSSProperties { const stop = status === "STOP"; const warn = status === "WARN" || status === "NOT_CONFIGURED"; const neutral = status === "N/A"; return { display: "inline-block", borderRadius: 10, padding: "3px 7px", fontSize: 10.5, fontWeight: 700, color: stop ? "#991B1B" : warn ? "#92400E" : neutral ? "#475569" : "#166534", background: stop ? "#FEE2E2" : warn ? "#FEF3C7" : neutral ? "#E2E8F0" : "#DCFCE7" }; }
 function stageDot(done: boolean, current: boolean, failed: boolean): React.CSSProperties { return { display: "grid", placeItems: "center", width: 24, height: 24, borderRadius: "50%", background: failed ? "#FEE2E2" : done ? "#DCFCE7" : current ? "#FEF3C7" : "#E2E8F0", color: failed ? "#991B1B" : done ? "#166534" : current ? "#92400E" : "#64748B", border: current ? "2px solid #D97706" : "1px solid transparent", fontSize: 10, fontWeight: 700 }; }

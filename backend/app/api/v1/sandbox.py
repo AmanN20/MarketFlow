@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import io
-from collections import Counter
+import hashlib
 from pathlib import PurePath
 
 import polars as pl
@@ -14,10 +14,12 @@ from sqlalchemy.orm import Session
 from app.core.security import enforce_partner_scope, get_accessible_partner_ids, require_roles
 from app.db.models import (
     Campaign,
+    PartnerLayout,
     DeceasedRecord,
     DoNotMailRecord,
     InactiveBankCustomer,
     Policyholder,
+    ProspectRecord,
     PriorResponder,
     ReferenceVersion,
     Run,
@@ -30,6 +32,12 @@ from app.db.models import (
 from app.db.session import get_db
 from app.services.audit import log_audit
 from app.services.storage import storage_client
+from app.services.validation import validate_records
+from app.services.hygiene import standardize_records
+from app.services.cass import process_cass_records
+from app.services.ncoa import process_ncoa_records
+from app.services.match_key import generate_match_key
+from app.services.suppression import find_configured_exclusions, find_suppression_reasons
 
 router = APIRouter(prefix="/api/v1/sandbox", tags=["Rules Sandbox"])
 
@@ -91,9 +99,8 @@ def _scope_run(db: Session, user: User, run_id: str) -> Run:
 
 
 def _read_input(uri: str, filename: str) -> pl.DataFrame:
-    path = storage_client.resolve_local_path(uri)
-    data = path.read_bytes()
-    extension = PurePath(filename or str(path)).suffix.lower()
+    data = storage_client.get_bytes(uri)
+    extension = PurePath(filename or uri).suffix.lower()
     if extension == ".parquet":
         return pl.read_parquet(io.BytesIO(data))
     if extension in {".xlsx", ".xls"}:
@@ -146,30 +153,83 @@ def _historical_exclusion_keys(db: Session, run: Run) -> set[str]:
         return set()
     keys: set[str] = set()
     for model in (Policyholder, DeceasedRecord, InactiveBankCustomer, DoNotMailRecord, PriorResponder):
-        keys.update(row.match_key for row in db.query(model.match_key).filter(model.reference_version_id.in_(reference_ids), model.is_active.is_(True)).all())
+        keys.update(row.match_key for row in db.query(model.match_key).filter(model.reference_version_id.in_(reference_ids)).all())
     return keys
 
 
 def _simulate(db: Session, run: Run, rules: SandboxSimulationRequest, frame: pl.DataFrame) -> dict:
-    validation = rules.validation_rules or {}
-    required = validation.get("required_fields", [])
     rows = frame.to_dicts()
     total = len(rows)
-    valid = 0
-    for row in rows:
-        valid += all(str(_field(row, field)).strip() for field in required) if required else total > 0
-    valid_rows = [row for row in rows if (not required or all(str(_field(row, field)).strip() for field in required))]
+    validation_date = (run.started_at or run.created_at).date()
+    validation = validate_records(rows, rules.validation_rules or {}, today=validation_date)
+    passed = [row for row, result in zip(rows, validation) if result.passed]
+    valid = len(passed)
+    def persisted_view(row: dict) -> dict:
+        return {
+            "first_name": row.get("first_name"),
+            "last_name": row.get("last_name"),
+            "address_1": row.get("address_1"),
+            "city": row.get("city"),
+            "state": row.get("state"),
+            "zip": row.get("zip") or row.get("zip_code"),
+            "dob": row.get("dob"),
+            "last_mailed_date": row.get("last_mailed_date"),
+        }
 
-    match_config = rules.match_key_config or {}
-    match_fields = match_config.get("fields") or ["last_name", "address_1", "zip5"]
-    keys = [_match_key(row, match_fields) for row in valid_rows]
-    duplicate_records = sum(count - 1 for count in Counter(keys).values() if count > 1)
-    unique_rows = [row for index, row in enumerate(valid_rows) if keys[index] and keys[index] not in set(keys[:index])]
-    exclusion_keys = _historical_exclusion_keys(db, run)
-    suppressed_records = sum(1 for row in unique_rows if _match_key(row, ["first_name", "last_name", "address_std", "zip5"]) in exclusion_keys or _match_key(row, ["first_name", "last_name", "address_1", "zip_code"]) in exclusion_keys)
-    clean_count = max(len(unique_rows) - suppressed_records, 0)
+    standardized = [persisted_view(result.standardized_record) for result in standardize_records([persisted_view(row) for row in passed], rules.hygiene_rules or {})]
+
+    def pinned_reference(ref_type: str) -> tuple[int, pl.DataFrame]:
+        version_id = (run.reference_version_ids or {}).get(ref_type)
+        version = db.query(ReferenceVersion).filter(ReferenceVersion.id == version_id).first() if version_id else None
+        if version is None:
+            raise ValueError(f"Historical {ref_type} reference version is unavailable")
+        data = storage_client.get_bytes(version.storage_uri)
+        reference = pl.read_parquet(io.BytesIO(data)) if version.storage_uri.lower().endswith(".parquet") else pl.read_csv(io.BytesIO(data), infer_schema_length=100)
+        return version.id, reference
+
+    cass_id, cass_reference = pinned_reference("CASS")
+    cass_results = process_cass_records(standardized, cass_reference, reference_version_id=cass_id)
+    cass_passed = [persisted_view(result.processed_record) for result in cass_results if result.dpv_status != "NOT_DELIVERABLE"]
+    cass_rejected = len(cass_results) - len(cass_passed)
+    ncoa_id, ncoa_reference = pinned_reference("NCOA")
+    moved = [persisted_view(result.processed_record) for result in process_ncoa_records(cass_passed, ncoa_reference, reference_version_id=ncoa_id)]
+
+    keyed = [(row, generate_match_key(row, rules.match_key_config or {}).match_key) for row in moved]
+    historical_keys = {
+        record.match_key for record in db.query(ProspectRecord).join(Run, ProspectRecord.run_id == Run.id).filter(
+            Run.campaign_id == run.campaign_id,
+            Run.id != run.id,
+            Run.created_at < run.created_at,
+            Run.status == "COMPLETED",
+            ProspectRecord.status == "MAILED",
+            ProspectRecord.match_key.is_not(None),
+        ).all()
+    }
+    survivors: dict[str, tuple[dict, int]] = {}
+    for index, (row, key) in enumerate(keyed):
+        if key in historical_keys:
+            continue
+        completeness = sum(bool(str(row.get(field) or "").strip()) for field in ("first_name", "last_name", "address_1", "city", "state", "zip", "dob"))
+        if key not in survivors or completeness > survivors[key][1]:
+            survivors[key] = (row, completeness)
+    duplicate_records = len(keyed) - len(survivors)
+
     campaign = db.query(Campaign).filter(Campaign.id == run.campaign_id).first()
-    selected = min(clean_count, campaign.max_mail_quantity) if campaign else clean_count
+    if campaign is None:
+        raise ValueError("Historical campaign is unavailable")
+    target_states = {str(state).strip().upper() for state in (run.campaign_target_states_json or campaign.target_states_json or [])}
+    eligible = []
+    for key, (row, _) in survivors.items():
+        reasons = find_suppression_reasons(db, row, partner_id=run.partner_id, reference_version_ids=run.reference_version_ids or {}, product_code=run.product_code or campaign.product_code)
+        reasons += [reason for reason, _ in find_configured_exclusions(db, row, ruleset_version_id=run.ruleset_version_id, product_code=run.product_code or campaign.product_code, as_of=run.received_date)]
+        if target_states and str(row.get("state") or "").strip().upper() not in target_states:
+            reasons.append("SUPP_CAMPAIGN_STATE_OUTSIDE_TARGET")
+        if not reasons:
+            eligible.append((row, key))
+    suppressed_records = len(survivors) - len(eligible)
+    control_pct = max(0.0, min(100.0, float(campaign.control_group_pct or 0)))
+    mailing_candidates = [row for row, key in eligible if not control_pct or int(hashlib.sha256(key.encode("utf-8")).hexdigest()[:8], 16) % 10_000 >= round(control_pct * 100)]
+    selected = min(len(mailing_candidates), campaign.max_mail_quantity)
     return {
         "total_records": total,
         "valid_records": valid,
@@ -177,6 +237,8 @@ def _simulate(db: Session, run: Run, rules: SandboxSimulationRequest, frame: pl.
         "duplicate_records": duplicate_records,
         "suppressed_records": suppressed_records,
         "selected_records": selected,
+        "cass_rejected_records": cass_rejected,
+        "cass_passed_records": len(cass_passed),
         "metrics_available": True,
     }
 
@@ -184,11 +246,13 @@ def _simulate(db: Session, run: Run, rules: SandboxSimulationRequest, frame: pl.
 def _tolerance_results(counts: dict, tolerances: list[SandboxTolerance]) -> list[dict]:
     denominators = {
         "VALIDATION": counts["total_records"],
-        "DEDUPLICATION": counts["valid_records"],
-        "SUPPRESSION": max(counts["valid_records"] - counts["duplicate_records"], 0),
+        "CASS": counts["valid_records"],
+        "DEDUPLICATION": counts["cass_passed_records"],
+        "SUPPRESSION": max(counts["cass_passed_records"] - counts["duplicate_records"], 0),
     }
     rejected = {
         "VALIDATION": counts["rejected_records"],
+        "CASS": counts["cass_rejected_records"],
         "DEDUPLICATION": counts["duplicate_records"],
         "SUPPRESSION": counts["suppressed_records"],
     }
@@ -196,7 +260,7 @@ def _tolerance_results(counts: dict, tolerances: list[SandboxTolerance]) -> list
     for item in tolerances:
         denominator = denominators.get(item.step_name, 0)
         rate = (rejected.get(item.step_name, 0) / denominator * 100) if denominator else 0.0
-        results.append({"step_name": item.step_name, "metric_name": item.metric_name, "observed_pct": round(rate, 4), "warn_threshold_pct": item.warn_threshold_pct, "stop_threshold_pct": item.stop_threshold_pct, "status": "STOP" if rate >= item.stop_threshold_pct else ("WARN" if rate >= item.warn_threshold_pct else "OK")})
+        results.append({"step_name": item.step_name, "metric_name": item.metric_name, "observed_pct": round(rate, 4), "warn_threshold_pct": item.warn_threshold_pct, "stop_threshold_pct": item.stop_threshold_pct, "status": "STOP" if rate > item.stop_threshold_pct else ("WARN" if rate > item.warn_threshold_pct else "OK")})
     return results
 
 
@@ -231,8 +295,11 @@ def get_sandbox_run(run_id: str, user: User = Depends(require_roles("ANALYST", "
         item = db.query(ReferenceVersion).filter(ReferenceVersion.id == value).first()
         if item:
             references.append(item)
-    tolerance_rows = db.query(ToleranceRule).filter(ToleranceRule.ruleset_version_id == run.ruleset_version_id, (ToleranceRule.partner_id == run.partner_id) | (ToleranceRule.partner_id.is_(None))).all()
-    tolerances = [{"step_name": item.step_name, "metric_name": item.metric_name, "warn_threshold_pct": item.warn_threshold_pct, "stop_threshold_pct": item.stop_threshold_pct} for item in tolerance_rows]
+    tolerance_rows = db.query(ToleranceRule).filter(ToleranceRule.ruleset_version_id == run.ruleset_version_id, (ToleranceRule.partner_id == run.partner_id) | (ToleranceRule.partner_id.is_(None))).order_by(ToleranceRule.id).all()
+    applicable = {}
+    for item in sorted(tolerance_rows, key=lambda rule: rule.partner_id is not None):
+        applicable[(item.step_name, item.metric_name)] = item
+    tolerances = [{"step_name": item.step_name, "metric_name": item.metric_name, "warn_threshold_pct": item.warn_threshold_pct, "stop_threshold_pct": item.stop_threshold_pct} for item in applicable.values()]
     original = _original_summary(db, run.id)
     return _result(run, ruleset, references, tolerances, original)
 
@@ -244,9 +311,18 @@ def simulate_sandbox(payload: SandboxSimulationRequest, user: User = Depends(req
         frame = _read_input(run.raw_file_uri, run.raw_file_name)
     except (FileNotFoundError, OSError) as exc:
         raise HTTPException(status_code=400, detail="Historical run has no accessible stored raw input") from exc
+    if run.layout_version_id:
+        layout = db.query(PartnerLayout).filter(PartnerLayout.id == run.layout_version_id).first()
+        if not layout:
+            raise HTTPException(status_code=409, detail="Historical run layout version is unavailable")
+        source_columns = {column.casefold(): column for column in frame.columns}
+        frame = frame.rename({source_columns[source.casefold()]: target for source, target in layout.column_map_json.items() if source.casefold() in source_columns and source_columns[source.casefold()] != target})
     original = _original_summary(db, run.id, frame.height)
-    simulated = _simulate(db, run, payload, frame)
-    tolerance_results = _tolerance_results(simulated, payload.tolerances)
+    try:
+        simulated = _simulate(db, run, payload, frame)
+        tolerance_results = _tolerance_results(simulated, payload.tolerances)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     differences = {metric: simulated[metric] - original[metric] for metric in METRICS}
     draft = {"validation_rules": payload.validation_rules, "hygiene_rules": payload.hygiene_rules, "match_key_config": payload.match_key_config, "scoring_config": payload.scoring_config}
     item = SandboxSimulation(run_id=run.id, created_by=user.id, draft_rules_json=draft, draft_tolerances_json=[row.model_dump() for row in payload.tolerances], original_result_json=original, simulated_result_json=simulated)

@@ -62,10 +62,18 @@ class ToleranceInput(BaseModel):
     warn_threshold_pct: float = Field(ge=0, le=100)
     stop_threshold_pct: float = Field(ge=0, le=100)
 
-    @field_validator("step_name", "metric_name")
+    @field_validator("step_name")
     @classmethod
-    def trim_rule_text(cls, value: str) -> str:
+    def trim_step_name(cls, value: str) -> str:
         value = value.strip().upper()
+        if not value:
+            raise ValueError("Value cannot be blank")
+        return value
+
+    @field_validator("metric_name")
+    @classmethod
+    def trim_metric_name(cls, value: str) -> str:
+        value = value.strip().lower()
         if not value:
             raise ValueError("Value cannot be blank")
         return value

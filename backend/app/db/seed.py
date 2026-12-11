@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import csv
 from pathlib import Path
 
 import polars as pl
@@ -16,10 +17,10 @@ from app.core.logging import logger
 from app.core.security import hash_password
 from app.services.encryption import encrypt_text
 from app.services.storage import storage_client
+from app.services.audit import log_audit
 from app.db.models import (
     Campaign,
     DeceasedRecord,
-    InactiveBankCustomer,
     DoNotMailRecord,
     Policyholder,
     PriorResponder,
@@ -43,8 +44,54 @@ def init_db() -> None:
     db = SessionLocal()
     try:
         seed_backend_reference_data(db)
+        consolidate_global_suppression_sources(db)
     finally:
         db.close()
+
+
+def consolidate_global_suppression_sources(db: Session) -> None:
+    """Create one current global snapshot from legacy active lists, preserving old versions."""
+    for ref_type, model in (("DECEASED", DeceasedRecord), ("DO_NOT_MAIL", DoNotMailRecord)):
+        active = db.query(ReferenceVersion).filter(
+            ReferenceVersion.ref_type == ref_type,
+            ReferenceVersion.status == "PUBLISHED",
+            ReferenceVersion.is_active.is_(True),
+        ).order_by(ReferenceVersion.id).all()
+        if not active or (len(active) == 1 and active[0].product_code is None):
+            continue
+        source_ids = [item.id for item in active]
+        latest = db.query(ReferenceVersion.version_number).filter(ReferenceVersion.ref_type == ref_type).order_by(ReferenceVersion.version_number.desc()).first()
+        version_number = (latest[0] if latest else 0) + 1
+        checksum = hashlib.sha256("|".join(f"{item.id}:{item.checksum_sha256}" for item in active).encode()).hexdigest()
+        snapshot = ReferenceVersion(
+            ref_type=ref_type, product_code=None, dataset_name="GLOBAL", version_number=version_number,
+            storage_uri=f"database://global-suppression/{ref_type.lower()}/v{version_number}",
+            checksum_sha256=checksum, record_count=0, original_file_name="consolidated-global-dataset",
+            status="PUBLISHED", validation_errors_json=[], is_active=True,
+        )
+        db.add(snapshot)
+        db.flush()
+        seen: set[str] = set()
+        last_id = 0
+        while True:
+            rows = db.query(model).filter(model.reference_version_id.in_(source_ids), model.id > last_id).order_by(model.id).limit(1000).all()
+            if not rows:
+                break
+            for row in rows:
+                if row.match_key in seen:
+                    continue
+                seen.add(row.match_key)
+                values = {column.name: getattr(row, column.name) for column in model.__table__.columns if column.name not in {"id", "reference_version_id", "is_active"}}
+                db.add(model(reference_version_id=snapshot.id, is_active=True, **values))
+            last_id = rows[-1].id
+            db.flush()
+        snapshot.record_count = len(seen)
+        for old in active:
+            old.status = "RETIRED"
+            old.is_active = False
+        db.query(model).filter(model.reference_version_id.in_(source_ids)).update({"is_active": False}, synchronize_session=False)
+        log_audit(db, user_id=None, action="GLOBAL_SUPPRESSION_CONSOLIDATED", entity_type="REFERENCE_VERSION", entity_id=snapshot.id, new_value={"ref_type": ref_type, "version": version_number, "source_version_ids": source_ids, "record_count": snapshot.record_count})
+    db.commit()
 
 
 def seed_backend_reference_data(db: Session) -> None:
@@ -63,10 +110,10 @@ def seed_backend_reference_data(db: Session) -> None:
         if db.query(ReferenceVersion).filter(ReferenceVersion.ref_type == ref_type).first() is None:
             db.add(ReferenceVersion(ref_type=ref_type, version_number=1, storage_uri=str(path), checksum_sha256=hashlib.sha256(path.read_bytes()).hexdigest(), record_count=max(0, len(content.splitlines()) - 1), original_file_name=name, status="PUBLISHED", validation_errors_json=[], is_active=True))
     _publish_expanded_cass_reference(db)
+    seed_synthetic_acxiom_data(db)
     exclusion_specs = {
         "POLICYHOLDERS": (Policyholder, {"policy_number": "POL-1001", "partner_customer_id": "POLICY-1001", "first_name": "Alex", "last_name": "Policy", "address_std": "10 POLICY ST", "zip5": "60601"}),
         "DECEASED": (DeceasedRecord, {"first_name": "Jordan", "last_name": "Deceased", "address_std": "20 MEMORIAL ST", "zip5": "43215", "date_of_death": "2025-04-01"}),
-        "INACTIVE_BANK_CUSTOMERS": (InactiveBankCustomer, {"customer_id": "INACTIVE-1001", "first_name": "Taylor", "last_name": "Inactive", "address_std": "30 CLOSED AVE", "zip5": "60602", "customer_status": "INACTIVE", "inactive_date": "2025-05-01"}),
         "DO_NOT_MAIL": (DoNotMailRecord, {"first_name": "Morgan", "last_name": "Optout", "address_std": "40 OPT OUT RD", "zip5": "43215", "requested_date": "2025-06-01"}),
         "PRIOR_RESPONDERS": (PriorResponder, {"first_name": "Casey", "last_name": "Responder", "address_std": "50 RESPONSE LN", "zip5": "60601", "campaign_id": "PRIOR-2025", "response_date": "2025-07-01"}),
     }
@@ -78,6 +125,66 @@ def seed_backend_reference_data(db: Session) -> None:
         db.flush()
         common = {"reference_version_id": version.id, **values, "match_key": "|".join(str(values.get(key) or "").upper().strip() for key in ("first_name", "last_name", "address_std", "zip5")), "is_active": True}
         db.add(model(**common))
+    db.commit()
+
+
+def seed_synthetic_acxiom_data(db: Session) -> None:
+    """Store synthetic source CSVs once, without replacing user uploads.
+
+    The storage client writes encrypted bytes to local storage in development
+    and to S3 in deployment. Matching rows live in PostgreSQL (RDS in AWS).
+    """
+    source_dir = Path(__file__).resolve().parents[2] / "seed_data"
+    sources = {
+        "DECEASED": (DeceasedRecord, source_dir / "acxiom_synthetic_deceased.csv", "date_of_death"),
+        "DO_NOT_MAIL": (DoNotMailRecord, source_dir / "acxiom_synthetic_do_not_mail.csv", "requested_date"),
+    }
+    for ref_type, (model, path, date_field) in sources.items():
+        if db.query(ReferenceVersion.id).filter(ReferenceVersion.ref_type == ref_type, ReferenceVersion.original_file_name == path.name).first():
+            continue
+        latest = db.query(ReferenceVersion).filter(ReferenceVersion.ref_type == ref_type).order_by(ReferenceVersion.version_number.desc()).first()
+        legacy_uri = f"database://{ref_type.lower()}/v1"
+        replace_legacy = bool(latest and latest.version_number == 1 and latest.storage_uri == legacy_uri and latest.original_file_name == f"{ref_type.lower()}-backend-v1")
+        publish_now = latest is None or replace_legacy
+
+        data = path.read_bytes()
+        rows = list(csv.DictReader(io.StringIO(data.decode("utf-8"))))
+        required = {"first_name", "last_name", "address_std", "zip5", date_field}
+        if not rows or any(not required.issubset(row) or any(not str(row.get(field) or "").strip() for field in required) for row in rows):
+            raise ValueError(f"Synthetic {ref_type} source has missing required fields")
+
+        version_number = (latest.version_number + 1) if latest else 1
+        uri = storage_client.put_bytes(f"reference/{ref_type.lower()}/v{version_number}_{path.name}", data)
+        version = ReferenceVersion(
+            ref_type=ref_type,
+            version_number=version_number,
+            storage_uri=uri,
+            checksum_sha256=hashlib.sha256(data).hexdigest(),
+            record_count=len(rows),
+            original_file_name=path.name,
+            status="PUBLISHED" if publish_now else "VALIDATED",
+            validation_errors_json=[],
+            is_active=publish_now,
+        )
+        db.add(version)
+        db.flush()
+        for row in rows:
+            match_key = "|".join(" ".join(str(row[field]).upper().split()) for field in ("first_name", "last_name", "address_std", "zip5"))
+            db.add(model(
+                reference_version_id=version.id,
+                first_name=row["first_name"],
+                last_name=row["last_name"],
+                address_std=row["address_std"],
+                zip5=row["zip5"],
+                match_key=match_key,
+                is_active=publish_now,
+                **{date_field: row[date_field]},
+            ))
+        if replace_legacy:
+            latest.status = "RETIRED"
+            latest.is_active = False
+            db.query(model).filter(model.reference_version_id == latest.id).update({"is_active": False}, synchronize_session=False)
+        log_audit(db, user_id=None, action="SYNTHETIC_REFERENCE_PUBLISHED" if publish_now else "SYNTHETIC_REFERENCE_STAGED", entity_type="REFERENCE_VERSION", entity_id=version.id, new_value={"ref_type": ref_type, "version": version_number, "record_count": len(rows)})
     db.commit()
 
 
@@ -126,6 +233,8 @@ def ensure_configuration_schema() -> None:
             "published_at": "TIMESTAMP WITH TIME ZONE",
         },
         "reference_versions": {
+            "product_code": "VARCHAR(64)",
+            "dataset_name": "VARCHAR(120)",
             "original_file_name": "VARCHAR(255)",
             "status": "VARCHAR(32) DEFAULT 'DRAFT'",
             "validation_errors_json": "JSON DEFAULT '[]'::json",
@@ -134,6 +243,8 @@ def ensure_configuration_schema() -> None:
             "published_at": "TIMESTAMP WITH TIME ZONE",
         },
         "runs": {
+            "layout_version_id": "INTEGER",
+            "product_code": "VARCHAR(64)",
             "reference_version_ids": "JSON DEFAULT '{}'::json",
             "intake_rejection_reason": "TEXT",
             "failure_reason": "TEXT",

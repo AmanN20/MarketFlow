@@ -1,0 +1,63 @@
+"""Select immutable reference versions for a campaign product."""
+
+from collections.abc import Mapping
+
+from sqlalchemy.orm import Session
+
+from app.db.models import ReferenceVersion
+
+
+PRODUCT_SCOPED_TYPES = {"POLICYHOLDERS", "DECEASED", "DO_NOT_MAIL", "PRIOR_RESPONDERS", "INACTIVE_BANK_CUSTOMERS"}
+NEW_RUN_SUPPRESSION_TYPES = {"POLICYHOLDERS", "DECEASED", "DO_NOT_MAIL", "PRIOR_RESPONDERS"}
+GLOBAL_SAFEGUARD_TYPES = {"DECEASED", "DO_NOT_MAIL"}
+OPTIONAL_SUPPRESSION_TYPES = {"POLICYHOLDERS", "PRIOR_RESPONDERS"}
+
+
+def reference_key(ref_type: str, product_code: str | None, dataset_name: str | None = None) -> str:
+    base = f"{ref_type}:{product_code}" if product_code else ref_type
+    if dataset_name:
+        return f"{base}:LIST:{dataset_name}" if product_code else f"{base}:GLOBAL:LIST:{dataset_name}"
+    return base
+
+
+def pinned_keys_for(ref_type: str, product_code: str | None, pinned: Mapping[str, object]) -> list[str]:
+    """Find legacy and named-list keys for a reference type and run product."""
+    keys = [ref_type]
+    if product_code:
+        keys.append(reference_key(ref_type, product_code))
+    global_prefix = f"{ref_type}:GLOBAL:LIST:"
+    product_prefix = f"{ref_type}:{product_code}:LIST:" if product_code else None
+    return keys + [key for key in pinned if key.startswith(global_prefix) or (product_prefix and key.startswith(product_prefix))]
+
+
+def pinned_reference_versions(db: Session, product_code: str) -> dict[str, int]:
+    """Pin global versions plus versions explicitly scoped to this product."""
+    product_code = product_code.strip().upper()
+    versions = db.query(ReferenceVersion).filter(
+        ReferenceVersion.status == "PUBLISHED",
+        ReferenceVersion.is_active.is_(True),
+    ).order_by(ReferenceVersion.version_number).all()
+    return {
+        reference_key(version.ref_type, version.product_code, version.dataset_name): version.id
+        for version in versions
+        if (version.ref_type not in PRODUCT_SCOPED_TYPES or version.ref_type in NEW_RUN_SUPPRESSION_TYPES)
+        and (version.ref_type not in GLOBAL_SAFEGUARD_TYPES or version.product_code is None)
+        and (version.product_code is None or version.product_code == product_code)
+    }
+
+
+def selected_reference_versions(db: Session, product_code: str, selected_suppression_ids: set[int]) -> dict[str, int]:
+    """Pin explicitly chosen lists plus mandatory global safeguards and postal data.
+
+    Callers validate each selected ID before invoking this function. Global
+    deceased and do-not-mail lists remain effective even if not selected.
+    """
+    available = pinned_reference_versions(db, product_code)
+    versions = db.query(ReferenceVersion).filter(ReferenceVersion.id.in_(available.values())).all()
+    mandatory_ids = {
+        version.id for version in versions
+        if version.ref_type not in PRODUCT_SCOPED_TYPES
+        or (version.ref_type in GLOBAL_SAFEGUARD_TYPES and version.product_code is None)
+    }
+    included = mandatory_ids | selected_suppression_ids
+    return {key: version_id for key, version_id in available.items() if version_id in included}

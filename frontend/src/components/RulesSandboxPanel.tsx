@@ -1,4 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
+import RulesetFields from "./RulesetFields";
+
+type RuleSection = Record<string, unknown>;
+type DraftRules = { validation: RuleSection; hygiene: RuleSection; matchKey: RuleSection; scoring: RuleSection };
+type Tolerance = { step_name: string; metric_name: string; warn_threshold_pct: number | ""; stop_threshold_pct: number | "" };
+const toleranceSteps = ["VALIDATION", "CASS", "DEDUPLICATION", "SUPPRESSION"];
 
 type SandboxRun = {
   run_id: string;
@@ -34,16 +40,13 @@ function token() {
   return sessionStorage.getItem("mf_token") || "";
 }
 
-function pretty(value: unknown) {
-  return JSON.stringify(value || {}, null, 2);
-}
-
 export default function RulesSandboxPanel() {
   const [runs, setRuns] = useState<SandboxRun[]>([]);
   const [runId, setRunId] = useState("");
   const [details, setDetails] = useState<any>(null);
-  const [draft, setDraft] = useState({ validation_rules: "{}", hygiene_rules: "{}", match_key_config: "{}", scoring_config: "{}" });
-  const [tolerances, setTolerances] = useState<any[]>([]);
+  const [draft, setDraft] = useState<DraftRules>({ validation: {}, hygiene: {}, matchKey: {}, scoring: {} });
+  const [tolerances, setTolerances] = useState<Tolerance[]>([]);
+  const [newStep, setNewStep] = useState("VALIDATION");
   const [result, setResult] = useState<any>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -60,6 +63,7 @@ export default function RulesSandboxPanel() {
   async function selectRun(value: string) {
     setRunId(value);
     setResult(null);
+    setDetails(null);
     if (!value) return;
     setError("");
     const response = await fetch(`/api/v1/sandbox/runs/${value}`, { headers });
@@ -67,29 +71,31 @@ export default function RulesSandboxPanel() {
     if (!response.ok) { setError(data.detail || "Unable to load the historical run"); return; }
     setDetails(data);
     const rules = data.ruleset || {};
-    setDraft({ validation_rules: pretty(rules.validation_rules), hygiene_rules: pretty(rules.hygiene_rules), match_key_config: pretty(rules.match_key_config), scoring_config: pretty(rules.scoring_config) });
+    setDraft({ validation: structuredClone(rules.validation_rules || {}), hygiene: structuredClone(rules.hygiene_rules || {}), matchKey: structuredClone(rules.match_key_config || {}), scoring: structuredClone(rules.scoring_config || {}) });
     setTolerances(data.tolerances || []);
   }
 
-  function editDraft(key: keyof typeof draft, value: string) {
-    setDraft((current) => ({ ...current, [key]: value }));
+  function editTolerance(index: number, key: string, value: string) {
+    setTolerances((current) => current.map((row, rowIndex) => rowIndex === index ? { ...row, [key]: value === "" ? "" : Number(value) } : row));
   }
 
-  function editTolerance(index: number, key: string, value: string) {
-    setTolerances((current) => current.map((row, rowIndex) => rowIndex === index ? { ...row, [key]: Number(value) } : row));
+  function addTolerance() {
+    if (tolerances.some((row) => row.step_name === newStep && row.metric_name === "REJECT_RATE")) return;
+    setTolerances((current) => [...current, { step_name: newStep, metric_name: "REJECT_RATE", warn_threshold_pct: "", stop_threshold_pct: "" }]);
   }
 
   async function simulate() {
     if (!runId) return;
     setBusy(true); setError(""); setResult(null);
     try {
-      const configuration = Object.fromEntries(Object.entries(draft).map(([key, value]) => [key, JSON.parse(value)]));
-      const response = await fetch("/api/v1/sandbox/simulate", { method: "POST", headers, body: JSON.stringify({ run_id: runId, ...configuration, tolerances }) });
+      if (tolerances.some((row) => row.warn_threshold_pct === "" || row.stop_threshold_pct === "")) throw new Error("Enter warning and stop percentages for every draft threshold.");
+      if (tolerances.some((row) => Number(row.stop_threshold_pct) < Number(row.warn_threshold_pct))) throw new Error("Each stop threshold must be at least its warning threshold.");
+      const response = await fetch("/api/v1/sandbox/simulate", { method: "POST", headers, body: JSON.stringify({ run_id: runId, validation_rules: draft.validation, hygiene_rules: draft.hygiene, match_key_config: draft.matchKey, scoring_config: draft.scoring, tolerances }) });
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || "Sandbox simulation failed");
       setResult(data);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Draft configuration must contain valid JSON");
+      setError(reason instanceof Error ? reason.message : "Sandbox simulation failed.");
     } finally { setBusy(false); }
   }
 
@@ -112,17 +118,15 @@ export default function RulesSandboxPanel() {
       {details && <p style={subStyle}>Pinned production context: ruleset v{details.ruleset?.version_number ?? "—"}; reference versions {details.reference_versions?.map((item: any) => `${item.type} v${item.version}`).join(", ") || "none recorded"}.</p>}
 
       {details && <>
-        <div style={gridStyle}>
-          {(["validation_rules", "hygiene_rules", "match_key_config", "scoring_config"] as const).map((key) => (
-            <label key={key} style={labelStyle}>{key.replace(/_/g, " ")}
-              <textarea value={draft[key]} onChange={(event) => editDraft(key, event.target.value)} style={textAreaStyle} />
-            </label>
-          ))}
-        </div>
-        <h3 style={sectionHeading}>Draft tolerance values</h3>
+        <h3 style={sectionHeading}>Draft business rules</h3>
+        <p style={subStyle}>Change the controls below to test a proposal. Changes here never publish a ruleset.</p>
+        <RulesetFields form={draft} onChange={(change) => setDraft((current) => ({ ...current, ...change }))} />
+        <h3 style={sectionHeading}>Draft tolerance thresholds</h3>
+        {tolerances.length === 0 && <p style={subStyle}>This historical run has no applicable tolerance thresholds. Add thresholds below to test a proposal; the original run had no configured tolerance gate.</p>}
         <div style={{ overflowX: "auto" }}><table style={tableStyle}><thead><tr><th style={cellStyle}>Step</th><th style={cellStyle}>Metric</th><th style={cellStyle}>Warn %</th><th style={cellStyle}>Stop %</th></tr></thead><tbody>
-          {tolerances.map((row, index) => <tr key={`${row.step_name}-${row.metric_name}`}><td style={cellStyle}>{row.step_name}</td><td style={cellStyle}>{row.metric_name}</td><td style={cellStyle}><input type="number" min="0" max="100" value={row.warn_threshold_pct} onChange={(event) => editTolerance(index, "warn_threshold_pct", event.target.value)} style={smallInputStyle} /></td><td style={cellStyle}><input type="number" min="0" max="100" value={row.stop_threshold_pct} onChange={(event) => editTolerance(index, "stop_threshold_pct", event.target.value)} style={smallInputStyle} /></td></tr>)}
+          {tolerances.map((row, index) => <tr key={`${row.step_name}-${row.metric_name}`}><td style={cellStyle}>{row.step_name}</td><td style={cellStyle}>{row.metric_name}</td><td style={cellStyle}><input aria-label={`${row.step_name} warning threshold`} type="number" min="0" max="100" value={row.warn_threshold_pct} onChange={(event) => editTolerance(index, "warn_threshold_pct", event.target.value)} style={smallInputStyle} /></td><td style={cellStyle}><input aria-label={`${row.step_name} stop threshold`} type="number" min="0" max="100" value={row.stop_threshold_pct} onChange={(event) => editTolerance(index, "stop_threshold_pct", event.target.value)} style={smallInputStyle} /></td><td style={cellStyle}><button type="button" onClick={() => setTolerances((current) => current.filter((_, i) => i !== index))} style={secondaryButton}>Remove</button></td></tr>)}
         </tbody></table></div>
+        <div style={addRowStyle}><label style={labelStyle}>Pipeline step<select value={newStep} onChange={(event) => setNewStep(event.target.value)} style={inputStyle}>{toleranceSteps.map((step) => <option key={step} value={step}>{step}</option>)}</select></label><button type="button" onClick={addTolerance} style={secondaryButton}>Add threshold</button></div>
         <button type="button" onClick={simulate} disabled={busy} style={buttonStyle}>{busy ? "Simulating…" : "Run sandbox simulation"}</button>
       </>}
       {error && <p style={errorStyle}>{error}</p>}
@@ -132,7 +136,9 @@ export default function RulesSandboxPanel() {
 }
 
 function Comparison({ result }: { result: any }) {
-  return <div style={{ marginTop: 22 }}><h3 style={sectionHeading}>Original vs simulated results</h3><div style={{ overflowX: "auto" }}><table style={tableStyle}><thead><tr><th style={cellStyle}>Metric</th><th style={cellStyle}>Original</th><th style={cellStyle}>Simulated</th><th style={cellStyle}>Difference</th></tr></thead><tbody>{Object.keys(emptyCounts).map((key) => <tr key={key}><td style={cellStyle}>{labels[key]}</td><td style={cellStyle}>{result.original[key]}</td><td style={cellStyle}>{result.simulated[key]}</td><td style={cellStyle}>{result.differences[key] > 0 ? "+" : ""}{result.differences[key]}</td></tr>)}</tbody></table></div><p style={subStyle}>Simulation #{result.simulation_id} was saved separately from the production run. It does not publish or activate any configuration.</p></div>;
+  return <div style={{ marginTop: 22 }}><h3 style={sectionHeading}>Original vs simulated results</h3><div style={{ overflowX: "auto" }}><table style={tableStyle}><thead><tr><th style={cellStyle}>Metric</th><th style={cellStyle}>Original</th><th style={cellStyle}>Simulated</th><th style={cellStyle}>Difference</th></tr></thead><tbody>{Object.keys(emptyCounts).map((key) => <tr key={key}><td style={cellStyle}>{labels[key]}</td><td style={cellStyle}>{result.original[key]}</td><td style={cellStyle}>{result.simulated[key]}</td><td style={cellStyle}>{result.differences[key] > 0 ? "+" : ""}{result.differences[key]}</td></tr>)}</tbody></table></div>
+    {result.tolerance_results?.length > 0 && <><h3 style={sectionHeading}>Draft tolerance results</h3><div style={{ overflowX: "auto" }}><table style={tableStyle}><thead><tr><th style={cellStyle}>Step</th><th style={cellStyle}>Rejected %</th><th style={cellStyle}>Warn %</th><th style={cellStyle}>Stop %</th><th style={cellStyle}>Result</th></tr></thead><tbody>{result.tolerance_results.map((item: any) => <tr key={`${item.step_name}-${item.metric_name}`}><td style={cellStyle}>{item.step_name}</td><td style={cellStyle}>{item.observed_pct}%</td><td style={cellStyle}>{item.warn_threshold_pct}%</td><td style={cellStyle}>{item.stop_threshold_pct}%</td><td style={cellStyle}>{item.status}</td></tr>)}</tbody></table></div></>}
+    <p style={subStyle}>Simulation #{result.simulation_id} was saved separately from the production run. It does not publish or activate any configuration.</p></div>;
 }
 
 const panelStyle: React.CSSProperties = { background: "#FFFFFF", border: "1px solid #D5DDD6", borderRadius: 8, padding: 20, boxShadow: "0 1px 2px rgba(15,23,42,0.04)" };
@@ -141,8 +147,8 @@ const sectionHeading: React.CSSProperties = { margin: "20px 0 10px", fontSize: 1
 const subStyle: React.CSSProperties = { margin: "6px 0 14px", fontSize: 13, color: "#475569", lineHeight: 1.5 };
 const labelStyle: React.CSSProperties = { display: "grid", gap: 6, fontSize: 12, color: "#334155", fontWeight: 600 };
 const inputStyle: React.CSSProperties = { width: "100%", boxSizing: "border-box", margin: "6px 0 14px", padding: "9px 10px", border: "1px solid #A8B7AE", borderRadius: 5, background: "#FFFFFF" };
-const textAreaStyle: React.CSSProperties = { minHeight: 150, resize: "vertical", padding: 9, border: "1px solid #A8B7AE", borderRadius: 5, fontFamily: "monospace", fontSize: 12, fontWeight: 400 };
-const gridStyle: React.CSSProperties = { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: 14 };
+const addRowStyle: React.CSSProperties = { display: "flex", gap: 10, alignItems: "end", marginTop: 12, flexWrap: "wrap" };
+const secondaryButton: React.CSSProperties = { padding: "7px 10px", border: "1px solid #C0E1D2", background: "#E5EEE4", color: "#162623", borderRadius: 5, cursor: "pointer" };
 const buttonStyle: React.CSSProperties = { marginTop: 16, padding: "10px 14px", border: 0, borderRadius: 5, background: "#162623", color: "#F6F4E8", fontWeight: 700, cursor: "pointer" };
 const safeStyle: React.CSSProperties = { alignSelf: "flex-start", padding: "7px 10px", borderRadius: 5, background: "#E5F7E9", color: "#137333", fontSize: 12, fontWeight: 700 };
 const errorStyle: React.CSSProperties = { color: "#A33A3A", background: "#FFF1F1", padding: 10, borderRadius: 5, fontSize: 13 };

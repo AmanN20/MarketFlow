@@ -9,19 +9,19 @@ import re
 from sqlalchemy.orm import Session
 from croniter import croniter
 
-from app.api.v1.runs import SUPPORTED_EXTENSIONS, _intake_reason
+from app.api.v1.runs import SUPPORTED_EXTENSIONS, _inspect_file, _intake_reason, _matching_layouts
 from app.db.models import (
     Campaign,
     LandingFile,
     Partner,
     PartnerLayout,
-    ReferenceVersion,
     RulesetVersion,
     Run,
 )
 from app.services.audit import log_audit
 from app.services.notifications import notify_run_event
 from app.services.storage import storage_client
+from app.services.reference_scope import GLOBAL_SAFEGUARD_TYPES, pinned_reference_versions, selected_reference_versions
 
 
 def partner_landing_prefix(partner: Partner, campaign: Campaign) -> str:
@@ -72,22 +72,29 @@ def _create_run(
         .order_by(PartnerLayout.version.desc())
         .first()
     )
+    try:
+        columns, row_count = _inspect_file(data, extension)
+    except Exception:
+        columns, row_count = [], 0
+    matches = _matching_layouts(db, partner.id, extension, columns, ruleset) if columns and row_count else []
+    layout = next((candidate for candidate in matches if candidate.partner_id == partner.id), layout)
     rejection_reason = _intake_reason(data, extension, layout, ruleset)
     checksum = storage_client.sha256_bytes(data)
     storage_uri = storage_client.put_bytes(
         f"raw/{partner.id}/{campaign.id}/automated_{checksum[:16]}_{_safe_name(file_name)}", data
     )
-    references = (
-        db.query(ReferenceVersion)
-        .filter(ReferenceVersion.status == "PUBLISHED", ReferenceVersion.is_active.is_(True))
-        .all()
-    )
+    available = pinned_reference_versions(db, campaign.product_code)
+    if {key.split(":", 1)[0] for key in available} & GLOBAL_SAFEGUARD_TYPES != GLOBAL_SAFEGUARD_TYPES:
+        raise ValueError("Approved global deceased and do-not-mail datasets are required for automated intake")
+    reference_version_ids = selected_reference_versions(db, campaign.product_code, set())
     run = Run(
         partner_id=partner.id,
         campaign_id=campaign.id,
+        product_code=campaign.product_code.strip().upper(),
         campaign_target_states_json=campaign.target_states_json or [],
         ruleset_version_id=ruleset.id,
-        reference_version_ids={item.ref_type: item.id for item in references},
+        layout_version_id=layout.id if layout else None,
+        reference_version_ids=reference_version_ids,
         status="REJECTED_INTAKE" if rejection_reason else "QUEUED",
         current_step="INTAKE",
         raw_file_name=file_name,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timezone
 import io
+import json
 import re
 from collections import defaultdict
 from uuid import uuid4
@@ -13,6 +14,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Upload
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 from openpyxl import load_workbook
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.core.security import enforce_partner_scope, get_accessible_partner_ids, mask_pii_record, require_roles
@@ -21,10 +23,11 @@ from app.db.session import get_db
 from app.services.audit import log_audit
 from app.services.deduplication import deduplicate_run
 from app.services.suppression import suppress_run
-from app.services.tolerance import evaluate_run_tolerances, metric_rate_pct, serialize_tolerance_result, tolerance_rule_for
+from app.services.tolerance import displayed_tolerance_status, evaluate_run_tolerances, metric_rate_pct, serialize_tolerance_result, tolerance_rule_for
 from app.services.storage import storage_client
 from app.services.notifications import notify_run_event
 from app.services.rulesets import published_ruleset_for
+from app.services.reference_scope import GLOBAL_SAFEGUARD_TYPES, NEW_RUN_SUPPRESSION_TYPES, OPTIONAL_SUPPRESSION_TYPES, pinned_reference_versions, selected_reference_versions
 from app.worker.celery_app import process_pipeline
 
 router = APIRouter(prefix="/api/v1/runs", tags=["Pipeline Runs"])
@@ -123,26 +126,73 @@ def _intake_reason(data: bytes, extension: str, layout: PartnerLayout | None, ru
 
 
 def _suggest_layout(columns: list[str]) -> tuple[dict[str, str], list[str]]:
+    """Suggest standard fields from common header words; Admin reviews the draft."""
     aliases = {
-        "first_name": {"first_name", "firstname", "fname", "first"},
-        "last_name": {"last_name", "lastname", "lname", "last", "surname"},
-        "address_1": {"address_1", "address1", "address", "street", "street_address"},
-        "city": {"city", "town"},
-        "state": {"state", "state_code", "province"},
-        "zip": {"zip", "zipcode", "zip_code", "postal", "postal_code", "postalcode"},
+        "first_name": {"first_name", "firstname", "fname", "first", "given_name", "givenname", "forename"},
+        "last_name": {"last_name", "lastname", "lname", "last", "surname", "family_name", "familyname"},
+        "address_1": {"address_1", "address1", "address", "street", "street_address", "streetline1"},
+        "address_2": {"address_2", "address2", "streetline2", "apt_unit", "unit"},
+        "city": {"city", "town", "municipality"},
+        "state": {"state", "state_code", "province", "region_code"},
+        "zip": {"zip", "zip5", "zipcode", "zip_code", "postal", "postal_code", "postalcode", "postcode"},
+        "dob": {"dob", "birth_date", "birthdate", "date_of_birth", "birth_dt"},
+        "partner_customer_id": {"partner_customer_id", "customer_id", "cust_id", "member_no", "account_ref"},
+        "last_mailed_date": {"last_mailed_date", "last_mailed_dt", "last_contacted"},
     }
+
+    def guess(column: str) -> str | None:
+        separated = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])|(?<=[a-z0-9])(?=[A-Z])", "_", column.strip())
+        normalized = re.sub(r"[^a-z0-9]+", "_", separated.lower()).strip("_")
+        exact = next((standard for standard, candidates in aliases.items() if normalized in candidates), None)
+        if exact:
+            return exact
+        words = set(normalized.split("_"))
+        if words & {"given", "forename", "fname"} or "first" in words and "name" in words:
+            return "first_name"
+        if words & {"family", "surname", "lname"} or "last" in words and "name" in words:
+            return "last_name"
+        if words & {"address", "street", "residence"}:
+            return "address_2" if words & {"2", "second", "unit", "apartment"} else "address_1"
+        if words & {"city", "town", "municipality"}:
+            return "city"
+        if words & {"state", "province", "region"}:
+            return "state"
+        if words & {"zip", "postal", "postcode"}:
+            return "zip"
+        if "dob" in words or "birth" in words and words & {"date", "dt"}:
+            return "dob"
+        if words & {"customer", "member"} and words & {"id", "number", "no", "key", "ref"} or {"record", "key"} <= words:
+            return "partner_customer_id"
+        if words & {"mailed", "contacted"} and words & {"date", "dt"}:
+            return "last_mailed_date"
+        return None
+
     mapping: dict[str, str] = {}
     used_targets: set[str] = set()
     unmapped: list[str] = []
     for column in columns:
-        normalized = re.sub(r"[^a-z0-9]", "_", column.strip().lower()).strip("_")
-        target = next((standard for standard, candidates in aliases.items() if normalized in candidates), None)
+        target = guess(column)
         if target and target not in used_targets:
             mapping[column] = target
             used_targets.add(target)
         else:
             unmapped.append(column)
     return mapping, unmapped
+
+
+def _matching_layouts(db: Session, partner_id: int, extension: str, columns: list[str], ruleset: RulesetVersion | None, user: User | None = None) -> list[PartnerLayout]:
+    """Only approved layouts whose source columns cover the configured required fields."""
+    required = set((ruleset.validation_rules_json or {}).get("required_fields") or INTAKE_REQUIRED_STANDARD_FIELDS) if ruleset else set(INTAKE_REQUIRED_STANDARD_FIELDS)
+    incoming = {column.casefold() for column in columns}
+    query = db.query(PartnerLayout).filter(PartnerLayout.is_active.is_(True), PartnerLayout.file_format == extension[1:].upper())
+    if user is not None and user.role != "ADMIN":
+        query = query.filter(PartnerLayout.partner_id == partner_id)
+        allowed = get_accessible_partner_ids(user)
+        if allowed is not None:
+            query = query.filter(PartnerLayout.partner_id.in_(allowed)) if allowed else query.filter(PartnerLayout.id == -1)
+    layouts = query.all()
+    matches = [layout for layout in layouts if set(layout.column_map_json.values()) >= required and all(source.casefold() in incoming for source in layout.column_map_json)]
+    return sorted(matches, key=lambda layout: (layout.partner_id != partner_id, -layout.version, layout.id))
 
 
 @router.post("/inspect-layout")
@@ -167,10 +217,12 @@ async def inspect_partner_file_layout(
     mapping, unmapped = _suggest_layout(columns)
     active_layout = None
     active_matches = False
+    matches: list[PartnerLayout] = []
     if partner_id is not None:
         active_layout = db.query(PartnerLayout).filter(PartnerLayout.partner_id == partner_id, PartnerLayout.is_active.is_(True)).order_by(PartnerLayout.version.desc()).first()
-        active_matches = bool(active_layout and all(mapping.get(source) == target for source, target in active_layout.column_map_json.items() if source in columns))
-    return {"partner_id": partner_id, "file_name": original_name, "file_format": extension[1:].upper(), "columns": columns, "row_count": row_count, "suggested_mapping": mapping, "unmapped_columns": unmapped, "active_layout_matches": active_matches, "active_layout_version": active_layout.version if active_layout else None}
+        matches = _matching_layouts(db, partner_id, extension, columns, published_ruleset_for(db), user)
+        active_matches = bool(active_layout and active_layout.id in {layout.id for layout in matches})
+    return {"partner_id": partner_id, "file_name": original_name, "file_format": extension[1:].upper(), "columns": columns, "row_count": row_count, "suggested_mapping": mapping, "unmapped_columns": unmapped, "active_layout_matches": active_matches, "active_layout_version": active_layout.version if active_layout else None, "selected_layout_id": matches[0].id if matches else None, "matching_layouts": [{"id": layout.id, "partner_id": layout.partner_id, "version": layout.version, "file_format": layout.file_format, "column_map": layout.column_map_json} for layout in matches]}
 
 
 def _serialize_run(run: Run) -> dict:
@@ -185,6 +237,7 @@ def _serialize_run(run: Run) -> dict:
         "raw_checksum_sha256": run.raw_checksum_sha256,
         "received_date": run.received_date,
         "ruleset_version_id": run.ruleset_version_id,
+        "layout_version_id": run.layout_version_id,
         "reference_version_ids": run.reference_version_ids or {},
         "intake_rejection_reason": run.intake_rejection_reason,
         "failure_reason": run.failure_reason,
@@ -215,7 +268,7 @@ def _serialize_run_metric(db: Session, run: Run, metric: RunStepMetric) -> dict:
         "passed_count": metric.passed_count,
         "changed_count": metric.changed_count,
         "rejected_count": metric.rejected_count,
-        "tolerance_status": metric.tolerance_status,
+        "tolerance_status": displayed_tolerance_status(rule, metric),
         "rate_pct": metric_rate_pct(metric, metric.metric_name),
         "warn_threshold_pct": rule.warn_threshold_pct if rule else None,
         "stop_threshold_pct": rule.stop_threshold_pct if rule else None,
@@ -230,6 +283,8 @@ async def upload_partner_file(
     partner_id: int = Form(...),
     campaign_id: int = Form(...),
     received_date: str = Form(...),
+    layout_id: int | None = Form(default=None),
+    suppression_list_ids: str | None = Form(default=None),
     user: User = Depends(require_roles("ADMIN", "DATA_OPS")),
     db: Session = Depends(get_db),
 ) -> dict:
@@ -257,22 +312,57 @@ async def upload_partner_file(
     if not ruleset:
         raise HTTPException(status_code=409, detail="No published ruleset is effective at this time")
     layout = db.query(PartnerLayout).filter(PartnerLayout.partner_id == partner_id, PartnerLayout.is_active.is_(True)).order_by(PartnerLayout.version.desc()).first()
+    try:
+        columns, row_count = _inspect_file(data, extension)
+    except Exception:
+        columns, row_count = [], 0
+    matches = _matching_layouts(db, partner_id, extension, columns, ruleset, user) if columns and row_count else []
+    if layout_id is not None:
+        layout = next((candidate for candidate in matches if candidate.id == layout_id), None)
+        if layout is None:
+            raise HTTPException(status_code=400, detail="Selected layout is not approved or does not match the file headers")
+        if user.role != "ADMIN" and layout.partner_id != partner_id:
+            raise HTTPException(status_code=403, detail="Only an Admin can reuse another partner's layout for this run")
+    elif matches:
+        layout = next((candidate for candidate in matches if candidate.partner_id == partner_id), matches[0] if user.role == "ADMIN" else None)
+    if layout is None and columns and row_count:
+        raise HTTPException(status_code=409, detail="No approved layout matches this file. Review and activate a layout before uploading")
     rejection_reason = _intake_reason(data, extension, layout, ruleset)
 
     safe_name = re.sub(r"[^A-Za-z0-9_.-]", "_", original_name)
     run_id = str(uuid4())
+    reference_version_ids = pinned_reference_versions(db, campaign.product_code)
+    available_global = {key.split(":", 1)[0] for key in reference_version_ids if key.split(":", 1)[0] in GLOBAL_SAFEGUARD_TYPES}
+    if available_global != GLOBAL_SAFEGUARD_TYPES:
+        raise HTTPException(status_code=409, detail="Approved global deceased and do-not-mail datasets are required before creating a run")
+    selected_ids: set[int] = set()
+    if suppression_list_ids is not None:
+        try:
+            submitted_ids = json.loads(suppression_list_ids)
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=400, detail="suppression_list_ids must be a JSON array of approved list IDs") from exc
+        if not isinstance(submitted_ids, list) or any(type(value) is not int or value <= 0 for value in submitted_ids) or len(submitted_ids) != len(set(submitted_ids)):
+            raise HTTPException(status_code=400, detail="suppression_list_ids must contain unique positive list IDs")
+        selected_ids = set(submitted_ids)
+        selectable = db.query(ReferenceVersion).filter(
+            ReferenceVersion.id.in_(reference_version_ids.values()),
+            ReferenceVersion.ref_type.in_(OPTIONAL_SUPPRESSION_TYPES),
+        ).all()
+        if not selected_ids.issubset({version.id for version in selectable}):
+            raise HTTPException(status_code=400, detail="Only approved optional lists for this campaign product may be selected")
+    reference_version_ids = selected_reference_versions(db, campaign.product_code, selected_ids)
+
     storage_uri = storage_client.put_bytes(f"raw/{partner_id}/{campaign_id}/{run_id}_{safe_name}", data)
     checksum = storage_client.sha256_bytes(data)
-
-    references = db.query(ReferenceVersion).filter(ReferenceVersion.status == "PUBLISHED", ReferenceVersion.is_active.is_(True)).all()
-    reference_version_ids = {reference.ref_type: reference.id for reference in references}
 
     run = Run(
         id=run_id,
         partner_id=partner_id,
         campaign_id=campaign_id,
+        product_code=campaign.product_code.strip().upper(),
         campaign_target_states_json=campaign.target_states_json or [],
         ruleset_version_id=ruleset.id,
+        layout_version_id=layout.id if layout else None,
         reference_version_ids=reference_version_ids,
         status="REJECTED_INTAKE" if rejection_reason else "QUEUED",
         current_step="INTAKE",
@@ -291,7 +381,7 @@ async def upload_partner_file(
         action="PARTNER_FILE_REJECTED" if rejection_reason else "PARTNER_FILE_UPLOADED",
         entity_type="RUN",
         entity_id=run.id,
-        new_value={"partner_id": partner_id, "campaign_id": campaign_id, "file_name": original_name, "checksum_sha256": checksum, "status": run.status, "rejection_reason": rejection_reason},
+        new_value={"partner_id": partner_id, "campaign_id": campaign_id, "layout_version_id": run.layout_version_id, "file_name": original_name, "checksum_sha256": checksum, "status": run.status, "rejection_reason": rejection_reason, "suppression_reference_version_ids": {key: value for key, value in reference_version_ids.items() if key.split(":", 1)[0] in NEW_RUN_SUPPRESSION_TYPES}},
     )
     db.commit()
     if rejection_reason:
@@ -526,7 +616,17 @@ def list_runs(
     user: User = Depends(require_roles("ADMIN", "DATA_OPS", "ANALYST", "READ_ONLY")),
     db: Session = Depends(get_db),
 ) -> list[dict]:
-    query = db.query(Run).order_by(Run.created_at.desc())
+    if date_from and date_to and date_to < date_from:
+        raise HTTPException(status_code=400, detail="date_to must be on or after date_from")
+    product = func.upper(func.coalesce(Run.product_code, Campaign.product_code))
+    numbered_runs = db.query(
+        Run.id.label("run_id"),
+        func.row_number().over(
+            partition_by=(Run.partner_id, product),
+            order_by=(Run.created_at.asc(), Run.id.asc()),
+        ).label("run_number"),
+    ).join(Campaign, Campaign.id == Run.campaign_id).subquery()
+    query = db.query(Run, numbered_runs.c.run_number).join(numbered_runs, numbered_runs.c.run_id == Run.id).order_by(Run.created_at.desc(), Run.id.desc())
     allowed = get_accessible_partner_ids(user)
     if allowed is not None:
         query = query.filter(Run.partner_id.in_(allowed)) if allowed else query.filter(Run.id == "__none__")
@@ -542,14 +642,21 @@ def list_runs(
 
     runs = query.limit(limit).all()
     result = []
-    for run in runs:
+    for run, run_number in runs:
         partner = db.query(Partner).filter(Partner.id == run.partner_id).first()
         campaign = db.query(Campaign).filter(Campaign.id == run.campaign_id).first()
         metrics = db.query(RunStepMetric).filter(RunStepMetric.run_id == run.id).all()
         records = db.query(ProspectRecord).filter(ProspectRecord.run_id == run.id).all()
         intake = next((metric for metric in metrics if metric.step_name == "INTAKE"), None)
+        tolerance_breaches = []
+        for metric in metrics:
+            metric_status = displayed_tolerance_status(tolerance_rule_for(db, run, metric), metric)
+            if metric_status in {"WARN", "STOP", "NOT_CONFIGURED"}:
+                tolerance_breaches.append({"step_name": metric.step_name, "status": metric_status})
         result.append({
             **_serialize_run(run),
+            "run_number": run_number,
+            "product_code": (run.product_code or (campaign.product_code if campaign else None) or "").upper() or None,
             "partner_name": partner.name if partner else None,
             "partner_code": partner.code if partner else None,
             "campaign_name": campaign.name if campaign else None,
@@ -559,11 +666,7 @@ def list_runs(
                 "rejected": sum(record.status not in {"MAILED", "PASSED"} for record in records),
                 "pending": sum(record.status == "PASSED" for record in records),
             },
-            "tolerance_breaches": [
-                {"step_name": metric.step_name, "status": metric.tolerance_status}
-                for metric in metrics
-                if metric.tolerance_status in {"WARN", "STOP"}
-            ],
+            "tolerance_breaches": tolerance_breaches,
         })
     return result
 

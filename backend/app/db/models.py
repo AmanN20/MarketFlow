@@ -149,6 +149,8 @@ class ReferenceVersion(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     ref_type: Mapped[str] = mapped_column(String(32), nullable=False, index=True)  # CASS, NCOA, SUPPRESSION
+    product_code: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    dataset_name: Mapped[str | None] = mapped_column(String(120), nullable=True, index=True)
     version_number: Mapped[int] = mapped_column(Integer, default=1)
     storage_uri: Mapped[str] = mapped_column(String(512), nullable=False)
     checksum_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -245,8 +247,10 @@ class Run(Base):
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     partner_id: Mapped[int] = mapped_column(ForeignKey("partners.id"), nullable=False, index=True)
     campaign_id: Mapped[int] = mapped_column(ForeignKey("campaigns.id"), nullable=False, index=True)
+    product_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     campaign_target_states_json: Mapped[list] = mapped_column(JSON, default=list)
     ruleset_version_id: Mapped[int] = mapped_column(ForeignKey("ruleset_versions.id"), nullable=False)
+    layout_version_id: Mapped[int | None] = mapped_column(ForeignKey("partner_layouts.id"), nullable=True, index=True)
     reference_version_ids: Mapped[dict] = mapped_column(JSON, default=dict)
     status: Mapped[str] = mapped_column(String(32), default="QUEUED", index=True)
     current_step: Mapped[str] = mapped_column(String(64), default="INTAKE")
@@ -294,7 +298,7 @@ class RunStepMetric(Base):
     passed_count: Mapped[int] = mapped_column(Integer, default=0)
     changed_count: Mapped[int] = mapped_column(Integer, default=0)
     rejected_count: Mapped[int] = mapped_column(Integer, default=0)
-    tolerance_status: Mapped[str] = mapped_column(String(16), default="OK")  # OK, WARN, STOP
+    tolerance_status: Mapped[str] = mapped_column(String(16), default="OK")  # OK, WARN, STOP, N/A, NOT_CONFIGURED
     reason_breakdown_json: Mapped[dict] = mapped_column(JSON, default=dict)
     checkpoint_uri: Mapped[str | None] = mapped_column(String(512), nullable=True)
     duration_ms: Mapped[int] = mapped_column(Integer, default=0)

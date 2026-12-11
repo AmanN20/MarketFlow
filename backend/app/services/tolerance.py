@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.db.models import Run, RunStepMetric, ToleranceRule
@@ -27,6 +28,7 @@ class ToleranceResult:
 def metric_rate_pct(metric: RunStepMetric, metric_name: str) -> float:
     if metric.in_count <= 0:
         return 0.0
+    metric_name = metric_name.strip().lower()
     if metric_name == "reject_rate":
         numerator = metric.rejected_count
     elif metric_name == "change_rate":
@@ -37,20 +39,36 @@ def metric_rate_pct(metric: RunStepMetric, metric_name: str) -> float:
 
 
 def tolerance_rule_for(db: Session, run: Run, metric: RunStepMetric) -> ToleranceRule | None:
+    metric_name = metric.metric_name.strip().lower()
+    step_name = metric.step_name.strip().upper()
     partner_rule = db.query(ToleranceRule).filter(
         ToleranceRule.ruleset_version_id == run.ruleset_version_id,
         ToleranceRule.partner_id == run.partner_id,
-        ToleranceRule.step_name == metric.step_name,
-        ToleranceRule.metric_name == metric.metric_name,
+        func.upper(ToleranceRule.step_name) == step_name,
+        func.lower(ToleranceRule.metric_name) == metric_name,
     ).order_by(ToleranceRule.id.desc()).first()
     if partner_rule:
         return partner_rule
     return db.query(ToleranceRule).filter(
         ToleranceRule.ruleset_version_id == run.ruleset_version_id,
         ToleranceRule.partner_id.is_(None),
-        ToleranceRule.step_name == metric.step_name,
-        ToleranceRule.metric_name == metric.metric_name,
+        func.upper(ToleranceRule.step_name) == step_name,
+        func.lower(ToleranceRule.metric_name) == metric_name,
     ).order_by(ToleranceRule.id.desc()).first()
+
+
+def displayed_tolerance_status(rule: ToleranceRule | None, metric: RunStepMetric) -> str:
+    """Distinguish an absent threshold from a passed tolerance check."""
+    if rule is not None:
+        rate = metric_rate_pct(metric, rule.metric_name)
+        if rate > rule.stop_threshold_pct:
+            return "STOP"
+        if rate > rule.warn_threshold_pct:
+            return "WARN"
+        return "OK"
+    if metric.rejected_count > 0 and metric.step_name != "OUTPUT":
+        return "NOT_CONFIGURED"
+    return "N/A"
 
 
 def evaluate_run_tolerances(db: Session, *, run_id: str) -> list[ToleranceResult]:
@@ -63,7 +81,7 @@ def evaluate_run_tolerances(db: Session, *, run_id: str) -> list[ToleranceResult
     for metric in metrics:
         rule = tolerance_rule_for(db, run, metric)
         if rule is None:
-            metric.tolerance_status = "OK"
+            metric.tolerance_status = displayed_tolerance_status(None, metric)
             results.append(ToleranceResult(
                 step_name=metric.step_name,
                 metric_name=metric.metric_name,
@@ -72,7 +90,7 @@ def evaluate_run_tolerances(db: Session, *, run_id: str) -> list[ToleranceResult
                 changed_count=metric.changed_count,
                 rejected_count=metric.rejected_count,
                 rate_pct=metric_rate_pct(metric, metric.metric_name),
-                tolerance_status="OK",
+                tolerance_status=metric.tolerance_status,
                 warn_threshold_pct=None,
                 stop_threshold_pct=None,
                 tolerance_rule_id=None,
