@@ -3,16 +3,17 @@ import { Upload } from "lucide-react";
 
 type Campaign = { id: number; name: string; product_code: string };
 type Partner = { id: number; code: string; name: string; campaigns: Campaign[] };
-type MatchingLayout = { id: number; partner_id: number; version: number; file_format: string; column_map: Record<string, string> };
+type MatchingLayout = { display_name:string; id: number; partner_id: number; version: number; file_format: string; column_map: Record<string, string> };
 type LayoutPreview = { partner_id: number | null; file_name: string; row_count: number; suggested_mapping: Record<string, string>; unmapped_columns: string[]; active_layout_matches: boolean; active_layout_version: number | null; selected_layout_id: number | null; matching_layouts: MatchingLayout[] };
 type SuppressionList = { id: number; ref_type: string; dataset_name: string | null; product_code: string | null; version_number: number; record_count: number; status: string; is_active: boolean };
 const SUPPRESSION_TYPES = new Set(["DECEASED", "DO_NOT_MAIL", "POLICYHOLDERS", "PRIOR_RESPONDERS"]);
 const GLOBAL_TYPES = new Set(["DECEASED", "DO_NOT_MAIL"]);
 
-export default function PartnerFileUploadPanel({ allowSuppressionSelection = false, onRunCreated }: { allowSuppressionSelection?: boolean; onRunCreated?: (runId: string) => void }) {
+export default function PartnerFileUploadPanel({ allowSuppressionSelection = false, onRunCreated, fixedPartnerId, onConfigureLayout, compact = false, layoutId, canRun = true }: { layoutId?:number; canRun?:boolean; compact?: boolean; onConfigureLayout?:()=>void; fixedPartnerId?: number; allowSuppressionSelection?: boolean; onRunCreated?: (runId: string) => void }) {
   const [partners, setPartners] = useState<Partner[]>([]);
   const [partnerId, setPartnerId] = useState("");
   const [campaignId, setCampaignId] = useState("");
+  const [selectedProduct, setSelectedProduct] = useState("");
   const [receivedDate, setReceivedDate] = useState(new Date().toISOString().slice(0, 10));
   const [file, setFile] = useState<File | null>(null);
   const [run, setRun] = useState<any>(null);
@@ -30,14 +31,16 @@ export default function PartnerFileUploadPanel({ allowSuppressionSelection = fal
     fetch("/api/v1/partners", { headers: { Authorization: `Bearer ${token}` } })
       .then((response) => response.ok ? response.json() : Promise.reject(new Error("Unable to load partners")))
       .then((data: Partner[]) => {
+        if (fixedPartnerId) data = data.filter(p => p.id === fixedPartnerId);
         setPartners(data);
         if (data.length) {
           setPartnerId(String(data[0].id));
           if (data[0].campaigns.length) setCampaignId(String(data[0].campaigns[0].id));
+          setSelectedProduct(data[0].campaigns[0]?.product_code || "");
         }
       })
       .catch((reason) => setError(reason.message));
-  }, []);
+  }, [fixedPartnerId]);
 
   useEffect(() => {
     if (!allowSuppressionSelection) return;
@@ -49,6 +52,7 @@ export default function PartnerFileUploadPanel({ allowSuppressionSelection = fal
   }, [allowSuppressionSelection]);
 
   useEffect(() => {
+    if (compact) return;
     const handlePreview = (event: Event) => {
       const detail = (event as CustomEvent<LayoutPreview>).detail;
       setLayoutPreview(detail);
@@ -61,11 +65,17 @@ export default function PartnerFileUploadPanel({ allowSuppressionSelection = fal
     window.addEventListener("marketflow:layout-preview", handlePreview);
     window.addEventListener("marketflow:layout-activated", handleActivated);
     return () => { window.removeEventListener("marketflow:layout-preview", handlePreview); window.removeEventListener("marketflow:layout-activated", handleActivated); };
-  }, [partnerId, file]);
+  }, [compact, partnerId, file]);
+
+  useEffect(() => {
+    if (!compact) return;
+    void previewLayout(file, partnerId);
+    return () => { previewRequest.current += 1; };
+  }, [compact, file, partnerId, layoutId]);
 
   const selectedPartner = partners.find((partner) => String(partner.id) === partnerId);
-  const selectedCampaign = selectedPartner?.campaigns.find((campaign) => String(campaign.id) === campaignId);
-  const productCode = selectedCampaign?.product_code.trim().toUpperCase() || "";
+  const products = [...new Set(selectedPartner?.campaigns.map((campaign) => campaign.product_code.trim().toUpperCase()) || [])];
+  const productCode = selectedProduct.trim().toUpperCase();
   const applicableLists = suppressionLists.filter((item) => item.product_code === null || item.product_code === productCode);
   const globalLists = applicableLists.filter((item) => item.product_code === null && GLOBAL_TYPES.has(item.ref_type));
   const optionalLists = applicableLists.filter((item) => !GLOBAL_TYPES.has(item.ref_type));
@@ -79,24 +89,33 @@ export default function PartnerFileUploadPanel({ allowSuppressionSelection = fal
     setPartnerId(value);
     const partner = partners.find((item) => String(item.id) === value);
     setCampaignId(partner?.campaigns[0] ? String(partner.campaigns[0].id) : "");
+    setSelectedProduct(partner?.campaigns[0]?.product_code || "");
     if (file) void previewLayout(file, value);
   }
 
   async function previewLayout(nextFile: File | null, targetPartnerId = partnerId) {
     const requestId = ++previewRequest.current;
+    setError("");
+    if (nextFile) setRun(null);
     setFile(nextFile);
     setLayoutPreview(null);
     setSelectedLayoutId("");
-    if (!nextFile) return;
+    if (!nextFile || !targetPartnerId || (compact && !layoutId)) return;
     const form = new FormData();
     form.append("file", nextFile);
     form.append("partner_id", targetPartnerId);
+    if (compact && layoutId) form.append("layout_id", String(layoutId));
     try {
       const response = await fetch("/api/v1/runs/inspect-layout", { method: "POST", headers: { Authorization: `Bearer ${sessionStorage.getItem("mf_token") || ""}` }, body: form });
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || "Unable to inspect file layout");
       if (requestId !== previewRequest.current) return;
-      window.dispatchEvent(new CustomEvent("marketflow:layout-preview", { detail: data }));
+      if (compact) {
+        setLayoutPreview(data);
+        setSelectedLayoutId(data.selected_layout_id ? String(data.selected_layout_id) : "");
+      } else {
+        window.dispatchEvent(new CustomEvent("marketflow:layout-preview", { detail: data }));
+      }
     } catch (reason) {
       if (requestId === previewRequest.current) setError(reason instanceof Error ? reason.message : "Unable to inspect file layout");
     }
@@ -105,8 +124,12 @@ export default function PartnerFileUploadPanel({ allowSuppressionSelection = fal
   async function submit(event: FormEvent) {
     event.preventDefault();
     setError(""); setRun(null);
-    if (!file || !partnerId || !campaignId) {
-      setError("Select a partner, campaign, and file before uploading.");
+    if (!file || !partnerId || !campaignId || !productCode) {
+      setError("Select a partner, campaign, product, and file before uploading.");
+      return;
+    }
+    if (compact && (!layoutId || !canRun)) {
+      setError("Publish the selected layout in the pipeline before uploading.");
       return;
     }
     if (!layoutPreview || layoutPreview.partner_id !== Number(partnerId) || !selectedLayoutId) {
@@ -122,6 +145,7 @@ export default function PartnerFileUploadPanel({ allowSuppressionSelection = fal
     form.append("file", file);
     form.append("partner_id", partnerId);
     form.append("campaign_id", campaignId);
+    form.append("product_code", productCode);
     form.append("received_date", receivedDate);
     form.append("layout_id", selectedLayoutId);
     if (allowSuppressionSelection) form.append("suppression_list_ids", JSON.stringify(optionalLists.filter((item) => selectedListIds.has(item.id)).map((item) => item.id)));
@@ -139,35 +163,37 @@ export default function PartnerFileUploadPanel({ allowSuppressionSelection = fal
   }
 
   return (
-    <section style={panelStyle}>
+    <section style={compact ? compactPanelStyle : panelStyle}>
       <div style={sectionHeader}>
         <div>
-          <h2 style={headingStyle}>Upload Partner File</h2>
-          <p style={subStyle}>Archive the original CSV/XLSX file and create a queued pipeline run.</p>
+          <h2 style={headingStyle}>{compact ? "Upload file and run" : "Upload Partner File"}</h2>
+          {!compact && <p style={subStyle}>Archive the original CSV/XLSX file and create a queued pipeline run.</p>}
         </div>
-        <Upload size={20} color="#162623" />
+        {!compact && <Upload size={20} color="#162623" />}
       </div>
+      {compact && !canRun && <p role="status" style={fieldHint}>Publish the pipeline to use the selected layout for a run.</p>}
       <form onSubmit={submit} style={formStyle}>
         <fieldset style={fieldsetStyle}>
           <legend>File intake details</legend>
           <div style={formGrid}>
-            <label style={labelStyle}>Partner<select value={partnerId} onChange={(event) => selectPartner(event.target.value)} style={inputStyle} required><option value="">Select partner</option>{partners.map((partner) => <option key={partner.id} value={partner.id}>{partner.name} ({partner.code})</option>)}</select></label>
-            <label style={labelStyle}>Campaign / product<select value={campaignId} onChange={(event) => setCampaignId(event.target.value)} style={inputStyle} required><option value="">Select campaign</option>{selectedPartner?.campaigns.map((campaign) => <option key={campaign.id} value={campaign.id}>{campaign.name} ({campaign.product_code})</option>)}</select>{selectedCampaign && <span style={selectedProductStyle}>Product: {selectedCampaign.product_code}</span>}</label>
+            {!compact && <label style={labelStyle}>Partner<select disabled={Boolean(fixedPartnerId)} value={partnerId} onChange={(event) => selectPartner(event.target.value)} style={inputStyle} required><option value="">Select partner</option>{partners.map((partner) => <option key={partner.id} value={partner.id}>{partner.name} ({partner.code})</option>)}</select></label>}
+            <label style={labelStyle}>Campaign<select value={campaignId} onChange={(event) => setCampaignId(event.target.value)} style={inputStyle} required><option value="">Select campaign</option>{selectedPartner?.campaigns.map((campaign) => <option key={campaign.id} value={campaign.id}>{campaign.name}</option>)}</select></label>
+            <label style={labelStyle}>Product<select value={productCode} onChange={(event) => setSelectedProduct(event.target.value)} style={inputStyle} required><option value="">Select product</option>{products.map((product) => <option key={product} value={product}>{product}</option>)}</select></label>
             <label style={labelStyle}>Received date<input type="date" max={todayIso} value={receivedDate} onChange={(event) => setReceivedDate(event.target.value)} style={inputStyle} required /><span style={fieldHint}>The date the partner file was received. Past dates are allowed.</span></label>
-            <label style={labelStyle}>Partner file<input id="partner-file-input" type="file" accept=".csv,.xlsx" onChange={(event) => void previewLayout(event.target.files?.[0] || null)} style={fileInputStyle} required />{file ? <span style={fileNameStyle}>{file.name} — {layoutPreview ? "headers inspected" : "inspecting headers..."}</span> : <span style={fieldHint}>CSV or XLSX, unchanged original file</span>}</label>
+            <label style={labelStyle}>Partner file<input id="partner-file-input" type="file" disabled={busy} accept=".csv,.xlsx" onChange={(event) => { const chosen = event.target.files?.[0] || null; if (compact) setFile(chosen); else void previewLayout(chosen); }} style={fileInputStyle} required />{file ? <span style={fileNameStyle}>{file.name} — {layoutPreview ? "headers inspected" : error ? "file rejected" : compact && !layoutId ? "choose a layout to check headers" : "inspecting headers..."}</span> : <span style={fieldHint}>CSV or XLSX, unchanged original file</span>}</label>
           </div>
         </fieldset>
         {file && layoutPreview && <fieldset style={fieldsetStyle}>
           <legend>File layout</legend>
           {layoutPreview.matching_layouts.length > 0 ? <>
-            <label style={labelStyle}>Approved layout for this file
+            {!compact && <label style={labelStyle}>Approved layout for this file
               <select value={selectedLayoutId} onChange={(event) => setSelectedLayoutId(event.target.value)} style={inputStyle}>
-                {layoutPreview.matching_layouts.map((item) => <option key={item.id} value={item.id}>{partners.find((partner) => partner.id === item.partner_id)?.name || "Partner"} — v{item.version} ({item.file_format})</option>)}
+                {layoutPreview.matching_layouts.map((item) => <option key={item.id} value={item.id}>{partners.find((partner) => partner.id === item.partner_id)?.name || "Partner"} — {item.display_name} ({item.file_format})</option>)}
               </select>
-            </label>
+            </label>}
             <span style={fieldHint}>Selected automatically from the file headers. This exact layout version will be used for the run.</span>
             <pre style={mappingPreviewStyle}>{JSON.stringify(layoutPreview.matching_layouts.find((item) => String(item.id) === selectedLayoutId)?.column_map || {}, null, 2)}</pre>
-          </> : <><span style={fieldHint}>No approved layout matches these headers. Review the suggested mapping in Layout Management, then activate a layout before uploading.</span>{allowSuppressionSelection && <button type="button" style={secondaryButtonStyle} onClick={() => document.getElementById("layout-management")?.scrollIntoView({ behavior: "smooth" })}>Review mapping</button>}</>}
+          </> : <><span style={fieldHint}>No approved layout matches these headers. Review the suggested mapping in Layout Management, then activate a layout before uploading.</span>{onConfigureLayout && <button type="button" style={secondaryButtonStyle} onClick={onConfigureLayout}>Open file layout configuration</button>}</>}
         </fieldset>}
         {allowSuppressionSelection && <fieldset style={fieldsetStyle}>
           <legend>Suppression lists for this run</legend>
@@ -182,7 +208,7 @@ export default function PartnerFileUploadPanel({ allowSuppressionSelection = fal
             </label>;
           })}</div>
         </fieldset>}
-        <div><button type="submit" disabled={busy} style={primaryButtonStyle}><Upload size={14} /> {busy ? "Uploading..." : "Upload and create run"}</button></div>
+        <div><button type="submit" disabled={busy||!selectedLayoutId||!canRun} style={primaryButtonStyle}><Upload size={14} /> {busy ? "Uploading..." : "Upload and run pipeline"}</button></div>
       </form>
       {layoutPreview && !selectedLayoutId && <div style={layoutReviewStyle}><strong>Layout review required</strong><span>Review and activate a compatible layout in Layout Management before uploading.</span><pre style={mappingPreviewStyle}>{JSON.stringify(layoutPreview.suggested_mapping, null, 2)}</pre>{layoutPreview.unmapped_columns.length > 0 && <span>Additional columns: {layoutPreview.unmapped_columns.join(", ")}</span>}</div>}
       {error && <p style={errorStyle}>{error}</p>}
@@ -193,6 +219,7 @@ export default function PartnerFileUploadPanel({ allowSuppressionSelection = fal
 }
 
 const panelStyle: React.CSSProperties = { background: "#FFFFFF", border: "1px solid #D5DDD6", borderRadius: 8, padding: 20, boxShadow: "0 1px 2px rgba(15,23,42,0.04)" };
+const compactPanelStyle: React.CSSProperties = { background: "#F8FBF8", border: "1px solid #C8D8CB", borderRadius: 8, padding: 12 };
 const headingStyle: React.CSSProperties = { margin: 0, fontSize: 17, color: "#0F172A" };
 const subStyle: React.CSSProperties = { margin: "5px 0 14px", color: "#475569", fontSize: 13, lineHeight: 1.45 };
 const sectionHeader: React.CSSProperties = { display: "flex", justifyContent: "space-between", gap: 12, alignItems: "flex-start" };
@@ -208,7 +235,6 @@ const suppressionGrid: React.CSSProperties = { display: "grid", gridTemplateColu
 const suppressionItem: React.CSSProperties = { display: "flex", alignItems: "flex-start", gap: 9, padding: 10, border: "1px solid #D5DDD6", borderRadius: 5, fontSize: 12, color: "#0F172A", cursor: "pointer" };
 const layoutReviewStyle: React.CSSProperties = { display: "grid", gap: 6, marginTop: 14, padding: 12, borderRadius: 6, border: "1px solid #C0E1D2", background: "#F1F8F3", color: "#28543B", fontSize: 12.5 };
 const mappingPreviewStyle: React.CSSProperties = { margin: 0, padding: 9, maxHeight: 130, overflow: "auto", background: "#FFFFFF", border: "1px solid #D5DDD6", borderRadius: 4, fontSize: 11 };
-const selectedProductStyle: React.CSSProperties = { color: "#475569", fontSize: 11.5, fontWeight: 500 };
 const buttonBase = { display: "inline-flex", alignItems: "center", gap: 6, borderRadius: 5, padding: "7px 11px", fontSize: 12, fontWeight: 600, cursor: "pointer" };
 const primaryButtonStyle: React.CSSProperties = { ...buttonBase, border: "1px solid #162623", background: "#162623", color: "#F6F4E8" };
 const secondaryButtonStyle: React.CSSProperties = { ...buttonBase, width: "fit-content", border: "1px solid #B8C9C0", background: "#FFFFFF", color: "#162623" };

@@ -59,3 +59,23 @@ def test_first_admin_can_register_in_empty_installation() -> None:
         assert result.user.role == "ADMIN"
         assert db.query(User).filter(User.role == "ADMIN").count() == 1
     engine.dispose()
+
+
+def test_campaign_creator_owns_campaign_writes():
+    with TestClient(app) as client:
+        login = client.post("/api/v1/auth/login", json={"email": "admin@marketflow.local", "password": "MarketFlow!2026"})
+        admin = {"Authorization": "Bearer " + login.json()["access_token"]}
+        account = client.post("/api/v1/auth/register", json={"email": f"creator-{uuid.uuid4().hex}@example.com",
+                              "full_name": "Test Creator", "role": "CAMPAIGN_CREATOR", "password": "StrongPass!2026"})
+        creator = {"Authorization": "Bearer " + account.json()["access_token"]}
+        partner = client.get("/api/v1/partners", headers=admin).json()[0]
+        data = {"name": "Role check", "partner_id": partner["id"], "product_code": "TEST",
+                "max_mail_quantity": 10, "control_group_pct": 0, "drop_date": "2027-01-01"}
+        url = "/api/v1/campaigns"
+        assert client.post(url, headers=admin, json=data).status_code == 403
+        created = client.post(url, headers=creator, json=data)
+        assert created.status_code == 201, created.text
+        item = f"{url}/{created.json()['id']}"
+        assert client.put(item, headers=admin, json={"name": "Changed"}).status_code == 403
+        assert client.put(item, headers=creator, json={"name": "Changed"}).status_code == 200
+        assert any(c["id"] == created.json()["id"] for c in client.get(url, headers=admin).json())

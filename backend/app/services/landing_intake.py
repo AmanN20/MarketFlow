@@ -9,7 +9,7 @@ import re
 from sqlalchemy.orm import Session
 from croniter import croniter
 
-from app.api.v1.runs import SUPPORTED_EXTENSIONS, _inspect_file, _intake_reason, _matching_layouts
+from app.api.v1.runs import SUPPORTED_EXTENSIONS, intake_context, check_file, _inspect_file, _intake_reason, _matching_layouts
 from app.db.models import (
     Campaign,
     LandingFile,
@@ -18,6 +18,8 @@ from app.db.models import (
     RulesetVersion,
     Run,
 )
+from app.services.rulesets import published_ruleset_for
+from app.services.pipelines import latest, pin_pipeline, stage_settings
 from app.services.audit import log_audit
 from app.services.notifications import notify_run_event
 from app.services.storage import storage_client
@@ -58,27 +60,21 @@ def _create_run(
 ) -> tuple[Run, str | None]:
     file_name = PurePosixPath(object_key).name
     extension = PurePosixPath(file_name).suffix.lower()
-    ruleset = (
-        db.query(RulesetVersion)
-        .filter(RulesetVersion.status == "PUBLISHED", RulesetVersion.is_active.is_(True))
-        .order_by(RulesetVersion.version_number.desc())
-        .first()
-    )
+    ruleset = published_ruleset_for(db)
     if not ruleset:
         raise ValueError("No published ruleset is available for automated intake")
-    layout = (
-        db.query(PartnerLayout)
-        .filter(PartnerLayout.partner_id == partner.id, PartnerLayout.is_active.is_(True))
-        .order_by(PartnerLayout.version.desc())
-        .first()
-    )
+    pipeline, layout, policy, fixed = intake_context(db, partner.id)
     try:
-        columns, row_count = _inspect_file(data, extension)
-    except Exception:
-        columns, row_count = [], 0
-    matches = _matching_layouts(db, partner.id, extension, columns, ruleset) if columns and row_count else []
-    layout = next((candidate for candidate in matches if candidate.partner_id == partner.id), layout)
-    rejection_reason = _intake_reason(data, extension, layout, ruleset)
+        if policy:
+            check_file(file_name, len(data), layout, policy)
+        columns, row_count = _inspect_file(data, extension, policy)
+        matches = _matching_layouts(db, partner.id, extension, columns, ruleset, fixed_layout=fixed)
+        layout = next((candidate for candidate in matches if candidate.partner_id == partner.id), layout)
+        if fixed and not matches:
+            raise ValueError("File headers do not match the published Widget 1 layout.")
+        rejection_reason = _intake_reason(data, extension, layout, ruleset, (columns, row_count))
+    except Exception as exc:
+        rejection_reason = str(exc) if isinstance(exc, ValueError) else "File is corrupt or unreadable"
     checksum = storage_client.sha256_bytes(data)
     storage_uri = storage_client.put_bytes(
         f"raw/{partner.id}/{campaign.id}/automated_{checksum[:16]}_{_safe_name(file_name)}", data
@@ -105,6 +101,7 @@ def _create_run(
     )
     db.add(run)
     db.flush()
+    pin_pipeline(db, run, pipeline)
     log_audit(
         db,
         user_id=None,

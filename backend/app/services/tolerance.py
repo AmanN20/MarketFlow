@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app.db.models import Run, RunStepMetric, ToleranceRule
+from app.db.models import ApprovalRequest, Run, RunStepMetric, ToleranceRule
 
 
 @dataclass(frozen=True)
@@ -117,7 +117,14 @@ def evaluate_run_tolerances(db: Session, *, run_id: str) -> list[ToleranceResult
             stop_threshold_pct=rule.stop_threshold_pct,
             tolerance_rule_id=rule.id,
         ))
-    stop_result = next((result for result in results if result.tolerance_status == "STOP"), None)
+    breaches = [result for result in results if result.tolerance_status == "STOP"]
+    approved = set()
+    if breaches:
+        decisions = db.query(ApprovalRequest.payload_json).filter_by(
+            entity_type="RUN_OVERRIDE", entity_id=run.id, status="APPROVED")
+        approved = {payload.get("stop_step") for (payload,) in decisions
+                    if payload and payload.get("requested_decision") == "APPROVE"}
+    stop_result = next((result for result in breaches if result.step_name not in approved), None)
     if stop_result and run.status not in {"REJECTED_BY_USER", "COMPLETED"}:
         run.status = "NEEDS_REVIEW"
         run.current_step = stop_result.step_name

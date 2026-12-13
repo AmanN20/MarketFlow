@@ -77,6 +77,12 @@ class UserPartnerAccess(Base):
 class PartnerLayout(Base):
     __tablename__ = "partner_layouts"
 
+    name: Mapped[str] = mapped_column(String(120), default="File layout", server_default="File layout")
+
+    @property
+    def display_name(self) -> str:
+        return f"{self.partner.name} v{self.version}"
+
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     partner_id: Mapped[int] = mapped_column(ForeignKey("partners.id"), nullable=False, index=True)
     version: Mapped[int] = mapped_column(Integer, default=1)
@@ -241,8 +247,56 @@ class PriorResponder(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
 
 
+class PipelineVersion(Base):
+    __tablename__ = "pipeline_versions"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    partner_id: Mapped[int] = mapped_column(ForeignKey("partners.id"), index=True)
+    status: Mapped[str] = mapped_column(String(16))
+    steps: Mapped[list] = mapped_column(JSON)
+    member_action: Mapped[str] = mapped_column(String(32))
+
+
+class WidgetRelease(Base):
+    __tablename__ = "widget_releases"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    partner_id: Mapped[int | None] = mapped_column(ForeignKey("partners.id"), index=True)
+    step: Mapped[str] = mapped_column(String(32))
+    name: Mapped[str] = mapped_column(String(100))
+    category: Mapped[str] = mapped_column(String(40))
+    version: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(16))
+    settings: Mapped[dict] = mapped_column(JSON)
+
+
+class PipelineWidget(Base):
+    __tablename__ = "pipeline_widgets"
+
+    pipeline_id: Mapped[int] = mapped_column(ForeignKey("pipeline_versions.id"), primary_key=True)
+    step: Mapped[str] = mapped_column(String(32), primary_key=True)
+    widget_id: Mapped[int] = mapped_column(ForeignKey("widget_releases.id"))
+
+
+class PipelineConfiguration(Base):
+    __tablename__ = "pipeline_configurations"
+
+    pipeline_id: Mapped[int] = mapped_column(ForeignKey("pipeline_versions.id"), primary_key=True)
+    stages: Mapped[dict] = mapped_column(JSON)
+
+
+class RunPipeline(Base):
+    __tablename__ = "run_pipelines"
+
+    run_id: Mapped[str] = mapped_column(ForeignKey("runs.id"), primary_key=True)
+    version_id: Mapped[int] = mapped_column(ForeignKey("pipeline_versions.id"))
+    member_sources: Mapped[dict] = mapped_column(JSON)
+
+
 class Run(Base):
     __tablename__ = "runs"
+
+    pipeline_binding: Mapped[RunPipeline | None] = relationship()
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     partner_id: Mapped[int] = mapped_column(ForeignKey("partners.id"), nullable=False, index=True)
@@ -355,6 +409,7 @@ class ProspectRecord(Base):
     first_name: Mapped[str | None] = mapped_column(PIIString(), nullable=True)
     last_name: Mapped[str | None] = mapped_column(PIIString(), nullable=True)
     address_1: Mapped[str | None] = mapped_column(PIIString(), nullable=True)
+    address_2: Mapped[str | None] = mapped_column(PIIString(), nullable=True)
     city: Mapped[str | None] = mapped_column(PIIString(), nullable=True)
     state: Mapped[str | None] = mapped_column(PIIString(), nullable=True)
     zip_code: Mapped[str | None] = mapped_column(PIIString(), nullable=True)
@@ -416,3 +471,57 @@ def prevent_audit_update(_, __, ___) -> None:
 @event.listens_for(AuditLog, "before_delete")
 def prevent_audit_delete(_, __) -> None:
     raise RuntimeError("Audit logs are append-only and cannot be deleted")
+class MemberPopulation(Base):
+    __tablename__ = "member_populations"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    partner_id: Mapped[int] = mapped_column(ForeignKey("partners.id"), index=True)
+    filename: Mapped[str] = mapped_column(String(255))
+    status: Mapped[str] = mapped_column(String(16), default="DRAFT")
+    record_count: Mapped[int] = mapped_column(Integer)
+    rows: Mapped[list] = mapped_column(EncryptedJSON())
+
+
+class MediaLinkTable(Base):
+    __tablename__ = "media_link_tables"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    partner_id: Mapped[int] = mapped_column(ForeignKey("partners.id"), index=True)
+    filename: Mapped[str] = mapped_column(String(255))
+    status: Mapped[str] = mapped_column(String(16), default="DRAFT")
+    record_count: Mapped[int] = mapped_column(Integer)
+    rows: Mapped[list] = mapped_column(EncryptedJSON())
+
+
+class SeedAddressFile(Base):
+    __tablename__ = "seed_address_files"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    partner_id: Mapped[int] = mapped_column(ForeignKey("partners.id"), index=True)
+    filename: Mapped[str] = mapped_column(String(255))
+    status: Mapped[str] = mapped_column(String(16), default="DRAFT")
+    record_count: Mapped[int] = mapped_column(Integer)
+    rows: Mapped[list] = mapped_column(EncryptedJSON())
+
+
+class ClientInstructions(Base):
+    __tablename__ = "csi_flags"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    partner_id: Mapped[int] = mapped_column(ForeignKey("partners.id"), index=True)
+    status: Mapped[str] = mapped_column(String(16))
+    flags: Mapped[dict] = mapped_column(JSON)
+
+
+class RunInstructions(Base):
+    __tablename__ = "run_client_instructions"
+
+    run_id: Mapped[str] = mapped_column(ForeignKey("runs.id"), primary_key=True)
+    instructions_id: Mapped[int] = mapped_column(ForeignKey("csi_flags.id"))
+
+
+class LayoutIntakePolicy(Base):
+    __tablename__ = "layout_intake_policies"
+
+    layout_id: Mapped[int] = mapped_column(ForeignKey("partner_layouts.id"), primary_key=True)
+    settings: Mapped[dict] = mapped_column(JSON)

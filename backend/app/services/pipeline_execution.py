@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from datetime import date
+import calendar
 import hashlib
 import io
 import json
@@ -14,9 +15,17 @@ import polars as pl
 from openpyxl import load_workbook
 
 from app.db.models import (
+    ClientInstructions,
+    RunInstructions,
+    SeedAddressFile,
+    MediaLinkTable,
+    MemberPopulation,
     Campaign,
     Partner,
     PartnerLayout,
+    PipelineVersion,
+    Policyholder,
+    RunPipeline,
     ProspectRecord,
     RecordLineage,
     ReferenceVersion,
@@ -33,23 +42,13 @@ from app.services.match_key import generate_match_key
 from app.services.ncoa import process_ncoa_records
 from app.services.notifications import notify_run_event
 from app.services.storage import storage_client
-from app.services.suppression import suppress_run
+from app.services.suppression import build_match_key, suppress_run
+from app.services.pipelines import stage_settings
+from app.services.pipeline_stages import DEFAULT_STEPS
 from app.services.tolerance import evaluate_run_tolerances
-from app.services.validation import persist_validation_result, validate_records
+from app.services.phase_rules import triggered_rules
+from app.services.validation import ValidationResult, persist_validation_result, validate_records
 
-
-PIPELINE_STEPS = (
-    "INTAKE",
-    "VALIDATION",
-    "HYGIENE",
-    "CASS",
-    "NCOA",
-    "MATCH_KEY",
-    "DEDUPLICATION",
-    "SUPPRESSION",
-    "SELECTION",
-    "OUTPUT",
-)
 
 # These are the standard mailing attributes retained by ProspectRecord.  Pipeline
 # control fields (status, match key, score, decile, and record id) stay in the
@@ -120,9 +119,16 @@ def _is_checkpointed(db, run_id: str, step: str) -> bool:
     )
 
 
-def _load_input(run: Run, layout: PartnerLayout) -> list[dict]:
+from app.services.file_intake import policy_for, read_csv
+
+
+def _load_input(run: Run, layout: PartnerLayout, policy=None) -> list[dict]:
     data = storage_client.get_bytes(run.raw_file_uri)
     if run.raw_file_name.lower().endswith(".csv"):
+        if policy:
+            headers, rows = read_csv(data, policy)
+            names = {col.casefold(): col for col in headers}
+            return [{target: row.get(names.get(source.casefold())) for source, target in layout.column_map_json.items()} for row in rows]
         frame = pl.read_csv(io.BytesIO(data), infer_schema_length=0)
     else:
         workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
@@ -154,6 +160,7 @@ def _record_dict(record: ProspectRecord) -> dict:
         "first_name": record.first_name,
         "last_name": record.last_name,
         "address_1": record.address_1,
+        "address_2": record.address_2,
         "city": record.city,
         "state": record.state,
         "zip": record.zip_code,
@@ -167,6 +174,7 @@ def _update_record(record: ProspectRecord, values: dict) -> None:
         "first_name",
         "last_name",
         "address_1",
+        "address_2",
         "city",
         "state",
         "zip",
@@ -219,8 +227,16 @@ def _key_code(campaign: Campaign, partner: Partner, decile: int) -> str:
     return f"{campaign_token}_{partner_token}_{decile}"
 
 
-def _run_selection(db, run: Run, campaign: Campaign, ruleset: RulesetVersion) -> dict:
+def _run_selection(db, run: Run, campaign: Campaign, ruleset: RulesetVersion, *, seed_config=None) -> dict:
     records = _passed_records(db, run.id)
+    cap = campaign.max_mail_quantity
+    seeds = []
+    if seed_config:
+        seed_ids = {line.record_id for line in db.query(RecordLineage.record_id).filter_by(run_id=run.id, step_name="SEED_BUILD", status="PASSED")}
+        seeds = [record for record in records if record.id in seed_ids]
+        records = [record for record in records if record.id not in seed_ids]
+        if seed_config["cap_mode"] == "inside":
+            cap -= len(seeds)
     partner = db.query(Partner).filter(Partner.id == run.partner_id).first()
     if partner is None:
         raise ValueError("Partner is unavailable for key-code assignment")
@@ -286,7 +302,7 @@ def _run_selection(db, run: Run, campaign: Campaign, ruleset: RulesetVersion) ->
             control_count += 1
             lineage_status = "CONTROL_GROUP"
             lineage_reason = record.reason_code
-        elif mailed_count < campaign.max_mail_quantity:
+        elif mailed_count < cap:
             record.status = "MAILED"
             record.key_code = _key_code(campaign, partner, record.decile)
             record.reason_code = None
@@ -318,16 +334,21 @@ def _run_selection(db, run: Run, campaign: Campaign, ruleset: RulesetVersion) ->
             status=lineage_status,
             reason=lineage_reason,
         )
+    for record in seeds:
+        record.status = "MAILED"
+        record.final_step = "SELECTION"
+        record.key_code = _key_code(campaign, partner, 0)
+        _lineage(db, record, "SELECTION", {}, {"test_copy": True, "key_code": record.key_code})
     return {
-        "in_count": len(records),
-        "passed_count": mailed_count,
+        "in_count": len(records) + len(seeds),
+        "passed_count": mailed_count + len(seeds),
         "changed_count": len(records),
         "rejected_count": over_cap_count,
         "control_group_count": control_count,
     }
 
 
-def _write_outputs(db, run: Run) -> dict:
+def _write_outputs(db, run: Run, *, spoken_keys=False, media_link=False, seed_config=None) -> dict:
     records = (
         db.query(ProspectRecord)
         .filter(ProspectRecord.run_id == run.id)
@@ -338,7 +359,7 @@ def _write_outputs(db, run: Run) -> dict:
         return {
             "first_name": record.first_name,
             "last_name": record.last_name,
-            "address_1": record.address_1,
+            "address_1": " ".join(part for part in (record.address_1, record.address_2) if part),
             "city": record.city,
             "state": record.state,
             "zip": record.zip_code,
@@ -369,7 +390,33 @@ def _write_outputs(db, run: Run) -> dict:
         # Supplying a schema keeps empty output files useful and predictable.
         return pl.DataFrame(rows, schema={field: pl.String for field in fields}).write_csv()
 
-    mail = write_csv(mail_rows, MAIL_OUTPUT_FIELDS)
+    mail_fields = MAIL_OUTPUT_FIELDS
+    if spoken_keys:
+        keys = {line.record_id: line.after_snapshot_json["spoken_key"] for line in db.query(RecordLineage)
+                .filter_by(run_id=run.id, step_name="SPOKEN_KEY")}
+        mail_rows = [{**mailing_fields(record), "spoken_key": keys[record.id]} for record in records if record.status == "MAILED"]
+        mail_fields += ("spoken_key",)
+    if media_link:
+        media = {line.record_id: line.after_snapshot_json for line in db.query(RecordLineage)
+                 .filter_by(run_id=run.id, step_name="MEDIA_LINK")}
+        for row, record in zip(mail_rows, (r for r in records if r.status == "MAILED")):
+            row.update(media[record.id])
+        mail_fields += ("media_code", "package_code", "offer_code")
+    if seed_config:
+        seed_ids = {line.record_id for line in db.query(RecordLineage.record_id).filter_by(
+            run_id=run.id, step_name="SEED_BUILD", status="PASSED")}
+        customers, seeds = [], []
+        for row, record in zip(mail_rows, (r for r in records if r.status == "MAILED")):
+            (seeds if record.id in seed_ids else customers).append(row)
+        interval = seed_config["interval"]
+        mail_rows = []
+        start = 0
+        for seed in seeds:
+            mail_rows.extend(customers[start:start + interval])
+            mail_rows.append(seed)
+            start += interval
+        mail_rows.extend(customers[start:])
+    mail = write_csv(mail_rows, mail_fields)
     rejects = write_csv(reject_rows, REJECT_OUTPUT_FIELDS)
     run.mail_file_uri = storage_client.put_bytes(f"runs/{run.id}/mail.csv", mail.encode())
     run.rejects_file_uri = storage_client.put_bytes(f"runs/{run.id}/rejects.csv", rejects.encode())
@@ -387,7 +434,7 @@ def execute_pipeline(run_id: str) -> dict:
         run = db.query(Run).filter(Run.id == run_id).first()
         if run is None:
             return {"run_id": run_id, "status": "MISSING"}
-        if run.status in {"COMPLETED", "REJECTED_BY_USER", "REJECTED_INTAKE"}:
+        if run.status in {"COMPLETED", "NEEDS_REVIEW", "REJECTED_BY_USER", "REJECTED_INTAKE"}:
             return {"run_id": run.id, "status": run.status}
         ruleset = (
             db.query(RulesetVersion).filter(RulesetVersion.id == run.ruleset_version_id).first()
@@ -407,30 +454,47 @@ def execute_pipeline(run_id: str) -> dict:
         db.commit()
         logger.info("pipeline_run_started", run_id=run.id, partner_id=run.partner_id, current_step=run.current_step)
 
-        if not _is_checkpointed(db, run.id, "INTAKE"):
+        def execute_intake():
             started = time.monotonic()
-            rows = _load_input(run, layout)
+            total = len(_load_input(run, layout, policy_for(db, layout)))
+            if population:
+                total += population.record_count
+            if seed_file:
+                total += seed_file.record_count
             _checkpoint(
                 db,
                 run,
                 "INTAKE",
                 counts={
-                    "in_count": len(rows),
-                    "passed_count": len(rows),
+                    "in_count": total,
+                    "passed_count": total,
                     "changed_count": 0,
                     "rejected_count": 0,
                 },
                 started=started,
             )
             db.commit()
-        if run.status == "NEEDS_REVIEW":
-            return {"run_id": run.id, "status": run.status, "current_step": run.current_step}
-        if not _is_checkpointed(db, run.id, "VALIDATION"):
+
+        def execute_validation():
             started = time.monotonic()
-            rows = _load_input(run, layout)
-            results = validate_records(rows, ruleset.validation_rules_json or {})
-            [
-                persist_validation_result(
+            rows = _load_input(run, layout, policy_for(db, layout))
+            prospect_count = len(rows)
+            if population:
+                rows.extend({**row, "partner_customer_id": row["member_id"]} for row in population.rows)
+            seed_start = len(rows)
+            if seed_file:
+                rows.extend({**row, "partner_customer_id": f"SEED-{seed_file.id}-{i}"} for i, row in enumerate(seed_file.rows, 1))
+            rules = widget_rules("VALIDATION").validation_rules_json or {}
+            results = validate_records(rows, rules)
+            for index, rule, matches in triggered_rules(rows, rules.get("phase_rules", []), "before"):
+                reason = f"BEFORE_RULE_{index}"
+                if rule.action == "alert":
+                    notify_run_event(db, run, "PHASE_RULE_ALERT", step_name=reason)
+                else:
+                    for i in matches:
+                        results[i] = ValidationResult("REJECTED", (*results[i].reason_codes, reason))
+            for index, (row, result) in enumerate(zip(rows, results)):
+                record = persist_validation_result(
                     db,
                     run_id=run.id,
                     partner_id=run.partner_id,
@@ -438,8 +502,13 @@ def execute_pipeline(run_id: str) -> dict:
                     record=row,
                     result=result,
                 )
-                for index, (row, result) in enumerate(zip(rows, results))
-            ]
+                if index >= seed_start:
+                    _lineage(db, record, "SEED_INPUT", {}, {"file_id": seed_file.id, "source_row": index - seed_start + 2})
+                elif index >= prospect_count:
+                    _lineage(db, record, "MEMBER_INPUT", {}, {
+                        "population_id": population.id, "source_row": index - prospect_count + 2,
+                        "member_id": row["member_id"], "product": row["product_code"],
+                    })
             _checkpoint(
                 db,
                 run,
@@ -453,13 +522,12 @@ def execute_pipeline(run_id: str) -> dict:
                 started=started,
             )
             db.commit()
-        if run.status == "NEEDS_REVIEW":
-            return {"run_id": run.id, "status": run.status, "current_step": run.current_step}
-        if not _is_checkpointed(db, run.id, "HYGIENE"):
+
+        def execute_hygiene():
             started = time.monotonic()
             records = _passed_records(db, run.id)
             results = standardize_records(
-                [_record_dict(record) for record in records], ruleset.hygiene_rules_json or {}
+                [_record_dict(record) for record in records], widget_rules("HYGIENE").hygiene_rules_json or {}
             )
             changed = 0
             for record, result in zip(records, results):
@@ -480,9 +548,8 @@ def execute_pipeline(run_id: str) -> dict:
                 started=started,
             )
             db.commit()
-        if run.status == "NEEDS_REVIEW":
-            return {"run_id": run.id, "status": run.status, "current_step": run.current_step}
-        if not _is_checkpointed(db, run.id, "CASS"):
+
+        def execute_cass():
             started = time.monotonic()
             records = _passed_records(db, run.id)
             version_id = int((run.reference_version_ids or {}).get("CASS", 0))
@@ -494,7 +561,7 @@ def execute_pipeline(run_id: str) -> dict:
                 if reference_version and reference_version.storage_uri.endswith(".parquet")
                 else pl.read_csv(
                     io.BytesIO(storage_client.get_bytes(reference_version.storage_uri)),
-                    infer_schema_length=100,
+                    infer_schema=False,
                 )
                 if reference_version
                 else pl.DataFrame()
@@ -510,8 +577,8 @@ def execute_pipeline(run_id: str) -> dict:
                 before = _record_dict(record)
                 _update_record(record, result.processed_record)
                 changed += result.changed
-                if result.dpv_status == "NOT_DELIVERABLE":
-                    record.status = "FAILED_CASS"
+                if result.dpv_status in {"UNVERIFIED", "NOT_DELIVERABLE"}:
+                    record.status = "UNVERIFIED" if result.dpv_status == "UNVERIFIED" else "FAILED_CASS"
                     record.final_step = "CASS"
                     record.reason_code = result.reason_code
                     record.reason_codes_json = [result.reason_code] if result.reason_code else []
@@ -538,9 +605,8 @@ def execute_pipeline(run_id: str) -> dict:
                 started=started,
             )
             db.commit()
-        if run.status == "NEEDS_REVIEW":
-            return {"run_id": run.id, "status": run.status, "current_step": run.current_step}
-        if not _is_checkpointed(db, run.id, "NCOA"):
+
+        def execute_ncoa():
             started = time.monotonic()
             records = _passed_records(db, run.id)
             version_id = int((run.reference_version_ids or {}).get("NCOA", 0))
@@ -557,6 +623,14 @@ def execute_pipeline(run_id: str) -> dict:
                 if reference_version
                 else pl.DataFrame()
             )
+            months = flags.get("ncoa_months")
+            if months and "move_date" in reference.columns:
+                as_of = date.fromisoformat(run.received_date[:10])
+                year, month_index = divmod(as_of.year * 12 + as_of.month - 1 - months, 12)
+                month = month_index + 1
+                cutoff = date(year, month, min(as_of.day, calendar.monthrange(year, month)[1]))
+                moved = pl.col("move_date").cast(pl.String).str.to_date("%Y-%m-%d", strict=False)
+                reference = reference.filter(moved.is_between(cutoff, as_of))
             results = process_ncoa_records(
                 [_record_dict(record) for record in records],
                 reference,
@@ -583,15 +657,14 @@ def execute_pipeline(run_id: str) -> dict:
                 started=started,
             )
             db.commit()
-        if run.status == "NEEDS_REVIEW":
-            return {"run_id": run.id, "status": run.status, "current_step": run.current_step}
-        if not _is_checkpointed(db, run.id, "MATCH_KEY"):
+
+        def execute_match_key():
             started = time.monotonic()
             records = _passed_records(db, run.id)
             changed = 0
             for record in records:
                 result = generate_match_key(
-                    _record_dict(record), ruleset.match_key_config_json or {}
+                    _record_dict(record), widget_rules("MATCH_KEY").match_key_config_json or {}
                 )
                 before = record.match_key
                 record.match_key = result.match_key
@@ -612,12 +685,11 @@ def execute_pipeline(run_id: str) -> dict:
                 started=started,
             )
             db.commit()
-        if run.status == "NEEDS_REVIEW":
-            return {"run_id": run.id, "status": run.status, "current_step": run.current_step}
-        if not _is_checkpointed(db, run.id, "DEDUPLICATION"):
+
+        def execute_deduplication():
             started = time.monotonic()
             summary = deduplicate_run(
-                db, run_id=run.id, match_key_config=ruleset.match_key_config_json or {}
+                db, run_id=run.id, match_key_config=widget_rules("DEDUPLICATION").match_key_config_json or {}
             )
             _checkpoint(
                 db,
@@ -632,9 +704,8 @@ def execute_pipeline(run_id: str) -> dict:
                 started=started,
             )
             db.commit()
-        if run.status == "NEEDS_REVIEW":
-            return {"run_id": run.id, "status": run.status, "current_step": run.current_step}
-        if not _is_checkpointed(db, run.id, "SUPPRESSION"):
+
+        def execute_suppression():
             started = time.monotonic()
             summary = suppress_run(db, run_id=run.id, partner_id=run.partner_id)
             _checkpoint(
@@ -650,19 +721,245 @@ def execute_pipeline(run_id: str) -> dict:
                 started=started,
             )
             db.commit()
-        if run.status == "NEEDS_REVIEW":
-            return {"run_id": run.id, "status": run.status, "current_step": run.current_step}
-        if not _is_checkpointed(db, run.id, "SELECTION"):
+
+        def execute_tolerance():
             started = time.monotonic()
-            counts = _run_selection(db, run, campaign, ruleset)
+            survivors = db.query(ProspectRecord.id).filter_by(run_id=run.id, status="PASSED").count()
+            # Recording a checkpoint evaluates the pinned tolerances for all steps.
+            _checkpoint(db, run, "TOLERANCE", counts={"in_count": survivors, "passed_count": survivors}, started=started)
+            db.commit()
+
+        def execute_selection():
+            started = time.monotonic()
+            counts = _run_selection(db, run, campaign, widget_rules("SELECTION"), seed_config=seed_config)
             _checkpoint(db, run, "SELECTION", counts=counts, started=started)
             db.commit()
-        if run.status == "NEEDS_REVIEW":
-            return {"run_id": run.id, "status": run.status, "current_step": run.current_step}
-        if not _is_checkpointed(db, run.id, "OUTPUT"):
+
+        def execute_output():
             started = time.monotonic()
-            counts = _write_outputs(db, run)
+            counts = _write_outputs(db, run, spoken_keys="SPOKEN_KEY" in steps, media_link="MEDIA_LINK" in steps, seed_config=seed_config)
             _checkpoint(db, run, "OUTPUT", counts=counts, started=started)
+            db.commit()
+
+        instructions = db.get(RunInstructions, run.id)
+        flags = db.get(ClientInstructions, instructions.instructions_id).flags if instructions else {}
+        binding = db.get(RunPipeline, run.id)
+        version = db.get(PipelineVersion, binding.version_id) if binding else None
+        steps = version.steps if version else DEFAULT_STEPS
+
+        widgets = stage_settings(db, version)
+
+        seed_config = widgets.get("SEED_BUILD")
+        seed_file = db.get(SeedAddressFile, seed_config["seed_id"]) if seed_config else None
+        population = None
+        if "UNIVERSE" in steps:
+            population = db.query(MemberPopulation).filter_by(id=widgets["UNIVERSE"]["population_id"],
+                                                              partner_id=run.partner_id, status="PUBLISHED").one()
+
+        def execute_universe():
+            started = time.monotonic()
+            inputs = {line.record_id: line.after_snapshot_json for line in db.query(RecordLineage).filter_by(
+                run_id=run.id, step_name="MEMBER_INPUT")}
+            records = _passed_records(db, run.id)
+            survivors = {}
+            memberships = {}
+            merged = 0
+            for record in records:
+                key = build_match_key(_record_dict(record))
+                origin = inputs.get(record.id)
+                if origin:
+                    memberships.setdefault(key, []).append(origin)
+                    if key in survivors:
+                        record.status = "DUPLICATE"
+                        record.final_step = "UNIVERSE"
+                        record.reason_code = "POPULATION_OVERLAP"
+                        record.reason_codes_json = [record.reason_code]
+                        record.survivor_record_id = survivors[key].id
+                        _lineage(db, record, "UNIVERSE", {}, {"survivor": survivors[key].id},
+                                 status=record.status, reason=record.reason_code)
+                        merged += 1
+                        continue
+                survivors.setdefault(key, record)
+            for record in records:
+                if record.status == "PASSED":
+                    matches = memberships.get(build_match_key(_record_dict(record)), [])
+                    _lineage(db, record, "UNIVERSE", {}, {"members": matches})
+            _checkpoint(db, run, "UNIVERSE", counts={"in_count": len(records),
+                        "passed_count": len(records) - merged, "rejected_count": merged}, started=started)
+            db.commit()
+
+        def widget_rules(step):
+            widget = widgets.get(step)
+            if widget and widget.get("ruleset_id"):
+                return db.get(RulesetVersion, widget["ruleset_id"])
+            return ruleset
+
+        def execute_state_filter():
+            started = time.monotonic()
+            settings = widgets.get("STATE_FILTER", {})
+            if flags.get("state_mode") == "disabled":
+                settings = {"states": []}
+            elif flags.get("state_mode") in ("include", "exclude"):
+                settings = {"states": flags["states"], "mode": flags["state_mode"]}
+            states = set(settings.get("states", run.campaign_target_states_json or []))
+            records = _passed_records(db, run.id)
+            rejected = 0
+            for record in records:
+                included = (record.state or "").strip().upper() in states
+                if states and included != (settings.get("mode", "include") == "include"):
+                    record.status = "SUPPRESSED"
+                    record.reason_code = "STATE_FILTER_EXCLUDED"
+                    record.reason_codes_json = [record.reason_code]
+                    record.final_step = "STATE_FILTER"
+                    rejected += 1
+                _lineage(db, record, "STATE_FILTER", {}, {"pipeline_version_id": version.id, "state": record.state},
+                         status=record.status, reason=record.reason_code)
+            _checkpoint(db, run, "STATE_FILTER", counts={"in_count": len(records), "passed_count": len(records)-rejected,
+                        "changed_count": 0, "rejected_count": rejected}, started=started)
+            db.commit()
+
+        def execute_member_match():
+            started = time.monotonic()
+            widget = widgets.get("MEMBER_MATCH")
+            action = widget.get("action", version.member_action) if widget else version.member_action
+            sources = binding.member_sources
+            if not sources and not population:
+                raise ValueError("Member Match requires a published policyholder list.")
+            assembled = {line.record_id: line.after_snapshot_json.get("members", []) for line in
+                         db.query(RecordLineage).filter_by(run_id=run.id, step_name="UNIVERSE")} if population else {}
+            holdings = {}
+            members = db.query(Policyholder.match_key, Policyholder.reference_version_id).filter(
+                Policyholder.reference_version_id.in_([int(key) for key in sources]),
+                (Policyholder.partner_id == run.partner_id) | Policyholder.partner_id.is_(None),
+            )
+            for key, source_id in members:
+                holdings.setdefault(key, set()).add(sources[str(source_id)])
+            records = _passed_records(db, run.id)
+            rejected = 0
+            for record in records:
+                products = holdings.get(build_match_key(_record_dict(record)), set())
+                matched = assembled.get(record.id, [])
+                products = products.union(m["product"] for m in matched)
+                reason = None
+                if products and action == "exclude_members":
+                    reason = "EXISTING_MEMBER"
+                elif action == "exclude_product_owners" and run.product_code in products:
+                    reason = "ALREADY_OWNS_PRODUCT"
+                if reason:
+                    rejected += 1
+                    record.status = "SUPPRESSED"
+                    record.final_step = "MEMBER_MATCH"
+                    record.reason_code = reason
+                    record.reason_codes_json = [reason]
+                _lineage(db, record, "MEMBER_MATCH", {}, {
+                    "stream": "MEMBER" if products else "PROSPECT",
+                    "member_ids": sorted({m["member_id"] for m in matched}),
+                    "known_products": sorted(product for product in products if product),
+                }, status=record.status, reason=reason)
+            _checkpoint(db, run, "MEMBER_MATCH", counts={
+                "in_count": len(records), "passed_count": len(records) - rejected,
+                "changed_count": 0, "rejected_count": rejected,
+            }, started=started)
+            db.commit()
+
+        def execute_post_audit():
+            started = time.monotonic()
+            records = _passed_records(db, run.id)
+            rows = [_record_dict(record) for record in records]
+            rules = widget_rules("POST_AUDIT").validation_rules_json or {}
+            rejected = set()
+            for index, rule, matches in triggered_rules(rows, rules.get("phase_rules", []), "after"):
+                reason = f"AFTER_RULE_{index}"
+                if rule.action == "alert":
+                    notify_run_event(db, run, "PHASE_RULE_ALERT", step_name=reason)
+                for i in matches:
+                    record = records[i]
+                    if rule.action == "drop":
+                        rejected.add(i)
+                        record.status = "REJECTED"
+                        record.final_step = "POST_AUDIT"
+                        record.reason_codes_json = [*(record.reason_codes_json or []), reason]
+                        record.reason_code = record.reason_codes_json[0]
+                    _lineage(db, record, "POST_AUDIT", {}, {"rule": index, "action": rule.action},
+                             status=record.status, reason=reason)
+            _checkpoint(db, run, "POST_AUDIT", counts={"in_count": len(records),
+                        "passed_count": len(records) - len(rejected), "rejected_count": len(rejected)}, started=started)
+            db.commit()
+
+        def execute_media_link():
+            started = time.monotonic()
+            table = db.query(MediaLinkTable).filter_by(id=widgets["MEDIA_LINK"]["media_id"], partner_id=run.partner_id,
+                                                      status="PUBLISHED").one()
+            mapping = next((r for r in table.rows if r["campaign_id"] == str(campaign.id)), None)
+            if not mapping:
+                raise ValueError("The selected media table has no offer for this campaign.")
+            values = {key: mapping[key] for key in ("media_code", "package_code", "offer_code")}
+            records = _passed_records(db, run.id)
+            for record in records:
+                _lineage(db, record, "MEDIA_LINK", {}, values)
+            _checkpoint(db, run, "MEDIA_LINK", counts={"in_count": len(records), "passed_count": len(records),
+                        "changed_count": len(records)}, started=started)
+            db.commit()
+
+        def execute_seed_build():
+            started = time.monotonic()
+            seeds = db.query(ProspectRecord).join(RecordLineage, RecordLineage.record_id == ProspectRecord.id).filter(
+                ProspectRecord.run_id == run.id, ProspectRecord.status == "PASSED",
+                RecordLineage.step_name == "SEED_INPUT").order_by(ProspectRecord.raw_row_num).all()
+            quantity = seed_config["quantity"]
+            if seed_config["cap_mode"] == "inside":
+                quantity = min(quantity, campaign.max_mail_quantity)
+            for index, record in enumerate(seeds):
+                if index >= quantity:
+                    record.status = "OVER_CAP"
+                    record.final_step = "SEED_BUILD"
+                    record.reason_code = "TEST_COPY_LIMIT"
+                    record.reason_codes_json = [record.reason_code]
+                _lineage(db, record, "SEED_BUILD", {}, {"test_copy": True},
+                         status=record.status, reason=record.reason_code)
+            passed = min(len(seeds), quantity)
+            _checkpoint(db, run, "SEED_BUILD", counts={"in_count": len(seeds), "passed_count": passed,
+                        "rejected_count": len(seeds) - passed}, started=started)
+            db.commit()
+
+        def execute_spoken_key():
+            started = time.monotonic()
+            settings = widgets.get("SPOKEN_KEY", {})
+            selected = db.query(ProspectRecord).filter_by(run_id=run.id, status="MAILED").all()
+            for record in selected:
+                identifier = record.id.replace("-", "").upper()
+                key = settings.get("prefix", "") + identifier + settings.get("suffix", "")
+                _lineage(db, record, "SPOKEN_KEY", {}, {"spoken_key": key})
+            _checkpoint(db, run, "SPOKEN_KEY", counts={"in_count": len(selected), "passed_count": len(selected),
+                        "changed_count": len(selected)}, started=started)
+            db.commit()
+
+        handlers = {
+            "SEED_BUILD": execute_seed_build,
+            "POST_AUDIT": execute_post_audit,
+            "MEDIA_LINK": execute_media_link,
+            "SPOKEN_KEY": execute_spoken_key,
+            "INTAKE": execute_intake,
+            "VALIDATION": execute_validation,
+            "HYGIENE": execute_hygiene,
+            "CASS": execute_cass,
+            "NCOA": execute_ncoa,
+            "MATCH_KEY": execute_match_key,
+            "DEDUPLICATION": execute_deduplication,
+            "SUPPRESSION": execute_suppression,
+            "TOLERANCE": execute_tolerance,
+            "SELECTION": execute_selection,
+            "OUTPUT": execute_output,
+            "UNIVERSE": execute_universe,
+            "MEMBER_MATCH": execute_member_match,
+            "STATE_FILTER": execute_state_filter,
+        }
+        for step in steps:
+            if not _is_checkpointed(db, run.id, step):
+                handlers[step]()
+            if run.status == "NEEDS_REVIEW":
+                break
+        else:
             run.status = "COMPLETED"
             run.completed_at = datetime.now(timezone.utc)
             db.commit()

@@ -43,6 +43,8 @@ def init_db() -> None:
     ensure_pii_schema()
     db = SessionLocal()
     try:
+        from app.services.widget_library import seed_widgets
+        seed_widgets(db)
         seed_backend_reference_data(db)
         consolidate_global_suppression_sources(db)
     finally:
@@ -228,6 +230,7 @@ def ensure_configuration_schema() -> None:
     compatible while the repository is being built incrementally.
     """
     additions = {
+        "partner_layouts": {"name": "VARCHAR(120) NOT NULL DEFAULT 'File layout'"},
         "ruleset_versions": {
             "status": "VARCHAR(32) DEFAULT 'DRAFT'",
             "published_at": "TIMESTAMP WITH TIME ZONE",
@@ -299,6 +302,7 @@ def ensure_pii_schema() -> None:
         "record_lineage": ("id", "before_snapshot_json", "after_snapshot_json"),
     }
     with engine.begin() as connection:
+        connection.execute(text("ALTER TABLE prospect_records ADD COLUMN IF NOT EXISTS address_2 TEXT"))
         for table, columns in pii_columns.items():
             for column in columns[1:]:
                 connection.execute(text(f'ALTER TABLE "{table}" ALTER COLUMN "{column}" TYPE TEXT'))

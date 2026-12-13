@@ -118,7 +118,7 @@ def mask_pii_record(record_dict: dict, role: str) -> dict:
     if role in PRIVILEGED_PII_ROLES:
         return record_dict
     masked = dict(record_dict)
-    for field in ("first_name", "last_name", "address_1"):
+    for field in ("first_name", "last_name", "address_1", "address_2"):
         if field in masked and masked[field]:
             masked[field] = _mask_token(str(masked[field]))
     if "dob" in masked and masked["dob"]:

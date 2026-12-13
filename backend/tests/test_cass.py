@@ -37,11 +37,11 @@ def test_cass_missing_unit_is_tracked_without_rejecting_the_record() -> None:
     assert result.matched is True
 
 
-def test_cass_unmatched_record_receives_configured_default_status() -> None:
-    result = process_cass_record({"address_1": "999 UNKNOWN RD", "city": "NOWHERE", "state": "IL", "zip": "00000"}, _reference(), reference_version_id=7, default_dpv_status="NOT_DELIVERABLE")
+def test_cass_unmatched_record_is_unverified() -> None:
+    result = process_cass_record({"address_1": "999 UNKNOWN RD", "city": "NOWHERE", "state": "IL", "zip": "00000"}, _reference(), reference_version_id=7)
     assert result.matched is False
-    assert result.dpv_status == "NOT_DELIVERABLE"
-    assert result.reason_code == "CASS_UNDELIVERABLE"
+    assert result.dpv_status == "UNVERIFIED"
+    assert result.reason_code == "CASS_UNVERIFIED"
 
 
 def test_cass_batch_reuses_reference_and_preserves_row_count() -> None:
@@ -123,3 +123,11 @@ def test_expanded_axis_demo_reference_covers_current_state_variants() -> None:
     assert len(results) == 14
     assert all(result.matched and result.reason_code is None for result in results)
     assert all(result.processed_record["zip"].startswith(record[3] + "-") for result, record in zip(results, records))
+
+
+def test_postal_reference_supplies_corrections_and_explicit_negative_results():
+    reference = _reference().with_columns(pl.Series("dpv_status", ["CONFIRMED", "NOT_DELIVERABLE"]),
+                                          pl.Series("corrected_address_std", ["123 MAIN ST", None]))
+    corrected, negative = process_cass_records(reference.to_dicts(), reference, reference_version_id=7)
+    assert corrected.processed_record["address_1"] == "123 MAIN ST"
+    assert negative.reason_code == "CASS_CONFIRMED_UNDELIVERABLE"

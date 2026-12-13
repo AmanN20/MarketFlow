@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import re
 from typing import Mapping
+
+import usaddress
+from normalizer_usps.normalizer import load_abbreviation_dict, street_type_abbreviations
 
 from app.services.state_codes import normalize_state
 
@@ -17,17 +19,9 @@ DEFAULT_DIRECTIONALS = {
     "NORTH": "N", "SOUTH": "S", "EAST": "E", "WEST": "W",
     "NORTHEAST": "NE", "NORTHWEST": "NW", "SOUTHEAST": "SE", "SOUTHWEST": "SW",
 }
-DEFAULT_STREET_ABBREVIATIONS = {
-    "STREET": "ST", "AVENUE": "AVE", "ROAD": "RD", "BOULEVARD": "BLVD",
-    "DRIVE": "DR", "LANE": "LN", "COURT": "CT", "CIRCLE": "CIR",
-    "PLACE": "PL", "PARKWAY": "PKWY", "TERRACE": "TER", "HIGHWAY": "HWY",
-    "TRAIL": "TRL", "WAY": "WAY",
-}
-DEFAULT_UNIT_ABBREVIATIONS = {"APARTMENT": "APT", "SUITE": "STE", "BUILDING": "BLDG", "FLOOR": "FL"}
-DEFAULT_UNIT_DESIGNATORS = {
-    "APARTMENT": "APT", "APT": "APT", "SUITE": "STE", "STE": "STE",
-    "UNIT": "UNIT", "BUILDING": "BLDG", "BLDG": "BLDG", "FLOOR": "FL", "FL": "FL", "#": "APT",
-}
+DEFAULT_STREET_ABBREVIATIONS = street_type_abbreviations
+DEFAULT_UNIT_ABBREVIATIONS = load_abbreviation_dict("secondary_address_abbreviations.json")
+DEFAULT_UNIT_DESIGNATORS = {**DEFAULT_UNIT_ABBREVIATIONS, "#": "APT"}
 DEFAULT_COMBINED_ADDRESS_FIELDS = ("address", "full_address", "street_address", "mailing_address")
 
 
@@ -47,13 +41,6 @@ def _text(value: object) -> str:
     return " ".join(str(value or "").strip().split())
 
 
-def _replace_words(value: str, replacements: Mapping[str, str]) -> str:
-    result = value
-    for source, target in sorted(replacements.items(), key=lambda item: len(item[0]), reverse=True):
-        result = re.sub(rf"(?<!\w){re.escape(source.strip())}(?!\w)", str(target).strip(), result, flags=re.IGNORECASE)
-    return result
-
-
 def _name_case(value: str, prefixes: Mapping[str, str], suffixes: Mapping[str, str]) -> str:
     words = []
     for word in value.split():
@@ -69,26 +56,42 @@ def _name_case(value: str, prefixes: Mapping[str, str], suffixes: Mapping[str, s
     return " ".join(words)
 
 
-def _split_unit(address: str, unit_designators: Mapping[str, str]) -> tuple[str, str | None]:
-    if not unit_designators:
-        return address, None
-    designators = sorted((str(key).strip() for key in unit_designators), key=len, reverse=True)
-    pattern = "|".join(re.escape(item) for item in designators if item)
-    match = re.search(rf"(?:^|\s)(?P<designator>{pattern})(?=\s|\d)\s*(?P<unit>[A-Z0-9][A-Z0-9-]*)\b", address, flags=re.IGNORECASE)
-    if not match:
-        return address, None
-    matched_designator = match.group("designator")
-    canonical = next((str(value).strip() for key, value in unit_designators.items() if str(key).lower() == matched_designator.lower()), matched_designator.upper())
-    unit = f"{canonical} {match.group('unit').upper()}"
-    return (address[:match.start()] + address[match.end():]).strip(), unit
+def _format_address(line: str, directions: dict, suffixes: dict, units: dict) -> tuple[str, str]:
+    street, unit = [], []
+    previous_label = None
+    for token, label in usaddress.parse(line):
+        value = token.strip(",;").upper()
+        key = value.rstrip(".")
+        if value == "#" and previous_label in {"OccupancyType", "SubaddressType"}:
+            continue
+        if label in {"OccupancyType", "SubaddressType"} or value == "#":
+            unit.append(units.get(key, value))
+        elif label in {"OccupancyIdentifier", "SubaddressIdentifier"}:
+            unit.append(value)
+        elif label in {"StreetNamePreDirectional", "StreetNamePostDirectional"}:
+            street.append(directions.get(key, value))
+        elif label in {"StreetNamePreType", "StreetNamePostType"}:
+            street.append(suffixes.get(key, value))
+        else:
+            street.append(value)
+        previous_label = label
+    return " ".join(street), " ".join(unit)
 
 
-def standardize_record(record: Mapping[str, object], rules: Mapping[str, object]) -> HygieneResult:
-    """Return standardized fields while preserving the exact input snapshot."""
-    original = dict(record)
-    result = dict(record)
+def _formatting_rules(rules):
     prefixes = _replacements(rules, "prefixes", DEFAULT_PREFIXES)
     suffixes = _replacements(rules, "suffixes", DEFAULT_SUFFIXES)
+    directions = _replacements(rules, "directionals", DEFAULT_DIRECTIONALS)
+    suffixes_map = _replacements(rules, "street_abbreviations", DEFAULT_STREET_ABBREVIATIONS)
+    units = _replacements(rules, "unit_abbreviations", DEFAULT_UNIT_DESIGNATORS)
+    units = _replacements(rules, "unit_designators", units)
+    return prefixes, suffixes, directions, suffixes_map, units
+
+
+def _standardize_record(record, rules, formatting) -> HygieneResult:
+    original = dict(record)
+    result = dict(record)
+    prefixes, suffixes, directions, suffixes_map, units = formatting
     for field in ("first_name", "last_name"):
         if _text(result.get(field)):
             result[field] = _name_case(_text(result[field]), prefixes, suffixes)
@@ -105,21 +108,27 @@ def standardize_record(record: Mapping[str, object], rules: Mapping[str, object]
                 result["address_1"] = result[field]
                 break
     address = _text(result.get("address_1"))
-    address = _replace_words(address.upper(), _replacements(rules, "directionals", DEFAULT_DIRECTIONALS))
-    address = _replace_words(address, _replacements(rules, "street_abbreviations", DEFAULT_STREET_ABBREVIATIONS))
-    unit_abbreviations = _replacements(rules, "unit_abbreviations", DEFAULT_UNIT_ABBREVIATIONS)
-    address = _replace_words(address, unit_abbreviations)
-    address, parsed_unit = _split_unit(address, _replacements(rules, "unit_designators", DEFAULT_UNIT_DESIGNATORS))
-    if address:
-        result["address_1"] = address
-    if parsed_unit and not _text(result.get("address_2")):
-        result["address_2"] = parsed_unit
-    if _text(result.get("address_2")):
-        result["address_2"] = _replace_words(_text(result["address_2"]).upper(), unit_abbreviations)
+    street, parsed_unit = _format_address(address, directions, suffixes_map, units)
+    second = _text(result.get("address_2"))
+    if second:
+        parts = _format_address(second, directions, suffixes_map, units)
+        second = " ".join(part for part in parts if part) or second.upper()
+    if street:
+        # Keep both designations when a partner supplies distinct unit lines.
+        result["address_1"] = f"{street} {parsed_unit}" if second and parsed_unit and second != parsed_unit else street
+    elif address:
+        result["address_1"] = address.upper()
+    if second or (street and parsed_unit):
+        result["address_2"] = second or parsed_unit
 
     changed = tuple(field for field in result if result.get(field) != original.get(field))
     return HygieneResult(original_record=original, standardized_record=result, changed_fields=changed)
 
 
+def standardize_record(record: Mapping[str, object], rules: Mapping[str, object]) -> HygieneResult:
+    return _standardize_record(record, rules, _formatting_rules(rules))
+
+
 def standardize_records(records: list[Mapping[str, object]], rules: Mapping[str, object]) -> list[HygieneResult]:
-    return [standardize_record(record, rules) for record in records]
+    formatting = _formatting_rules(rules)
+    return [_standardize_record(record, rules, formatting) for record in records]

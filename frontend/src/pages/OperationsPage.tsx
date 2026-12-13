@@ -59,7 +59,7 @@ export default function OperationsPage() {
 
           <div style={tabsStyle} role="tablist" aria-label="Operations dashboard sections">
             <TabButton active={tab === "overview"} onClick={() => setTab("overview")}><LayoutDashboard size={15} /> Overview</TabButton>
-            <TabButton active={tab === "intake"} onClick={() => setTab("intake")}><Upload size={15} /> File Intake</TabButton>
+            <TabButton active={tab === "intake"} onClick={() => setTab("intake")}><Upload size={15} /> Run pipeline</TabButton>
             <TabButton active={tab === "configuration"} onClick={() => setTab("configuration")}><FileCog size={15} /> Layouts &amp; Suppression</TabButton>
             <TabButton active={tab === "suppression-reviews"} onClick={() => setTab("suppression-reviews")}><ClipboardCheck size={15} /> Suppression Reviews</TabButton>
             <TabButton active={tab === "rulesets"} onClick={() => setTab("rulesets")}><ScrollText size={15} /> Business Rules</TabButton>

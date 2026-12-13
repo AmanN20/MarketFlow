@@ -156,7 +156,7 @@ def list_campaigns(
 @router.post("", status_code=status.HTTP_201_CREATED)
 def create_campaign(
     payload: CampaignCreate,
-    current_user: User = Depends(require_roles("ADMIN", "CAMPAIGN_CREATOR")),
+    current_user: User = Depends(require_roles("CAMPAIGN_CREATOR")),
     db: Session = Depends(get_db),
 ) -> dict:
     partner = _get_partner(db, payload.partner_id)
@@ -181,7 +181,7 @@ def create_campaign(
 def update_campaign(
     campaign_id: int,
     payload: CampaignUpdate,
-    current_user: User = Depends(require_roles("ADMIN", "CAMPAIGN_CREATOR")),
+    current_user: User = Depends(require_roles("CAMPAIGN_CREATOR")),
     db: Session = Depends(get_db),
 ) -> dict:
     campaign = db.query(Campaign).filter(Campaign.id == campaign_id).first()

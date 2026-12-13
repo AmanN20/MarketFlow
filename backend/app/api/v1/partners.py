@@ -91,7 +91,11 @@ class ToleranceUpdate(BaseModel):
     rules: list[ToleranceInput] = Field(default_factory=list)
 
 
+from app.services.file_intake import IntakeSettings, LayoutIntakePolicy, policy_for
+
+
 class LayoutUpdate(BaseModel):
+    intake: IntakeSettings | None = None
     file_format: str = "CSV"
     column_map_json: dict[str, str] = {}
     source_layout_id: int | None = None
@@ -155,7 +159,7 @@ def _serialize_partner(db: Session, partner: Partner, *, include_details: bool) 
         "campaigns": [{"id": c.id, "name": c.name, "product_code": c.product_code} for c in campaigns],
         "layout": {
             "id": active_layout.id,
-            "version": active_layout.version,
+            "name": active_layout.partner.name, "display_name": active_layout.display_name, "version": active_layout.version,
             "file_format": active_layout.file_format,
             "column_map": active_layout.column_map_json,
         } if active_layout else None,
@@ -210,8 +214,9 @@ def list_reusable_layouts(
             "partner_id": partner.id,
             "partner_code": partner.code,
             "partner_name": partner.name,
-            "version": layout.version,
+            "name": layout.partner.name, "display_name": layout.display_name, "version": layout.version,
             "file_format": layout.file_format,
+            "intake": policy_for(db, layout),
             "column_map": layout.column_map_json,
         }
         for layout, partner in layouts
@@ -251,13 +256,21 @@ def _get_source_layout(db: Session, user: User, source_layout_id: int | None) ->
 
 
 def _apply_layout(db: Session, partner: Partner, payload: LayoutUpdate, user: User) -> PartnerLayout:
+    db.query(Partner.id).filter_by(id=partner.id).with_for_update().one()
     source = _get_source_layout(db, user, payload.source_layout_id)
+    settings = payload.intake.model_dump() if payload.intake else policy_for(db, source)
+    if settings:
+        mapping = source.column_map_json if source else payload.column_map_json
+        fmt = source.file_format if source else payload.file_format.upper()
+        if fmt not in ("CSV", "XLSX"):
+            raise HTTPException(422, "Choose a CSV or XLSX layout.")
     previous = db.query(PartnerLayout).filter(PartnerLayout.partner_id == partner.id, PartnerLayout.is_active.is_(True)).first()
     next_version = (previous.version + 1) if previous else 1
     if previous:
         previous.is_active = False
     new_layout = PartnerLayout(
         partner_id=partner.id,
+        name=partner.name[:120],
         version=next_version,
         file_format=source.file_format if source else payload.file_format.upper(),
         column_map_json=source.column_map_json if source else payload.column_map_json,
@@ -265,6 +278,8 @@ def _apply_layout(db: Session, partner: Partner, payload: LayoutUpdate, user: Us
     )
     db.add(new_layout)
     db.flush()
+    if settings:
+        db.add(LayoutIntakePolicy(layout_id=new_layout.id, settings=settings))
     log_audit(
         db,
         user_id=user.id,
@@ -444,7 +459,7 @@ def get_partner_layout(
         raise HTTPException(status_code=404, detail="Active layout not found")
     return {
         "partner_id": partner_id,
-        "version": layout.version,
+        "name": layout.partner.name, "display_name": layout.display_name, "version": layout.version,
         "file_format": layout.file_format,
         "column_map": layout.column_map_json,
     }
@@ -481,7 +496,7 @@ def update_partner_layout(
     return {
         "partner_id": partner_id,
         "layout_id": new_layout.id,
-        "version": new_layout.version,
+        "name": new_layout.partner.name, "display_name": new_layout.display_name, "version": new_layout.version,
         "file_format": new_layout.file_format,
         "column_map": new_layout.column_map_json,
         "status": "ACTIVE",

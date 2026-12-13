@@ -1,0 +1,48 @@
+from sqlalchemy.orm import Session
+
+from app.services.reference_scope import reference_key
+from app.services.widget_library import bound_widgets
+from app.db.models import ClientInstructions, RunInstructions, PipelineConfiguration, PipelineVersion, ReferenceVersion, RunPipeline
+
+def latest(db, partner_id, status=None):
+    query = db.query(PipelineVersion).filter_by(partner_id=partner_id)
+    if status:
+        query = query.filter_by(status=status)
+    return query.order_by(PipelineVersion.id.desc()).first()
+
+
+def stage_settings(db, version):
+    if not version:
+        return {}
+    configuration = db.get(PipelineConfiguration, version.id)
+    if configuration:
+        return configuration.stages
+    return {step: w.settings for step, w in bound_widgets(db, version.id).items()}
+
+
+def pin_pipeline(db: Session, run, version):
+    instructions = db.query(ClientInstructions.id).filter_by(partner_id=run.partner_id, status="PUBLISHED").order_by(ClientInstructions.id.desc()).first()
+    if instructions:
+        db.add(RunInstructions(run_id=run.id, instructions_id=instructions.id))
+    if version:
+        widgets = stage_settings(db, version)
+        pinned = dict(run.reference_version_ids or {})
+        for step in ("CASS", "NCOA"):
+            if step in widgets and widgets[step].get("reference_id"):
+                pinned[step] = widgets[step]["reference_id"]
+        suppression = widgets.get("SUPPRESSION")
+        if suppression and suppression.get("list_ids"):
+            for ref in db.query(ReferenceVersion).filter(ReferenceVersion.id.in_(suppression["list_ids"])):
+                if ref.product_code is None or ref.product_code == run.product_code:
+                    pinned[reference_key(ref.ref_type, ref.product_code, ref.dataset_name)] = ref.id
+        run.reference_version_ids = pinned
+        sources = {}
+        if "MEMBER_MATCH" in version.steps:
+            refs = db.query(ReferenceVersion).filter_by(ref_type="POLICYHOLDERS", is_active=True, status="PUBLISHED")
+            selected = widgets.get("MEMBER_MATCH")
+            if selected and selected.get("reference_id"):
+                ref = db.get(ReferenceVersion, selected["reference_id"])
+                sources = {str(ref.id): ref.product_code}
+            else:
+                sources = {str(ref.id): ref.product_code for ref in refs}
+        db.add(RunPipeline(run_id=run.id, version_id=version.id, member_sources=sources))

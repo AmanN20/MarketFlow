@@ -67,6 +67,13 @@ def _validated_product_code(db: Session, value: str | None) -> str | None:
 
 
 class RulesetPayload(BaseModel):
+    @field_validator("validation_rules")
+    @classmethod
+    def check_phase_rules(cls, value):
+        from app.services.phase_rules import phase_rules
+        phase_rules.validate_python(value.get("phase_rules", []))
+        return value
+
     validation_rules: dict = Field(default_factory=dict)
     hygiene_rules: dict = Field(default_factory=dict)
     match_key_config: dict = Field(default_factory=dict)

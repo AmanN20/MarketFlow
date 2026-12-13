@@ -1,0 +1,207 @@
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+from app.core.security import enforce_partner_scope, require_roles
+from app.db.models import ClientInstructions, SeedAddressFile, MediaLinkTable, MemberPopulation, Campaign, PartnerLayout, PipelineConfiguration, SuppressionRule, ToleranceRule, Partner, PipelineVersion, PipelineWidget, ReferenceVersion, RulesetVersion, User, WidgetRelease
+from app.db.session import get_db
+from app.services.widget_library import TEMPLATES, bound_widgets, catalog, resolve_widgets, serialize_widget, validate_settings
+from app.services.file_intake import policy_for
+from app.services import hygiene
+from app.services.pipeline_execution import MAIL_OUTPUT_FIELDS, REJECT_OUTPUT_FIELDS
+from app.services.audit import log_audit
+from app.services.rulesets import published_ruleset_for
+from app.services.pipeline_stages import DEFAULT_STEPS, PIPELINE_STAGES, validate_plan
+from app.services.pipelines import latest, stage_settings
+
+router = APIRouter(prefix="/api/v1/pipelines", tags=["Pipelines"])
+
+
+class Plan(BaseModel):
+    base_id: int | None = None
+    steps: list[str] = Field(max_length=20)
+    member_action: str = "classify"
+    stage_settings: dict[str, dict] | None = None
+    widgets: dict[str, int] = Field(default_factory=dict)
+
+
+def state(db, partner_id):
+    current = latest(db, partner_id)
+    published = latest(db, partner_id, "PUBLISHED")
+    rules = published_ruleset_for(db)
+    refs = db.query(ReferenceVersion).filter_by(is_active=True, status="PUBLISHED").order_by(ReferenceVersion.id).all()
+    partner = db.get(Partner, partner_id)
+    campaigns = db.query(Campaign).filter_by(partner_id=partner_id).order_by(Campaign.id).all()
+    products = {c.product_code for c in campaigns}
+    csi = db.query(ClientInstructions).filter_by(partner_id=partner_id,status="PUBLISHED").order_by(ClientInstructions.id.desc()).first()
+    return {"stages": [{"name": name, "operations": ops} for name, ops in PIPELINE_STAGES.items()],
+            "required_steps": DEFAULT_STEPS, "stage_settings": stage_settings(db, current), "library": [serialize_widget(w) for w in catalog(db, partner_id)],
+            "widgets": {step: w.id for step, w in bound_widgets(db, current.id).items()} if current else {},
+            "configuration": {
+                "client_instructions": {"version": csi.id, **csi.flags} if csi else {},
+                "seed_files": [{"id": x.id, "filename": x.filename, "rows": x.record_count} for x in db.query(SeedAddressFile.id, SeedAddressFile.filename, SeedAddressFile.record_count).filter_by(partner_id=partner_id, status="PUBLISHED").order_by(SeedAddressFile.id.desc())],
+                "media_links": [{"id": x.id, "filename": x.filename, "rows": x.record_count} for x in db.query(MediaLinkTable.id, MediaLinkTable.filename, MediaLinkTable.record_count).filter_by(partner_id=partner_id, status="PUBLISHED").order_by(MediaLinkTable.id.desc())],
+                "member_populations": [{"id": x.id, "filename": x.filename, "rows": x.record_count} for x in db.query(MemberPopulation.id, MemberPopulation.filename, MemberPopulation.record_count).filter_by(partner_id=partner_id, status="PUBLISHED").order_by(MemberPopulation.id.desc())],
+                "hygiene_defaults": {"prefixes": hygiene.DEFAULT_PREFIXES, "suffixes": hygiene.DEFAULT_SUFFIXES,
+                    "directionals": hygiene.DEFAULT_DIRECTIONALS, "street_abbreviations": hygiene.DEFAULT_STREET_ABBREVIATIONS,
+                    "unit_abbreviations": hygiene.DEFAULT_UNIT_ABBREVIATIONS, "unit_designators": hygiene.DEFAULT_UNIT_DESIGNATORS,
+                    "combined_address_fields": hygiene.DEFAULT_COMBINED_ADDRESS_FIELDS},
+                "outputs": {"Mail CSV": MAIL_OUTPUT_FIELDS, "Rejects CSV": REJECT_OUTPUT_FIELDS},
+                "landing": partner.landing_prefix, "delivery_schedule": partner.delivery_schedule_cron,
+                "layouts": [{"id": x.id, "display_name": x.display_name, "version": x.version, "format": x.file_format, "mapping": x.column_map_json, "intake": policy_for(db,x), "active": x.is_active}
+                            for x in db.query(PartnerLayout).filter_by(partner_id=partner_id).order_by(PartnerLayout.version.desc())],
+                "campaigns": [{"id": c.id, "name": c.name, "product": c.product_code, "states": c.target_states_json,
+                               "cap": c.max_mail_quantity, "control_pct": c.control_group_pct, "drop_date": c.drop_date,
+                               "schedule": c.run_schedule_cron} for c in campaigns],
+                "tolerances": [{"step": t.step_name, "metric": t.metric_name, "warn": t.warn_threshold_pct,
+                                "stop": t.stop_threshold_pct, "scope": "Partner" if t.partner_id else "Global"}
+                               for t in db.query(ToleranceRule).filter_by(ruleset_version_id=rules.id).filter(
+                                   (ToleranceRule.partner_id == partner_id) | ToleranceRule.partner_id.is_(None))
+                               .order_by(ToleranceRule.id.desc())] if rules else [],
+                "exclusions": [{"product": x.product_code, "states": x.excluded_states_json, "days": x.contact_frequency_days}
+                               for x in db.query(SuppressionRule).filter_by(ruleset_version_id=rules.id).filter(
+                                   SuppressionRule.product_code.in_(products))] if rules else [],
+                "rulesets": [{"id": r.id, "version": r.version_number, "VALIDATION": r.validation_rules_json, "POST_AUDIT": r.validation_rules_json,
+                             "HYGIENE": r.hygiene_rules_json, "MATCH_KEY": r.match_key_config_json,
+                             "DEDUPLICATION": r.match_key_config_json, "SELECTION": r.scoring_config_json} for r in db.query(RulesetVersion).filter_by(status="PUBLISHED").order_by(RulesetVersion.version_number.desc())],
+                "ruleset": rules.version_number if rules else None,
+                "references": [{"id": r.id, "type": r.ref_type, "product": r.product_code, "rows": r.record_count, "file": r.original_file_name, "name": r.dataset_name,
+                                "version": r.version_number} for r in refs],
+            }, "id": current.id if current else None, "published_id": published.id if published else None,
+            "status": current.status if current else "DEFAULT", "steps": current.steps if current else DEFAULT_STEPS,
+            "member_action": current.member_action if current else "classify"}
+
+
+@router.get("/{partner_id}")
+def read_pipeline(partner_id: int, user: User = Depends(require_roles("ADMIN")), db: Session = Depends(get_db)):
+    enforce_partner_scope(user, partner_id)
+    if not db.get(Partner, partner_id):
+        raise HTTPException(404, "Partner not found")
+    return state(db, partner_id)
+
+
+@router.get("/{partner_id}/versions")
+def pipeline_history(partner_id: int, user: User = Depends(require_roles("ADMIN")), db: Session = Depends(get_db)):
+    enforce_partner_scope(user, partner_id)
+    if not db.get(Partner, partner_id):
+        raise HTTPException(404, "Partner not found")
+    versions = db.query(PipelineVersion).filter_by(partner_id=partner_id).order_by(PipelineVersion.id.desc()).all()
+    return [{"id": v.id, "status": v.status, "steps": v.steps, "member_action": v.member_action,
+             "stage_settings": stage_settings(db, v)} for v in versions]
+
+
+def validate_stage(db, partner_id, step, settings, *, draft=False):
+    files = {"UNIVERSE": (MemberPopulation, "population_id"), "MEDIA_LINK": (MediaLinkTable, "media_id"),
+             "SEED_BUILD": (SeedAddressFile, "seed_id")}
+    if step in files:
+        if draft and not settings:
+            return
+        model, field = files[step]
+        source_id = settings.get(field)
+        source = db.query(model.id, model.record_count).filter_by(id=source_id, partner_id=partner_id,
+            status="PUBLISHED").first() if type(source_id) is int else None
+        if not source:
+            raise ValueError("Select a published file for this partner.")
+        expected = {field}
+        if step == "SEED_BUILD":
+            expected.update(("quantity", "interval", "cap_mode"))
+            if type(settings.get("quantity")) is not int or not 1 <= settings["quantity"] <= source.record_count:
+                raise ValueError("Choose a test-copy count within the published file size.")
+            if type(settings.get("interval")) is not int or settings["interval"] < 1 or settings.get("cap_mode") not in ("inside", "additional"):
+                raise ValueError("Choose positive spacing and a valid quantity rule.")
+        if set(settings) != expected:
+            raise ValueError("Unexpected file configuration.")
+    elif step == "INTAKE" and settings:
+        lid = settings.get("layout_id")
+        if set(settings) != {"layout_id"} or type(lid) is not int or not db.query(PartnerLayout.id).filter_by(
+            id=lid, partner_id=partner_id).first():
+            raise ValueError("Select an approved layout for this partner.")
+    else:
+        validate_settings(db, step, settings)
+
+
+@router.post("/{partner_id}/{action}")
+def write_pipeline(partner_id: int, action: Literal["draft", "validate", "publish"], plan: Plan,
+                   user: User = Depends(require_roles("ADMIN")), db: Session = Depends(get_db)):
+    enforce_partner_scope(user, partner_id)
+    if not db.query(Partner).filter_by(id=partner_id).with_for_update().first():
+        raise HTTPException(404, "Partner not found")
+    current = latest(db, partner_id)
+    if (current.id if current else None) != plan.base_id:
+        raise HTTPException(409, "Another admin saved this pipeline. Reload before editing.")
+    if action != "draft":
+        try:
+            validate_plan(plan.steps, plan.member_action)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+    try:
+        if plan.stage_settings is not None:
+            if set(plan.stage_settings) - set(plan.steps):
+                raise ValueError("Configuration refers to an absent stage.")
+            for step in plan.steps:
+                validate_stage(db, partner_id, step, plan.stage_settings.get(step, {}), draft=action == "draft")
+            if set(plan.steps) - set(TEMPLATES) or len(set(plan.steps)) != len(plan.steps):
+                raise ValueError("Use each supported execution stage at most once.")
+            widgets = {}
+            for step, widget_id in plan.widgets.items():
+                release = db.get(WidgetRelease, widget_id)
+                if not release or release.partner_id not in (None, partner_id) or release.status != "PUBLISHED" or release.step != step or step not in plan.steps:
+                    raise ValueError("Choose a published stage version for this partner.")
+                if release.partner_id and release.settings != plan.stage_settings.get(step, {}):
+                    raise ValueError("The selected stage version differs from its published settings.")
+                widgets[step] = release
+        else:
+            widgets = resolve_widgets(db, partner_id, plan.steps, plan.widgets, validate=False)
+            for step, release in widgets.items():
+                validate_stage(db, partner_id, step, release.settings, draft=action == "draft")
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    if action == "validate":
+        return {"valid": True}
+    status = "PUBLISHED" if action == "publish" else "DRAFT"
+    version = PipelineVersion(partner_id=partner_id, steps=plan.steps, member_action=plan.member_action, status=status)
+    db.add(version)
+    db.flush()
+    if plan.stage_settings is not None:
+        db.add(PipelineConfiguration(pipeline_id=version.id, stages=plan.stage_settings))
+    db.add_all([PipelineWidget(pipeline_id=version.id, step=step, widget_id=w.id) for step, w in widgets.items()])
+    db.flush()
+    log_audit(db, user_id=user.id, action=f"PIPELINE_{status}", entity_type="PIPELINE_VERSION",
+              entity_id=version.id, new_value={"partner_id": partner_id, **plan.model_dump()})
+    result = state(db, partner_id)
+    db.commit()
+    return result
+
+class WidgetInput(BaseModel):
+    step: str
+    name: str = Field(min_length=1, max_length=100)
+    settings: dict = Field(default_factory=dict)
+
+
+@router.post("/{partner_id}/widgets/{action}")
+def save_widget(partner_id: int, action: Literal["draft", "publish"], data: WidgetInput,
+                user: User = Depends(require_roles("ADMIN")), db: Session = Depends(get_db)):
+    enforce_partner_scope(user, partner_id)
+    if not db.query(Partner).filter_by(id=partner_id).with_for_update().first():
+        raise HTTPException(404, "Partner not found")
+    if data.step not in TEMPLATES or not data.name.strip():
+        raise HTTPException(422, "Choose a supported implementation and a widget name.")
+    if action == "publish":
+        try:
+            validate_stage(db, partner_id, data.step, data.settings)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+    name = data.name.strip()
+    previous = db.query(WidgetRelease).filter_by(partner_id=partner_id, step=data.step, name=name).order_by(WidgetRelease.version.desc()).first()
+    w = WidgetRelease(partner_id=partner_id, step=data.step, name=name, category=TEMPLATES[data.step][1],
+                      status="PUBLISHED" if action == "publish" else "DRAFT",
+                      version=previous.version + 1 if previous else 1, settings=data.settings)
+    db.add(w)
+    db.flush()
+    log_audit(db, user_id=user.id, action="WIDGET_" + w.status, entity_type="WIDGET_RELEASE",
+              entity_id=w.id, new_value=serialize_widget(w))
+    result = serialize_widget(w)
+    db.commit()
+    return result

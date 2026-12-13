@@ -24,12 +24,12 @@ def test_standardizes_names_address_and_combined_unit() -> None:
 
 def test_configured_prefix_suffix_and_unit_abbreviations_are_applied() -> None:
     result = standardize_record(
-        {"first_name": "dr", "last_name": "o'neil jr", "address_1": "45 west avenue suite 7"},
+        {"first_name": "dr", "last_name": "o'neil jr", "address_1": "45 west oak avenue suite 7"},
         {"prefixes": {"DR": "Dr."}, "suffixes": {"JR": "Jr."}, "directionals": {"WEST": "W"}, "street_abbreviations": {"AVENUE": "AVE"}, "unit_designators": {"SUITE": "STE"}},
     )
     assert result.standardized_record["first_name"] == "Dr."
     assert result.standardized_record["last_name"] == "O'neil Jr."
-    assert result.standardized_record["address_1"] == "45 W AVE"
+    assert result.standardized_record["address_1"] == "45 W OAK AVE"
     assert result.standardized_record["address_2"] == "STE 7"
 
 
@@ -73,3 +73,10 @@ def test_apartment_number_shorthand_is_split_without_configuration() -> None:
     result = standardize_record({"address_1": "12 River Road #4B"}, {})
     assert result.standardized_record["address_1"] == "12 RIVER RD"
     assert result.standardized_record["address_2"] == "APT 4B"
+
+
+def test_parsed_street_name_is_preserved_and_unit_is_separated():
+    result = standardize_record({"address_1": "125 Street Road, Apartment 4B"}, {}).standardized_record
+    assert result["address_1"] == "125 STREET RD"
+    assert result["address_2"] == "APT 4B"
+    assert standardize_record({"address_1": "125 Mian Street"}, {}).standardized_record["address_1"] == "125 MIAN ST"

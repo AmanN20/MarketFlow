@@ -1,0 +1,115 @@
+from sqlalchemy import or_, text
+
+from app.db.models import PipelineWidget, ReferenceVersion, RulesetVersion, WidgetRelease
+from app.services.state_codes import STATE_NAME_TO_CODE
+
+# The implementation key identifies an existing worker handler. A release stores
+# the business-facing name and the configuration the handler will actually use.
+TEMPLATES = {
+    "INTAKE": ("Widget 1 - File upload", "Intake"),
+    "VALIDATION": ("Client rules", "Rules & hygiene"),
+    "HYGIENE": ("Address standardisation", "Rules & hygiene"),
+    "CASS": ("Postal address check", "Rules & hygiene"),
+    "NCOA": ("Move update", "Rules & hygiene"),
+    "POST_AUDIT": ("Post-hygiene audit", "Rules & hygiene"),
+    "MATCH_KEY": ("Generate match key", "Matching"),
+    "MEDIA_LINK": ("Media link", "Matching"),
+    "UNIVERSE": ("Universe assembly", "Matching"),
+    "MEMBER_MATCH": ("Member match", "Matching"),
+    "STATE_FILTER": ("State filter", "Suppression"),
+    "DEDUPLICATION": ("Deduplication", "Suppression"),
+    "SUPPRESSION": ("Global & client suppression", "Suppression"),
+    "TOLERANCE": ("Error-rate tolerance checks", "Rules & hygiene"),
+    "SELECTION": ("Campaign selection", "Selection & build"),
+    "SEED_BUILD": ("Test-address insertion", "Selection & build"),
+    "SPOKEN_KEY": ("Spoken key", "Selection & build"),
+    "OUTPUT": ("Mail & rejects", "Output"),
+}
+
+
+def seed_widgets(db):
+    db.execute(text("SELECT pg_advisory_xact_lock(718403191)"))
+    existing = {row.step for row in db.query(WidgetRelease.step).filter_by(partner_id=None)}
+    for step, (name, category) in TEMPLATES.items():
+        if step not in existing:
+            db.add(WidgetRelease(partner_id=None, step=step, name=name, category=category,
+                                 version=1, status="PUBLISHED", settings={}))
+    db.commit()
+
+
+def catalog(db, partner_id):
+    return db.query(WidgetRelease).filter(
+        or_(WidgetRelease.partner_id.is_(None), WidgetRelease.partner_id == partner_id)
+    ).order_by(WidgetRelease.id).all()
+
+
+def serialize_widget(w):
+    return {"id": w.id, "step": w.step, "name": TEMPLATES[w.step][0] if w.step == "INTAKE" and w.partner_id is None else w.name, "category": w.category,
+            "version": w.version, "status": w.status, "settings": w.settings, "partner_id": w.partner_id}
+
+
+def validate_settings(db, step, settings):
+    allowed = {"STATE_FILTER": {"states", "mode"}, "MEMBER_MATCH": {"action", "reference_id"},
+               "CASS": {"reference_id"}, "NCOA": {"reference_id"}}
+    if step in {"HYGIENE", "VALIDATION", "POST_AUDIT", "MATCH_KEY", "DEDUPLICATION", "SELECTION"}:
+        allowed[step] = {"ruleset_id"}
+    if step == "SPOKEN_KEY":
+        allowed[step] = {"prefix", "suffix"}
+        for value in settings.values():
+            if not isinstance(value, str) or len(value) > 16 or not all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-" for c in value):
+                raise ValueError("Tracking key affixes accept up to 16 uppercase letters, digits or hyphens.")
+    if "ruleset_id" in settings:
+        rid = settings["ruleset_id"]
+        rule = db.get(RulesetVersion, rid) if type(rid) is int else None
+        if not rule or rule.status != "PUBLISHED":
+            raise ValueError("Select a published ruleset.")
+    if step == "SUPPRESSION":
+        allowed[step] = {"list_ids"}
+        ids = settings.get("list_ids", [])
+        if not isinstance(ids, list) or any(type(i) is not int for i in ids):
+            raise ValueError("Choose published suppression lists.")
+        if ids:
+            count = db.query(ReferenceVersion).filter(
+                ReferenceVersion.id.in_(ids), ReferenceVersion.ref_type.in_(("POLICYHOLDERS", "PRIOR_RESPONDERS")),
+                ReferenceVersion.status == "PUBLISHED", ReferenceVersion.is_active.is_(True),
+            ).count()
+            if count != len(set(ids)):
+                raise ValueError("A selected suppression list is unavailable.")
+    if set(settings) - allowed.get(step, set()):
+        raise ValueError("Unsupported widget setting.")
+    if step == "STATE_FILTER" and settings:
+        states = settings.get("states")
+        if not isinstance(states, list) or not states or any(s not in STATE_NAME_TO_CODE.values() for s in states):
+            raise ValueError("Choose at least one valid US state.")
+        if settings.get("mode") not in ("include", "exclude"):
+            raise ValueError("Choose include or exclude.")
+    if step == "MEMBER_MATCH" and settings.get("action", "classify") not in ("classify", "exclude_members", "exclude_product_owners"):
+        raise ValueError("Unknown member rule.")
+    if "reference_id" in settings:
+        rid = settings["reference_id"]
+        ref = db.get(ReferenceVersion, rid) if type(rid) is int else None
+        expected = "POLICYHOLDERS" if step == "MEMBER_MATCH" else step
+        if not ref or ref.ref_type != expected or ref.status != "PUBLISHED" or not ref.is_active:
+            raise ValueError("Select an active published dataset for this widget.")
+
+
+def resolve_widgets(db, partner_id, steps, choices, validate=True):
+    available = catalog(db, partner_id)
+    by_id = {w.id: w for w in available if w.status == "PUBLISHED"}
+    defaults = {w.step: w for w in available if w.partner_id is None}
+    if set(choices) - set(steps):
+        raise ValueError("A widget was selected outside this pipeline.")
+    resolved = {}
+    for step in steps:
+        widget = by_id.get(choices[step]) if step in choices else defaults.get(step)
+        if not widget or widget.step != step:
+            raise ValueError("Select a published widget for each stage.")
+        if validate and (widget.settings or step == "STATE_FILTER"):
+            validate_settings(db, step, widget.settings)
+        resolved[step] = widget
+    return resolved
+
+
+def bound_widgets(db, version_id):
+    return {w.step: w for w in db.query(WidgetRelease).join(PipelineWidget, PipelineWidget.widget_id == WidgetRelease.id)
+            .filter(PipelineWidget.pipeline_id == version_id)}

@@ -56,32 +56,8 @@ def process_cass_record(
     reference: pl.DataFrame,
     *,
     reference_version_id: int,
-    default_dpv_status: str = "NOT_DELIVERABLE",
 ) -> CassResult:
-    """Match one standardized record against the simulated CASS table."""
-    original = dict(record)
-    processed = dict(record)
-    matched_row = _reference_index(reference).get(_record_key(record))
-    if matched_row is None:
-        processed["dpv_status"] = default_dpv_status
-        return CassResult(original, processed, False, processed != original, default_dpv_status, "CASS_UNDELIVERABLE", reference_version_id)
-
-    zip5 = _zip5(matched_row["zip5"])
-    zip4 = _zip5(matched_row["zip4"])
-    if zip4:
-        combined_zip = f"{zip5}-{zip4}"
-        if "zip" in processed:
-            processed["zip"] = combined_zip
-        elif "zip_code" in processed:
-            processed["zip_code"] = combined_zip
-        else:
-            processed["zip"] = combined_zip
-    processed["zip5"] = zip5
-    processed["zip4"] = zip4 or None
-    dpv_status = str(matched_row["dpv_status"] or default_dpv_status).upper()
-    processed["dpv_status"] = dpv_status
-    reason_code = "CASS_MISSING_UNIT" if dpv_status == "MISSING_UNIT" else None
-    return CassResult(original, processed, True, processed != original, dpv_status, reason_code, reference_version_id)
+    return _process_with_index(record, _reference_index(reference), reference_version_id)
 
 
 def process_cass_records(
@@ -89,20 +65,19 @@ def process_cass_records(
     reference: pl.DataFrame,
     *,
     reference_version_id: int,
-    default_dpv_status: str = "NOT_DELIVERABLE",
 ) -> list[CassResult]:
     index = _reference_index(reference)
     # Reuse one validated index across the batch rather than rebuilding it per row.
-    return [_process_with_index(record, index, reference_version_id, default_dpv_status) for record in records]
+    return [_process_with_index(record, index, reference_version_id) for record in records]
 
 
-def _process_with_index(record: Mapping[str, object], index: dict[tuple[str, str, str, str], dict], version_id: int, default_status: str) -> CassResult:
+def _process_with_index(record: Mapping[str, object], index: dict[tuple[str, str, str, str], dict], version_id: int) -> CassResult:
     original = dict(record)
     processed = dict(record)
     matched_row = index.get(_record_key(record))
     if matched_row is None:
-        processed["dpv_status"] = default_status
-        return CassResult(original, processed, False, processed != original, default_status, "CASS_UNDELIVERABLE", version_id)
+        processed["dpv_status"] = "UNVERIFIED"
+        return CassResult(original, processed, False, processed != original, "UNVERIFIED", "CASS_UNVERIFIED", version_id)
     zip5 = _zip5(matched_row["zip5"])
     zip4 = _zip5(matched_row["zip4"])
     combined_zip = f"{zip5}-{zip4}" if zip4 else zip5
@@ -114,9 +89,15 @@ def _process_with_index(record: Mapping[str, object], index: dict[tuple[str, str
         processed["zip"] = combined_zip
     processed["zip5"] = zip5
     processed["zip4"] = zip4 or None
-    dpv_status = str(matched_row["dpv_status"] or default_status).upper()
+    dpv_status = _normalise(matched_row["dpv_status"]) or "UNVERIFIED"
     processed["dpv_status"] = dpv_status
-    reason_code = "CASS_MISSING_UNIT" if dpv_status == "MISSING_UNIT" else None
+    reason_code = {"MISSING_UNIT": "CASS_MISSING_UNIT", "UNVERIFIED": "CASS_UNVERIFIED",
+                   "NOT_DELIVERABLE": "CASS_CONFIRMED_UNDELIVERABLE"}.get(dpv_status)
+    correction = matched_row.get("corrected_address_std")
+    if correction and dpv_status in {"CONFIRMED", "DELIVERABLE"}:
+        processed["address_1"] = _normalise(correction)
+        if "address_std" in processed:
+            processed["address_std"] = processed["address_1"]
     return CassResult(original, processed, True, processed != original, dpv_status, reason_code, version_id)
 
 
@@ -129,6 +110,6 @@ def load_active_cass_reference(db: Session) -> tuple[int, pl.DataFrame]:
     if version.storage_uri.lower().endswith(".parquet"):
         reference = pl.read_parquet(io.BytesIO(data))
     else:
-        reference = pl.read_csv(io.BytesIO(data), infer_schema_length=100)
+        reference = pl.read_csv(io.BytesIO(data), infer_schema=False)
     _reference_index(reference)
     return version.id, reference

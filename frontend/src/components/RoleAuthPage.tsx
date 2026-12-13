@@ -54,9 +54,18 @@ export default function RoleAuthPage({ portal }: RoleAuthPageProps) {
         body: JSON.stringify(body),
       });
 
-      const data = await res.json();
+      const responseText = await res.text();
+      let data: { detail?: string; access_token?: string; user?: AuthUser };
+      try {
+        data = responseText ? JSON.parse(responseText) : {};
+      } catch {
+        data = {};
+      }
       if (!res.ok) {
-        throw new Error(data.detail || "Authentication failed");
+        throw new Error(data.detail || `Sign in failed (HTTP ${res.status}). Check that the API is running, then try again.`);
+      }
+      if (!data.access_token || !data.user) {
+        throw new Error("The server returned an incomplete sign-in response. Please try again.");
       }
 
       sessionStorage.setItem("mf_token", data.access_token);

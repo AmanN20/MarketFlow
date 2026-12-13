@@ -302,3 +302,226 @@ def test_analyst_cannot_upload_partner_file() -> None:
             files={"file": ("blocked.csv", b"a,b\n1,2\n", "text/csv")},
         )
         assert response.status_code == 403
+
+
+def test_published_partner_pipeline_is_pinned_and_executes_member_match():
+    from app.db.models import PipelineWidget, RecordLineage, RunPipeline
+
+    with TestClient(app) as client:
+        headers = _login(client, "admin@marketflow.local")
+        partner, mapping = _partner_with_complete_layout(client, headers)
+        url = f"/api/v1/pipelines/{partner['id']}"
+        initial = client.get(url, headers=headers).json()
+        assert [stage["name"] for stage in initial["stages"]] == [
+            "Intake", "Validation", "Standardisation and hygiene", "Change of address",
+            "Deduplication", "Suppression", "Error-rate tolerance checks",
+            "Selection and scoring", "Output and reporting",
+        ]
+        widget = {"name": "Midwest state filter", "step": "STATE_FILTER",
+                  "settings": {"mode": "include", "states": ["IL"]}}
+        widget_draft = client.post(url + "/widgets/draft", headers=headers, json=widget).json()
+        release = client.post(url + "/widgets/publish", headers=headers, json=widget).json()
+        assert release["version"] > widget_draft["version"]
+        plan = {"base_id": initial["id"], "steps": [
+            "INTAKE", "VALIDATION", "HYGIENE", "CASS", "NCOA", "MATCH_KEY", "DEDUPLICATION", "MEMBER_MATCH",
+            "STATE_FILTER", "SUPPRESSION", "TOLERANCE", "SELECTION", "OUTPUT",
+        ], "member_action": "classify", "widgets": {"STATE_FILTER": release["id"]}}
+        invalid = {**plan, "widgets": {"STATE_FILTER": widget_draft["id"]}}
+        assert client.post(url + "/publish", headers=headers, json=invalid).status_code == 422
+        assert client.post(url + "/validate", headers=headers, json={**plan, "steps": ["OUTPUT"]}).status_code == 422
+        draft = client.post(url + "/draft", headers=headers, json=plan).json()
+        assert draft["published_id"] == initial["published_id"]
+        plan["base_id"] = draft["id"]
+        published = client.post(url + "/publish", headers=headers, json=plan).json()
+        values = {"first_name": "Alex", "last_name": "Policy", "address_1": "10 POLICY ST",
+                  "city": "Chicago", "state": "IL", "zip": "60601", "dob": "1985-01-01",
+                  "partner_customer_id": "POLICY-1001"}
+        content = (",".join(mapping) + "\n" + ",".join(values.get(field, "") for field in mapping.values()) + "\n").encode()
+        response = client.post("/api/v1/runs/upload", headers=headers,
+            data={"partner_id": partner["id"], "campaign_id": partner["campaigns"][0]["id"], "received_date": "2026-12-09"},
+            files={"file": ("designer.csv", content, "text/csv")})
+        assert response.status_code == 202, response.text
+        run_id = response.json()["run_id"]
+        client.post(url + "/widgets/publish", headers=headers, json={**widget, "settings": {"mode": "exclude", "states": ["IL"]}}).raise_for_status()
+        restore = {**plan, "widgets": initial["widgets"], "base_id": published["id"], "steps": initial["steps"]}
+        assert client.post(url + "/publish", headers=headers, json=restore).status_code == 200
+        # This fixture policyholder must pass the mandatory postal check.
+        with SessionLocal() as db:
+            content = b"address_std,city_std,state,zip5,zip4,dpv_status\n10 POLICY ST,CHICAGO,IL,60601,1234,DELIVERABLE\n"
+            ref = ReferenceVersion(ref_type="CASS", version_number=9999, status="PUBLISHED", is_active=False,
+                                   storage_uri=storage_client.put_bytes("tests/policy-cass.csv", content),
+                                   checksum_sha256=storage_client.sha256_bytes(content), record_count=1)
+            db.add(ref)
+            db.flush()
+            pinned = db.get(Run, run_id)
+            pinned.reference_version_ids = {**pinned.reference_version_ids, "CASS": ref.id}
+            db.commit()
+        assert execute_pipeline(run_id)["status"] == "COMPLETED"
+        report = client.get(f"/api/v1/runs/{run_id}/report", headers=headers)
+        report.raise_for_status()
+        assert [s["name"] for s in report.json()["stages"]] == [s["name"] for s in initial["stages"]]
+        with SessionLocal() as db:
+            assert db.get(RunPipeline, run_id).version_id == published["id"]
+            assert db.get(PipelineWidget, (published["id"], "STATE_FILTER")).widget_id == release["id"]
+            state_event = db.query(RecordLineage).filter_by(run_id=run_id, step_name="STATE_FILTER").one()
+            assert state_event.status == "PASSED"
+            metric_steps = [m.step_name for m in db.query(RunStepMetric).filter_by(run_id=run_id).order_by(RunStepMetric.id)]
+            assert metric_steps == plan["steps"]
+            lineage = db.query(RecordLineage).filter_by(run_id=run_id, step_name="MEMBER_MATCH").one()
+            assert lineage.after_snapshot_json["stream"] == "MEMBER"
+
+def test_pipeline_saves_existing_configuration_without_widget_publication():
+    from app.db.models import PipelineConfiguration, RunPipeline, WidgetRelease
+
+    with TestClient(app) as client:
+        headers = _login(client, "admin@marketflow.local")
+        partner, mapping = _partner_with_complete_layout(client, headers)
+        url = f"/api/v1/pipelines/{partner['id']}"
+        original = client.get(url, headers=headers).json()
+        sources = original["configuration"]
+        layout = next(item for item in sources["layouts"] if item["mapping"] == mapping)
+        rule = next(item for item in sources["rulesets"] if item["version"] == sources["ruleset"])
+        with SessionLocal() as db:
+            releases = db.query(WidgetRelease).count()
+        settings = {"INTAKE": {"layout_id": layout["id"]}, "HYGIENE": {"ruleset_id": rule["id"]}}
+        payload = {"base_id": original["id"], "steps": original["steps"], "stage_settings": settings}
+        saved = client.post(url + "/publish", headers=headers, json=payload)
+        assert saved.status_code == 200, saved.text
+        assert saved.json()["stage_settings"] == settings
+        content = (",".join(mapping) + "\n" + ",".join("x" for _ in mapping) + "\n").encode()
+        data = {"partner_id": partner["id"], "campaign_id": partner["campaigns"][0]["id"], "received_date": "2026-12-09"}
+        files = {"file": ("bound-layout.csv", content, "text/csv")}
+        assert client.post("/api/v1/runs/upload", headers=headers, data={**data, "layout_id": -1}, files=files).status_code == 409
+        upload = client.post("/api/v1/runs/upload", headers=headers, data=data, files=files)
+        assert upload.status_code == 202, upload.text
+        with SessionLocal() as db:
+            binding = db.get(RunPipeline, upload.json()["run_id"])
+            assert db.get(PipelineConfiguration, binding.version_id).stages == settings
+            assert upload.json()["layout_version_id"] == layout["id"]
+            assert db.query(WidgetRelease).count() == releases
+        restore = {"base_id": saved.json()["id"], "steps": original["steps"], "stage_settings": original["stage_settings"]}
+        client.post(url + "/publish", headers=headers, json=restore).raise_for_status()
+
+def test_member_population_adds_unique_members_and_combines_holdings():
+    from app.db.models import RecordLineage, RunInstructions
+
+    with TestClient(app) as client:
+        headers = _login(client, "admin@marketflow.local")
+        partner, mapping = _partner_with_complete_layout(client, headers)
+        url = f"/api/v1/pipelines/{partner['id']}"
+        files_url = f"/api/v1/config-files/member-populations/{partner['id']}"
+        original = client.get(url, headers=headers).json()
+        csv = ("member_id,product_code,first_name,last_name,address_1,city,state,zip,dob\n"
+               "M1,A,Ava,Fielding,100 Main St,Chicago,IL,60601,1980-01-01\n"
+               "M1,B,Ava,Fielding,100 Main St,Chicago,IL,60601,1980-01-01\n"
+               "M2,C,Sam,West,100 Main St,Chicago,IL,60601,1980-01-01\n")
+        source = client.post(files_url, headers=headers, files={"file": ("members.csv", csv, "text/csv")}).json()
+        campaign = partner["campaigns"][0]["id"]
+        def publish_file(kind, csv):
+            endpoint = f"/api/v1/config-files/{kind}/{partner['id']}"
+            result = client.post(endpoint, headers=headers, files={"file": (kind+".csv", csv, "text/csv")})
+            result.raise_for_status()
+            source_id = result.json()["id"]
+            client.post(f"{endpoint}/{source_id}/publish", headers=headers).raise_for_status()
+            return source_id
+        media = publish_file("media-links", f"campaign_id,media_code,package_code,offer_code\n{campaign},SPRING,LETTER,OFFER1\n")
+        seed = publish_file("seed-addresses", "first_name,last_name,address_1,city,state,zip,dob\nTaylor,Copy,100 Main St Apartment 4B,Chicago,IL,60601,1980-01-01\n")
+        steps = ["INTAKE", "VALIDATION", "HYGIENE", "CASS", "NCOA", "MATCH_KEY", "MEDIA_LINK", "UNIVERSE", "DEDUPLICATION", "MEMBER_MATCH", "SUPPRESSION", "TOLERANCE", "SEED_BUILD", "SELECTION", "SPOKEN_KEY", "OUTPUT"]
+        payload = {"base_id": original["id"], "steps": steps, "stage_settings": {"UNIVERSE": {"population_id": source["id"]}}}
+        payload["stage_settings"].update({"MEDIA_LINK": {"media_id": media}, "SPOKEN_KEY": {"prefix": "TEST-"},
+                                          "SEED_BUILD": {"seed_id": seed, "quantity": 1, "interval": 2, "cap_mode": "inside"}})
+        assert client.post(url + "/publish", headers=headers, json=payload).status_code == 422
+        client.post(f"{files_url}/{source['id']}/publish", headers=headers).raise_for_status()
+        published = client.post(url + "/publish", headers=headers, json=payload)
+        published.raise_for_status()
+        values = dict(first_name="Ava", last_name="Fielding", address_1="100 Main St", city="Chicago", state="IL",
+                      zip="60601", dob="1980-01-01", partner_customer_id="TEST-1")
+        content = ",".join(mapping) + "\n" + ",".join(values.get(f, "") for f in mapping.values()) + "\n"
+        csi_url = f"/api/v1/client-instructions/{partner['id']}"
+        previous = client.get(csi_url, headers=headers).json()
+        csi = client.post(csi_url + "/publish", headers=headers,
+                          json={"base_id": previous["id"], "state_mode": "pipeline", "ncoa_months": 12})
+        csi.raise_for_status()
+        run = client.post("/api/v1/runs/upload", headers=headers,
+                          data={"partner_id": partner["id"], "campaign_id": partner["campaigns"][0]["id"], "received_date": "2026-12-09"},
+                          files={"file": ("universe.csv", content, "text/csv")})
+        run.raise_for_status()
+        run_id = run.json()["run_id"]
+        client.post(url + "/publish", headers=headers, json={**original, "base_id": published.json()["id"]}).raise_for_status()
+        client.post(csi_url + "/publish", headers=headers,
+                    json={"base_id": csi.json()["id"], **previous["flags"]}).raise_for_status()
+        outcome = execute_pipeline(run_id)
+        with SessionLocal() as db:
+            assert outcome["status"] == "COMPLETED", [
+                (m.step_name, m.in_count, m.rejected_count, m.tolerance_status)
+                for m in db.query(RunStepMetric).filter_by(run_id=run_id).order_by(RunStepMetric.id)]
+            assert db.get(RunInstructions, run_id).instructions_id == csi.json()["id"]
+            decisions = [x.after_snapshot_json for x in db.query(RecordLineage).filter_by(run_id=run_id, step_name="MEMBER_MATCH")]
+            assert sorted((d["member_ids"], d["known_products"]) for d in decisions if d["stream"] == "MEMBER") == [(["M1"], ["A", "B"]), (["M2"], ["C"])]
+            import csv as csv_module
+            import io
+            output = storage_client.get_bytes(db.get(Run, run_id).mail_file_uri).decode()
+            mailed = list(csv_module.DictReader(io.StringIO(output)))
+            assert any(r["last_name"].upper() == "COPY" and r["address_1"] == "100 MAIN ST APT 4B" for r in mailed)
+            assert all(r["spoken_key"].startswith("TEST-") and r["offer_code"] == "OFFER1" for r in mailed)
+            assert len({r["spoken_key"] for r in mailed}) == len(mailed)
+
+
+def test_widget_one_checks_preview_upload_and_worker_using_published_layout():
+    from app.services.pipeline_execution import _load_input
+    from app.services.file_intake import policy_for
+
+    with TestClient(app) as client:
+        auth = _login(client, "admin@marketflow.local")
+        partner, mapping = _partner_with_complete_layout(client, auth)
+        pid = partner["id"]
+        original_id = partner["layout"]["id"]
+        checks = {"filename_pattern": "NWL_PROSPECTS_YYYYMMDD.csv", "delimiter": "|", "encoding": "cp1252",
+                  "expected_columns": len(mapping), "max_size_mb": 1}
+        payload = {"file_format": "CSV", "column_map_json": mapping, "intake": checks}
+        layout = client.put(f"/api/v1/partners/{pid}/layout", headers=auth, json=payload)
+        layout.raise_for_status()
+        lid = layout.json()["layout_id"]
+        expected_name = f"{partner['name']} v{partner['layout']['version'] + 1}"
+        assert layout.json()["name"] == partner["name"]
+        assert layout.json()["display_name"] == expected_name
+        try:
+            name = "NWL_PROSPECTS_20261212.csv"
+            header = "|".join([*mapping, "unmapped_a", "unmapped_b", "unmapped_c"])
+            row = "|".join([*("Andr\u00e9" if field == "first_name" else "value" for field in mapping.values()), "one", "two", "three"])
+            good = (header + "\n" + row + "\n").encode("cp1252")
+            with SessionLocal() as db:
+                original_campaign = db.get(Campaign, partner["campaigns"][0]["id"])
+                alternate = Campaign(partner_id=pid, name="Another product", product_code="OTHER_PRODUCT",
+                                     max_mail_quantity=10, control_group_pct=0, drop_date="2026-12-12",
+                                     target_states_json=original_campaign.target_states_json or [])
+                db.add(alternate)
+                db.commit()
+            data = {"partner_id": pid, "campaign_id": partner["campaigns"][0]["id"], "product_code": "OTHER_PRODUCT",
+                    "received_date": "2026-12-12"}
+            for bad_name, content, reason in [
+                ("other.csv", good, "filename"), ("NWL_PROSPECTS_20260230.csv", good, "filename"),
+                (name, good.replace(b"|", b","), "mapped columns"), (name, good + b"short|row\n", "columns"),
+                (name, b"x" * (1024 * 1024 + 1), "maximum"), (name, good.replace(b"value", b"\x81"), "decoded"),
+            ]:
+                for action in ("inspect-layout", "upload"):
+                    result = client.post("/api/v1/runs/" + action, headers=auth, data=data,
+                                         files={"file": (bad_name, content, "text/csv")})
+                    assert result.status_code == 400 and reason in result.json()["detail"], result.text
+            files = {"file": (name, good, "text/csv")}
+            preview = client.post("/api/v1/runs/inspect-layout", headers=auth, data=data, files=files)
+            assert preview.json()["selected_layout_id"] == lid, preview.text
+            assert preview.json()["matching_layouts"][0]["display_name"] == expected_name
+            run = client.post("/api/v1/runs/upload", headers=auth, data=data, files=files)
+            assert run.status_code == 202, run.text
+            with SessionLocal() as db:
+                saved = db.get(Run, run.json()["run_id"])
+                published = db.get(PartnerLayout, saved.layout_version_id)
+                assert published.id == lid
+                assert saved.product_code == "OTHER_PRODUCT"
+                assert _load_input(saved, published, policy_for(db, published))[0]["first_name"] == "Andr\u00e9"
+        finally:
+            with SessionLocal() as db:
+                db.get(PartnerLayout, lid).is_active = False
+                db.get(PartnerLayout, original_id).is_active = True
+                db.commit()

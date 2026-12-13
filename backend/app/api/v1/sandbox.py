@@ -109,7 +109,7 @@ def _read_input(uri: str, filename: str) -> pl.DataFrame:
         workbook = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
         rows = list(workbook.active.values)
         return pl.DataFrame(rows[1:], schema=[str(value) for value in rows[0]]) if rows else pl.DataFrame()
-    return pl.read_csv(io.BytesIO(data), infer_schema_length=100)
+    return pl.read_csv(io.BytesIO(data), infer_schema=False)
 
 
 def _field(row: dict, *names: str) -> object:
@@ -169,6 +169,7 @@ def _simulate(db: Session, run: Run, rules: SandboxSimulationRequest, frame: pl.
             "first_name": row.get("first_name"),
             "last_name": row.get("last_name"),
             "address_1": row.get("address_1"),
+            "address_2": row.get("address_2"),
             "city": row.get("city"),
             "state": row.get("state"),
             "zip": row.get("zip") or row.get("zip_code"),
@@ -184,12 +185,12 @@ def _simulate(db: Session, run: Run, rules: SandboxSimulationRequest, frame: pl.
         if version is None:
             raise ValueError(f"Historical {ref_type} reference version is unavailable")
         data = storage_client.get_bytes(version.storage_uri)
-        reference = pl.read_parquet(io.BytesIO(data)) if version.storage_uri.lower().endswith(".parquet") else pl.read_csv(io.BytesIO(data), infer_schema_length=100)
+        reference = pl.read_parquet(io.BytesIO(data)) if version.storage_uri.lower().endswith(".parquet") else pl.read_csv(io.BytesIO(data), infer_schema=False)
         return version.id, reference
 
     cass_id, cass_reference = pinned_reference("CASS")
     cass_results = process_cass_records(standardized, cass_reference, reference_version_id=cass_id)
-    cass_passed = [persisted_view(result.processed_record) for result in cass_results if result.dpv_status != "NOT_DELIVERABLE"]
+    cass_passed = [persisted_view(result.processed_record) for result in cass_results if result.dpv_status not in {"NOT_DELIVERABLE", "UNVERIFIED"}]
     cass_rejected = len(cass_results) - len(cass_passed)
     ncoa_id, ncoa_reference = pinned_reference("NCOA")
     moved = [persisted_view(result.processed_record) for result in process_ncoa_records(cass_passed, ncoa_reference, reference_version_id=ncoa_id)]
