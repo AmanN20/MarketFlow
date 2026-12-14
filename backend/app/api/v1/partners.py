@@ -9,6 +9,7 @@ from app.core.security import enforce_partner_scope, get_accessible_partner_ids,
 from app.db.models import ApprovalRequest, Campaign, Partner, PartnerLayout, RulesetVersion, ToleranceRule, User
 from app.db.session import get_db
 from app.services.audit import log_audit
+from app.services.rulesets import published_ruleset_for
 
 router = APIRouter(prefix="/api/v1/partners", tags=["Partners & Layouts"])
 
@@ -170,12 +171,23 @@ def _serialize_partner(db: Session, partner: Partner, *, include_details: bool) 
 
 
 def _get_tolerance_rows(db: Session, partner_id: int) -> list[dict]:
-    rules = (
-        db.query(ToleranceRule)
-        .filter((ToleranceRule.partner_id == partner_id) | (ToleranceRule.partner_id.is_(None)))
-        .order_by(ToleranceRule.step_name, ToleranceRule.partner_id.desc().nullslast())
-        .all()
-    )
+    now = datetime.now(timezone.utc)
+    threshold_versions = db.query(RulesetVersion).filter(
+        RulesetVersion.status == "PUBLISHED", RulesetVersion.is_active.is_(True),
+        RulesetVersion.section_key == "TOLERANCE", RulesetVersion.effective_from <= now,
+        (RulesetVersion.effective_to.is_(None)) | (RulesetVersion.effective_to > now),
+    ).order_by(RulesetVersion.effective_from.desc(), RulesetVersion.version_number.desc())
+    selected_version = threshold_versions.filter(RulesetVersion.partner_id == partner_id).first()
+    if selected_version is None:
+        selected_version = threshold_versions.filter(RulesetVersion.partner_id.is_(None)).first()
+    if selected_version is None:
+        selected_version = published_ruleset_for(db, partner_id=partner_id)
+    if selected_version is None:
+        return []
+    rules = db.query(ToleranceRule).filter(
+        ToleranceRule.ruleset_version_id == selected_version.id,
+        (ToleranceRule.partner_id == partner_id) | ToleranceRule.partner_id.is_(None),
+    ).order_by(ToleranceRule.step_name, ToleranceRule.partner_id.desc().nullslast()).all()
     partner_rules = {(r.step_name, r.metric_name) for r in rules if r.partner_id == partner_id}
     return [
         {
@@ -239,8 +251,8 @@ def _validate_layout_payload(payload: LayoutUpdate, required_fields: set[str] | 
             raise HTTPException(status_code=400, detail=f"Layout is missing mandatory standard fields: {', '.join(missing)}")
 
 
-def _required_layout_fields(db: Session) -> set[str]:
-    ruleset = db.query(RulesetVersion).filter(RulesetVersion.status == "PUBLISHED", RulesetVersion.is_active.is_(True)).order_by(RulesetVersion.version_number.desc()).first()
+def _required_layout_fields(db: Session, partner_id: int) -> set[str]:
+    ruleset = published_ruleset_for(db, partner_id=partner_id)
     configured = (ruleset.validation_rules_json or {}).get("required_fields") if ruleset else None
     return set(configured or DEFAULT_LAYOUT_REQUIRED_FIELDS)
 
@@ -335,7 +347,7 @@ def decide_layout_request(
     if payload.decision == "APPROVE":
         request_payload = request.payload_json or {}
         layout_payload = LayoutUpdate(**request_payload)
-        _validate_layout_payload(layout_payload, _required_layout_fields(db))
+        _validate_layout_payload(layout_payload, _required_layout_fields(db, partner.id))
         _apply_layout(db, partner, layout_payload, admin)
     log_audit(db, user_id=admin.id, action="LAYOUT_REQUEST_DECIDED", entity_type="APPROVAL_REQUEST", entity_id=request.id, new_value={"decision": request.status, "comment": payload.comment, "maker_id": request.maker_id})
     db.commit()
@@ -476,7 +488,7 @@ def update_partner_layout(
     partner = db.query(Partner).filter(Partner.id == partner_id).first()
     if not partner:
         raise HTTPException(status_code=404, detail="Partner not found")
-    _validate_layout_payload(payload, _required_layout_fields(db))
+    _validate_layout_payload(payload, _required_layout_fields(db, partner.id))
     if current_user.role == "DATA_OPS":
         request = ApprovalRequest(
             entity_type="PARTNER_LAYOUT",
@@ -524,7 +536,7 @@ def update_partner_tolerances(
     partner = db.query(Partner).filter(Partner.id == partner_id).first()
     if not partner:
         raise HTTPException(status_code=404, detail="Partner not found")
-    ruleset = db.query(RulesetVersion).filter(RulesetVersion.is_active.is_(True)).order_by(RulesetVersion.id.desc()).first()
+    ruleset = published_ruleset_for(db, partner_id=partner_id)
     if not ruleset:
         raise HTTPException(status_code=400, detail="No active ruleset is configured")
 

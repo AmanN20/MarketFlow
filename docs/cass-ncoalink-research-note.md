@@ -42,7 +42,7 @@ Operational ownership would include:
 
 ## MarketFlow implementation decision
 
-The build design explicitly excludes real licensed CASS and NCOALink integrations. MarketFlow therefore uses project-owned simulated CASS and NCOA reference datasets to exercise the same control points: standardized address output, ZIP+4/DPV-style outcomes, mover matches, old-value preservation, version pinning, reason codes, tolerance checks, and reproducible historical runs. The simulated services must never be described as USPS-certified, USPS-supplied, or suitable for claiming postal discounts.
+MarketFlow uses project-owned simulated CASS and NCOA reference datasets to exercise the same control points: standardized address output, ZIP+4/DPV-style outcomes, mover matches, old-value preservation, version pinning, reason codes, tolerance checks, and reproducible historical runs. The simulated services must never be described as USPS-certified, USPS-supplied, or suitable for claiming postal discounts.
 
 If the product later moves toward production postal processing, the simulated services should be replaced or supplemented only after a licensing, security, legal, data-retention, and certification workstream has approved the selected USPS licensee/provider. The pipeline contracts and audit/version boundaries should remain stable so that the provider can be changed without weakening lineage or historical reproducibility.
 

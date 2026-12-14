@@ -5,7 +5,7 @@ import RoleLayout from "../components/RoleLayout";
 interface Partner { id: number; code: string; name: string; }
 interface Campaign {
   id: number; partner_id: number; partner_code: string; partner_name: string;
-  name: string; product_code: string; max_mail_quantity: number;
+  name: string; campaign_code: string | null; offer_code: string | null; product_code: string; max_mail_quantity: number;
   control_group_pct: number; drop_date: string; target_states: string[];
 }
 interface FormState {
@@ -76,7 +76,7 @@ export function CampaignManagementPanel() {
         {error && <div style={errorStyle}>{error}</div>}
         <div style={{ display: "flex", gap: 8, gridColumn: "1 / -1" }}><button type="submit" style={primaryButton}>{editing ? "Save changes" : <><Plus size={14} /> Create campaign</>}</button>{editing && <button type="button" onClick={reset} style={secondaryButton}>Cancel</button>}</div>
       </form></section>
-      <section style={panelStyle}><h3 style={sectionHeading}>Campaign history</h3><div style={{ overflowX: "auto" }}><table style={tableStyle}><thead><tr><th style={thStyle}>Campaign</th><th style={thStyle}>Partner</th><th style={thStyle}>Product</th><th style={thStyle}>States</th><th style={thStyle}>Mail limit</th><th style={thStyle}>Control</th><th style={thStyle}>Drop date</th><th style={thStyle}>Action</th></tr></thead><tbody>{campaigns.map((campaign) => <tr key={campaign.id}><td style={tdStyle}>{campaign.name}</td><td style={tdStyle}>{campaign.partner_name}</td><td style={tdStyle}><code>{campaign.product_code}</code></td><td style={tdStyle}>{campaign.target_states?.join(", ") || "None"}</td><td style={tdStyle}>{campaign.max_mail_quantity.toLocaleString()}</td><td style={tdStyle}>{campaign.control_group_pct}%</td><td style={tdStyle}>{campaign.drop_date}</td><td style={tdStyle}><button type="button" onClick={() => edit(campaign)} style={linkButton}><Edit2 size={13} /> Edit</button></td></tr>)}{campaigns.length === 0 && <tr><td colSpan={8} style={emptyCell}>No campaigns have been created.</td></tr>}</tbody></table></div></section>
+      <section style={panelStyle}><h3 style={sectionHeading}>Campaign history</h3><div style={{ overflowX: "auto" }}><table style={tableStyle}><thead><tr><th style={thStyle}>Campaign</th><th style={thStyle}>Campaign code</th><th style={thStyle}>Offer code</th><th style={thStyle}>Partner</th><th style={thStyle}>Product</th><th style={thStyle}>States</th><th style={thStyle}>Mail limit</th><th style={thStyle}>Control</th><th style={thStyle}>Drop date</th><th style={thStyle}>Action</th></tr></thead><tbody>{campaigns.map((campaign) => <tr key={campaign.id}><td style={tdStyle}>{campaign.name}</td><td style={tdStyle}><code>{campaign.campaign_code || "—"}</code></td><td style={tdStyle}><code>{campaign.offer_code || "—"}</code></td><td style={tdStyle}>{campaign.partner_name}</td><td style={tdStyle}><code>{campaign.product_code}</code></td><td style={tdStyle}>{campaign.target_states?.join(", ") || "None"}</td><td style={tdStyle}>{campaign.max_mail_quantity.toLocaleString()}</td><td style={tdStyle}>{campaign.control_group_pct}%</td><td style={tdStyle}>{campaign.drop_date}</td><td style={tdStyle}><button type="button" onClick={() => edit(campaign)} style={linkButton}><Edit2 size={13} /> Edit</button></td></tr>)}{campaigns.length === 0 && <tr><td colSpan={10} style={emptyCell}>No campaigns have been created.</td></tr>}</tbody></table></div></section>
     </div>;
 }
 

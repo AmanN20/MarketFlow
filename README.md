@@ -1,11 +1,10 @@
 # MarketFlow Platform
 
-Enterprise direct-mail marketing data processing platform modelled on **LBG's MarketFlow**—delivering configurable data hygiene, simulated CASS/NCOA postal processing, deduplication, suppression, error-rate tolerance gates, DBM scoring, and end-to-end record lineage.
+Enterprise direct-mail marketing data processing platform delivering configurable data hygiene, simulated CASS/NCOA postal processing, deduplication, suppression, error-rate tolerance gates, DBM scoring, and end-to-end record lineage.
 
 ---
 
 ## Documentation
-* [Project Brief](docs/build%20design.txt)
 * [Architecture Reference](docs/architecture.md)
 * [Agile Breakdown (Epics & Stories)](docs/agile-breakdown.md)
 * [Operations Runbook](docs/runbook.md)

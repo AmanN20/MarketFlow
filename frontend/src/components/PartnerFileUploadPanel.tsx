@@ -9,12 +9,36 @@ type SuppressionList = { id: number; ref_type: string; dataset_name: string | nu
 const SUPPRESSION_TYPES = new Set(["DECEASED", "DO_NOT_MAIL", "POLICYHOLDERS", "PRIOR_RESPONDERS"]);
 const GLOBAL_TYPES = new Set(["DECEASED", "DO_NOT_MAIL"]);
 
-export default function PartnerFileUploadPanel({ allowSuppressionSelection = false, onRunCreated, fixedPartnerId, onConfigureLayout, compact = false, layoutId, canRun = true }: { layoutId?:number; canRun?:boolean; compact?: boolean; onConfigureLayout?:()=>void; fixedPartnerId?: number; allowSuppressionSelection?: boolean; onRunCreated?: (runId: string) => void }) {
+function partnerFilenameToken(name: string): string {
+  return name.toUpperCase().replace(/[^A-Z0-9]+/g, "_").replace(/^_+|_+$/g, "");
+}
+
+function expectedProspectFilename(partner: Partner | undefined, receivedDate: string): string {
+  const token = partner ? partnerFilenameToken(partner.name) : "PARTNERNAME";
+  const dateToken = receivedDate ? receivedDate.replaceAll("-", "") : "YYYYMMDD";
+  return `${token}_PROSPECTS_${dateToken}.{csv,xlsx}`;
+}
+
+function prospectFilenameError(filename: string, partner: Partner | undefined, receivedDate: string): string | null {
+  if (!partner || !receivedDate) return null;
+  const token = partnerFilenameToken(partner.name);
+  const match = new RegExp(`^${token}_PROSPECTS_(\\d{8})\\.(csv|xlsx)$`, "i").exec(filename);
+  const expected = expectedProspectFilename(partner, receivedDate);
+  if (!match) return `Filename must match ${expected}. The date in the filename must be the received date.`;
+  const filenameDate = `${match[1].slice(0, 4)}-${match[1].slice(4, 6)}-${match[1].slice(6, 8)}`;
+  if (filenameDate !== receivedDate) return `The filename date must match the received date (${receivedDate.replaceAll("-", "")}). Expected ${expected}.`;
+  return null;
+}
+
+export default function PartnerFileUploadPanel({ allowSuppressionSelection = false, onRunCreated, fixedPartnerId, allowedCampaignIds, onConfigureLayout, compact = false, layoutId, canRun = true }: { layoutId?:number; canRun?:boolean; compact?: boolean; onConfigureLayout?:()=>void; fixedPartnerId?: number; allowedCampaignIds?:number[]; allowSuppressionSelection?: boolean; onRunCreated?: (runId: string) => void }) {
   const [partners, setPartners] = useState<Partner[]>([]);
   const [partnerId, setPartnerId] = useState("");
   const [campaignId, setCampaignId] = useState("");
   const [selectedProduct, setSelectedProduct] = useState("");
-  const [receivedDate, setReceivedDate] = useState(new Date().toISOString().slice(0, 10));
+  const [receivedDate, setReceivedDate] = useState(() => {
+    const now = new Date();
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  });
   const [file, setFile] = useState<File | null>(null);
   const [run, setRun] = useState<any>(null);
   const [error, setError] = useState("");
@@ -26,6 +50,10 @@ export default function PartnerFileUploadPanel({ allowSuppressionSelection = fal
   const [selectedListIds, setSelectedListIds] = useState<Set<number>>(new Set());
   const [listsReady, setListsReady] = useState(!allowSuppressionSelection);
 
+  function allowedCampaigns(campaigns: Campaign[]) {
+    return allowedCampaignIds === undefined ? campaigns : campaigns.filter(campaign => allowedCampaignIds.includes(campaign.id));
+  }
+
   useEffect(() => {
     const token = sessionStorage.getItem("mf_token") || "";
     fetch("/api/v1/partners", { headers: { Authorization: `Bearer ${token}` } })
@@ -34,13 +62,14 @@ export default function PartnerFileUploadPanel({ allowSuppressionSelection = fal
         if (fixedPartnerId) data = data.filter(p => p.id === fixedPartnerId);
         setPartners(data);
         if (data.length) {
+          const campaigns = allowedCampaigns(data[0].campaigns);
           setPartnerId(String(data[0].id));
-          if (data[0].campaigns.length) setCampaignId(String(data[0].campaigns[0].id));
-          setSelectedProduct(data[0].campaigns[0]?.product_code || "");
+          setCampaignId(campaigns[0] ? String(campaigns[0].id) : "");
+          setSelectedProduct(campaigns[0]?.product_code || "");
         }
       })
       .catch((reason) => setError(reason.message));
-  }, [fixedPartnerId]);
+  }, [fixedPartnerId, allowedCampaignIds]);
 
   useEffect(() => {
     if (!allowSuppressionSelection) return;
@@ -74,7 +103,10 @@ export default function PartnerFileUploadPanel({ allowSuppressionSelection = fal
   }, [compact, file, partnerId, layoutId]);
 
   const selectedPartner = partners.find((partner) => String(partner.id) === partnerId);
-  const products = [...new Set(selectedPartner?.campaigns.map((campaign) => campaign.product_code.trim().toUpperCase()) || [])];
+  const selectableCampaigns = allowedCampaigns(selectedPartner?.campaigns || []);
+  const selectedCampaign = selectableCampaigns.find(campaign => String(campaign.id) === campaignId);
+  const requiredFilenamePattern = expectedProspectFilename(selectedPartner, receivedDate);
+  const products = selectedCampaign ? [selectedCampaign.product_code.trim().toUpperCase()] : [];
   const productCode = selectedProduct.trim().toUpperCase();
   const applicableLists = suppressionLists.filter((item) => item.product_code === null || item.product_code === productCode);
   const globalLists = applicableLists.filter((item) => item.product_code === null && GLOBAL_TYPES.has(item.ref_type));
@@ -88,22 +120,28 @@ export default function PartnerFileUploadPanel({ allowSuppressionSelection = fal
   function selectPartner(value: string) {
     setPartnerId(value);
     const partner = partners.find((item) => String(item.id) === value);
-    setCampaignId(partner?.campaigns[0] ? String(partner.campaigns[0].id) : "");
-    setSelectedProduct(partner?.campaigns[0]?.product_code || "");
+    const campaigns = allowedCampaigns(partner?.campaigns || []);
+    setCampaignId(campaigns[0] ? String(campaigns[0].id) : "");
+    setSelectedProduct(campaigns[0]?.product_code || "");
     if (file) void previewLayout(file, value);
   }
 
-  async function previewLayout(nextFile: File | null, targetPartnerId = partnerId) {
+  async function previewLayout(nextFile: File | null, targetPartnerId = partnerId, targetReceivedDate = receivedDate) {
     const requestId = ++previewRequest.current;
     setError("");
     if (nextFile) setRun(null);
     setFile(nextFile);
     setLayoutPreview(null);
     setSelectedLayoutId("");
+    if (nextFile) {
+      const filenameError = prospectFilenameError(nextFile.name, partners.find((partner) => String(partner.id) === targetPartnerId), targetReceivedDate);
+      if (filenameError) { setError(filenameError); return; }
+    }
     if (!nextFile || !targetPartnerId || (compact && !layoutId)) return;
     const form = new FormData();
     form.append("file", nextFile);
     form.append("partner_id", targetPartnerId);
+    form.append("received_date", targetReceivedDate);
     if (compact && layoutId) form.append("layout_id", String(layoutId));
     try {
       const response = await fetch("/api/v1/runs/inspect-layout", { method: "POST", headers: { Authorization: `Bearer ${sessionStorage.getItem("mf_token") || ""}` }, body: form });
@@ -128,6 +166,8 @@ export default function PartnerFileUploadPanel({ allowSuppressionSelection = fal
       setError("Select a partner, campaign, product, and file before uploading.");
       return;
     }
+    const filenameError = prospectFilenameError(file.name, selectedPartner, receivedDate);
+    if (filenameError) { setError(filenameError); return; }
     if (compact && (!layoutId || !canRun)) {
       setError("Publish the selected layout in the pipeline before uploading.");
       return;
@@ -177,10 +217,10 @@ export default function PartnerFileUploadPanel({ allowSuppressionSelection = fal
           <legend>File intake details</legend>
           <div style={formGrid}>
             {!compact && <label style={labelStyle}>Partner<select disabled={Boolean(fixedPartnerId)} value={partnerId} onChange={(event) => selectPartner(event.target.value)} style={inputStyle} required><option value="">Select partner</option>{partners.map((partner) => <option key={partner.id} value={partner.id}>{partner.name} ({partner.code})</option>)}</select></label>}
-            <label style={labelStyle}>Campaign<select value={campaignId} onChange={(event) => setCampaignId(event.target.value)} style={inputStyle} required><option value="">Select campaign</option>{selectedPartner?.campaigns.map((campaign) => <option key={campaign.id} value={campaign.id}>{campaign.name}</option>)}</select></label>
+            <label style={labelStyle}>Campaign<select value={campaignId} onChange={(event) => { const value=event.target.value; const selected=selectableCampaigns.find(campaign=>String(campaign.id)===value); setCampaignId(value); setSelectedProduct(selected?.product_code||""); }} style={inputStyle} required><option value="">Select campaign</option>{selectableCampaigns.map((campaign) => <option key={campaign.id} value={campaign.id}>{campaign.name}</option>)}</select></label>
             <label style={labelStyle}>Product<select value={productCode} onChange={(event) => setSelectedProduct(event.target.value)} style={inputStyle} required><option value="">Select product</option>{products.map((product) => <option key={product} value={product}>{product}</option>)}</select></label>
-            <label style={labelStyle}>Received date<input type="date" max={todayIso} value={receivedDate} onChange={(event) => setReceivedDate(event.target.value)} style={inputStyle} required /><span style={fieldHint}>The date the partner file was received. Past dates are allowed.</span></label>
-            <label style={labelStyle}>Partner file<input id="partner-file-input" type="file" disabled={busy} accept=".csv,.xlsx" onChange={(event) => { const chosen = event.target.files?.[0] || null; if (compact) setFile(chosen); else void previewLayout(chosen); }} style={fileInputStyle} required />{file ? <span style={fileNameStyle}>{file.name} — {layoutPreview ? "headers inspected" : error ? "file rejected" : compact && !layoutId ? "choose a layout to check headers" : "inspecting headers..."}</span> : <span style={fieldHint}>CSV or XLSX, unchanged original file</span>}</label>
+            <label style={labelStyle}>Received date<input type="date" max={todayIso} value={receivedDate} onChange={(event) => { const value = event.target.value; setReceivedDate(value); if (file) void previewLayout(file, partnerId, value); }} style={inputStyle} required /><span style={fieldHint}>The date the partner file was received. This date must appear in the filename.</span></label>
+            <label style={labelStyle}>Partner file<span style={fieldHint}>Required filename: <strong>{requiredFilenamePattern}</strong></span><input id="partner-file-input" type="file" disabled={busy} accept=".csv,.xlsx" onChange={(event) => { const chosen = event.target.files?.[0] || null; if (compact) setFile(chosen); else void previewLayout(chosen); }} style={fileInputStyle} required />{file ? <span style={fileNameStyle}>{file.name} — {layoutPreview ? "headers inspected" : error ? "file rejected" : compact && !layoutId ? "choose a layout to check headers" : "inspecting headers..."}</span> : <span style={fieldHint}>CSV or XLSX. Filename date must equal the received date.</span>}</label>
           </div>
         </fieldset>
         {file && layoutPreview && <fieldset style={fieldsetStyle}>

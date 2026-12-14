@@ -11,7 +11,7 @@ from pathlib import PurePath
 import polars as pl
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile, status
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.core.security import get_accessible_partner_ids, require_roles
@@ -21,6 +21,7 @@ from app.db.models import (
     DoNotMailRecord,
     InactiveBankCustomer,
     Policyholder,
+    Partner,
     ApprovalRequest,
     PriorResponder,
     ReferenceVersion,
@@ -36,6 +37,7 @@ from app.services.rulesets import published_ruleset_for
 from app.services.reference_scope import GLOBAL_SAFEGUARD_TYPES, NEW_RUN_SUPPRESSION_TYPES, PRODUCT_SCOPED_TYPES
 
 router = APIRouter(prefix="/api/v1", tags=["Rules & Reference Data"])
+RULESET_SECTIONS = {"ALL", "VALIDATION", "HYGIENE", "MATCHING", "SCORING", "TOLERANCE"}
 
 REFERENCE_REQUIREMENTS = {
     "CASS": {"address_std", "city_std", "state", "zip5", "zip4", "dpv_status"},
@@ -66,6 +68,37 @@ def _validated_product_code(db: Session, value: str | None) -> str | None:
     return code
 
 
+class RulesetTolerancePayload(BaseModel):
+    step_name: str = Field(min_length=1, max_length=64)
+    metric_name: str = Field(default="reject_rate", min_length=1, max_length=64)
+    warn_threshold_pct: float = Field(ge=0, le=100)
+    stop_threshold_pct: float = Field(ge=0, le=100)
+
+    @field_validator("step_name")
+    @classmethod
+    def normalize_step(cls, value: str) -> str:
+        normalized = value.strip().upper()
+        if not normalized:
+            raise ValueError("step_name cannot be blank")
+        return normalized
+
+    @field_validator("metric_name")
+    @classmethod
+    def validate_metric(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized not in {"reject_rate", "change_rate"}:
+            raise ValueError("metric_name must be reject_rate or change_rate")
+        return normalized
+
+    @field_validator("stop_threshold_pct")
+    @classmethod
+    def stop_at_least_warn(cls, value: float, info) -> float:
+        warn = info.data.get("warn_threshold_pct")
+        if warn is not None and value < warn:
+            raise ValueError("Stop threshold must be at least the warning threshold")
+        return value
+
+
 class RulesetPayload(BaseModel):
     @field_validator("validation_rules")
     @classmethod
@@ -78,6 +111,9 @@ class RulesetPayload(BaseModel):
     hygiene_rules: dict = Field(default_factory=dict)
     match_key_config: dict = Field(default_factory=dict)
     scoring_config: dict = Field(default_factory=dict)
+    tolerance_rules: list[RulesetTolerancePayload] = Field(default_factory=list)
+    section_key: str = "ALL"
+    partner_id: int | None = Field(default=None, gt=0)
     effective_from: datetime | None = None
     effective_to: datetime | None = None
 
@@ -92,6 +128,22 @@ class RulesetPayload(BaseModel):
         if not isinstance(value, dict):
             raise ValueError("Rules must be an object")
         return value
+
+    @field_validator("section_key")
+    @classmethod
+    def valid_section_key(cls, value: str) -> str:
+        normalized = value.strip().upper()
+        if normalized not in RULESET_SECTIONS:
+            raise ValueError("section_key must be VALIDATION, HYGIENE, MATCHING, SCORING, or TOLERANCE")
+        return normalized
+
+    @field_validator("tolerance_rules")
+    @classmethod
+    def unique_tolerance_rules(cls, values: list[RulesetTolerancePayload]) -> list[RulesetTolerancePayload]:
+        keys = [(item.step_name, item.metric_name) for item in values]
+        if len(keys) != len(set(keys)):
+            raise ValueError("Each step and metric can have only one threshold rule")
+        return values
 
 
 class SuppressionDecision(BaseModel):
@@ -135,10 +187,14 @@ class SuppressionRulePayload(BaseModel):
         return list(dict.fromkeys(normalized))
 
 
-def _serialize_ruleset(item: RulesetVersion) -> dict:
+def _serialize_ruleset(item: RulesetVersion, db: Session | None = None) -> dict:
     return {
         "id": item.id,
         "version_number": item.version_number,
+        "section_key": item.section_key or "ALL",
+        "partner_id": item.partner_id,
+        "partner_name": item.partner.name if item.partner else None,
+        "display_name": f"{item.partner.name} v{item.version_number}" if item.partner else f"Global v{item.version_number}",
         "status": item.status,
         "is_active": item.is_active,
         "effective_from": item.effective_from.isoformat() if item.effective_from else None,
@@ -150,6 +206,10 @@ def _serialize_ruleset(item: RulesetVersion) -> dict:
         "hygiene_rules": item.hygiene_rules_json,
         "match_key_config": item.match_key_config_json,
         "scoring_config": item.scoring_config_json,
+        "tolerance_rules": [
+            {"partner_id": rule.partner_id, "step_name": rule.step_name, "metric_name": rule.metric_name, "warn_threshold_pct": rule.warn_threshold_pct, "stop_threshold_pct": rule.stop_threshold_pct}
+            for rule in db.query(ToleranceRule).filter_by(ruleset_version_id=item.id).order_by(ToleranceRule.step_name, ToleranceRule.id).all()
+        ] if db else [],
     }
 
 
@@ -553,8 +613,8 @@ def decide_suppression_request(
     return {"id": request.id, "status": request.status, "checker_id": request.checker_id, "comment": request.comment}
 
 
-def _active_ruleset(db: Session) -> RulesetVersion | None:
-    return published_ruleset_for(db)
+def _active_ruleset(db: Session, partner_id: int | None = None) -> RulesetVersion | None:
+    return published_ruleset_for(db, partner_id=partner_id)
 
 
 def _clone_ruleset(
@@ -568,6 +628,8 @@ def _clone_ruleset(
     latest = db.query(RulesetVersion).order_by(RulesetVersion.version_number.desc()).first()
     ruleset = RulesetVersion(
         version_number=(latest.version_number + 1) if latest else 1,
+        partner_id=source.partner_id,
+        section_key=source.section_key or "ALL",
         effective_from=datetime.now(timezone.utc),
         validation_rules_json=dict(source.validation_rules_json or {}),
         hygiene_rules_json=dict(source.hygiene_rules_json or {}),
@@ -685,10 +747,20 @@ def update_suppression_rule(
 
 @router.get("/rulesets")
 def list_rulesets(
-    _: User = Depends(require_roles("ADMIN", "DATA_OPS")),
+    user: User = Depends(require_roles("ADMIN", "DATA_OPS")),
     db: Session = Depends(get_db),
+    section_key: str | None = None,
 ) -> list[dict]:
-    return [_serialize_ruleset(item) for item in db.query(RulesetVersion).order_by(RulesetVersion.version_number.desc()).all()]
+    query = db.query(RulesetVersion)
+    allowed = get_accessible_partner_ids(user)
+    if allowed is not None:
+        query = query.filter((RulesetVersion.partner_id.is_(None)) | (RulesetVersion.partner_id.in_(allowed)))
+    if section_key:
+        normalized = section_key.strip().upper()
+        if normalized not in RULESET_SECTIONS - {"ALL"}:
+            raise HTTPException(status_code=400, detail="Unknown ruleset section")
+        query = query.filter(RulesetVersion.section_key.in_((normalized, "ALL")))
+    return [_serialize_ruleset(item, db) for item in query.order_by(RulesetVersion.version_number.desc()).all()]
 
 
 @router.post("/rulesets", status_code=status.HTTP_201_CREATED)
@@ -698,8 +770,17 @@ def create_ruleset(
     db: Session = Depends(get_db),
 ) -> dict:
     latest = db.query(RulesetVersion).order_by(RulesetVersion.version_number.desc()).first()
+    if payload.partner_id is not None:
+        partner = db.query(Partner).filter(Partner.id == payload.partner_id).first()
+        if not partner:
+            raise HTTPException(status_code=404, detail="Partner not found")
+        allowed = get_accessible_partner_ids(maker)
+        if allowed is not None and payload.partner_id not in allowed:
+            raise HTTPException(status_code=403, detail="Access denied for this partner's rulesets")
     item = RulesetVersion(
         version_number=(latest.version_number + 1) if latest else 1,
+        partner_id=payload.partner_id,
+        section_key=payload.section_key,
         effective_from=payload.effective_from or datetime.now(timezone.utc),
         effective_to=payload.effective_to,
         validation_rules_json=payload.validation_rules,
@@ -712,36 +793,46 @@ def create_ruleset(
     )
     db.add(item)
     db.flush()
-    # Carry forward the last configured threshold for each partner/station.
-    # Older published versions may lack rows, so recover the most recent
-    # configured value without modifying any historical ruleset.
-    prior_rules = (
-        db.query(ToleranceRule)
-        .join(RulesetVersion, ToleranceRule.ruleset_version_id == RulesetVersion.id)
-        .filter(
-            RulesetVersion.version_number < item.version_number,
-            RulesetVersion.status.in_(("PUBLISHED", "RETIRED")),
+    if payload.section_key == "TOLERANCE":
+        for threshold in payload.tolerance_rules:
+            db.add(ToleranceRule(
+                ruleset_version_id=item.id, partner_id=payload.partner_id,
+                step_name=threshold.step_name, metric_name=threshold.metric_name,
+                warn_threshold_pct=threshold.warn_threshold_pct, stop_threshold_pct=threshold.stop_threshold_pct,
+            ))
+    elif payload.section_key == "ALL":
+        # Carry legacy thresholds forward on combined rulesets for compatibility.
+        # Older published versions may lack rows, so recover the most recent
+        # configured value without modifying any historical ruleset.
+        prior_rules = (
+            db.query(ToleranceRule)
+            .join(RulesetVersion, ToleranceRule.ruleset_version_id == RulesetVersion.id)
+            .filter(
+                RulesetVersion.version_number < item.version_number,
+                RulesetVersion.status.in_(("PUBLISHED", "RETIRED")),
+                RulesetVersion.section_key == "ALL",
+                or_(RulesetVersion.partner_id == payload.partner_id, RulesetVersion.partner_id.is_(None)),
+            )
+            .order_by(RulesetVersion.version_number.desc(), ToleranceRule.id.desc())
+            .all()
         )
-        .order_by(RulesetVersion.version_number.desc(), ToleranceRule.id.desc())
-        .all()
-    )
-    copied: set[tuple[int | None, str, str]] = set()
-    for rule in prior_rules:
-        key = (rule.partner_id, rule.step_name, rule.metric_name)
-        if key in copied:
-            continue
-        copied.add(key)
-        db.add(ToleranceRule(
-            ruleset_version_id=item.id,
-            partner_id=rule.partner_id,
-            step_name=rule.step_name,
-            metric_name=rule.metric_name,
-            warn_threshold_pct=rule.warn_threshold_pct,
-            stop_threshold_pct=rule.stop_threshold_pct,
-        ))
+        copied: set[tuple[int | None, str, str]] = set()
+        for rule in prior_rules:
+            key = (rule.partner_id, rule.step_name, rule.metric_name)
+            if key in copied:
+                continue
+            copied.add(key)
+            db.add(ToleranceRule(
+                ruleset_version_id=item.id,
+                partner_id=rule.partner_id,
+                step_name=rule.step_name,
+                metric_name=rule.metric_name,
+                warn_threshold_pct=rule.warn_threshold_pct,
+                stop_threshold_pct=rule.stop_threshold_pct,
+            ))
     log_audit(db, user_id=maker.id, action="RULESET_CREATED", entity_type="RULESET_VERSION", entity_id=item.id, new_value={"version": item.version_number, "status": item.status})
     db.commit()
-    return _serialize_ruleset(item)
+    return _serialize_ruleset(item, db)
 
 
 @router.put("/rulesets/{ruleset_id}")
@@ -754,8 +845,13 @@ def update_ruleset(
     item = db.query(RulesetVersion).filter(RulesetVersion.id == ruleset_id).first()
     if not item:
         raise HTTPException(status_code=404, detail="Ruleset not found")
+    allowed = get_accessible_partner_ids(maker)
+    if allowed is not None and item.partner_id is not None and item.partner_id not in allowed:
+        raise HTTPException(status_code=403, detail="Access denied for this partner's rulesets")
     if item.status != "DRAFT":
         raise HTTPException(status_code=400, detail="Published or retired rulesets cannot be edited")
+    if payload.section_key != (item.section_key or "ALL"):
+        raise HTTPException(status_code=400, detail="A draft's rule section cannot be changed")
     if item.created_by != maker.id:
         raise HTTPException(status_code=403, detail="Only the draft creator can edit this ruleset")
     if db.query(ApprovalRequest).filter(
@@ -768,12 +864,22 @@ def update_ruleset(
     item.hygiene_rules_json = payload.hygiene_rules
     item.match_key_config_json = payload.match_key_config
     item.scoring_config_json = payload.scoring_config
+    if payload.partner_id != item.partner_id:
+        raise HTTPException(status_code=400, detail="A draft's partner cannot be changed")
+    if item.section_key == "TOLERANCE":
+        db.query(ToleranceRule).filter_by(ruleset_version_id=item.id).delete(synchronize_session=False)
+        for threshold in payload.tolerance_rules:
+            db.add(ToleranceRule(
+                ruleset_version_id=item.id, partner_id=item.partner_id,
+                step_name=threshold.step_name, metric_name=threshold.metric_name,
+                warn_threshold_pct=threshold.warn_threshold_pct, stop_threshold_pct=threshold.stop_threshold_pct,
+            ))
     if payload.effective_from is not None:
         item.effective_from = payload.effective_from
     item.effective_to = payload.effective_to
     log_audit(db, user_id=maker.id, action="RULESET_UPDATED", entity_type="RULESET_VERSION", entity_id=item.id, new_value={"version": item.version_number, "status": item.status})
     db.commit()
-    return _serialize_ruleset(item)
+    return _serialize_ruleset(item, db)
 
 
 @router.post("/rulesets/{ruleset_id}/publish")
@@ -786,6 +892,9 @@ def publish_ruleset(
     item = db.query(RulesetVersion).filter(RulesetVersion.id == ruleset_id).first()
     if not item:
         raise HTTPException(status_code=404, detail="Ruleset not found")
+    allowed = get_accessible_partner_ids(maker)
+    if allowed is not None and item.partner_id is not None and item.partner_id not in allowed:
+        raise HTTPException(status_code=403, detail="Access denied for this partner's rulesets")
     if item.status != "DRAFT":
         raise HTTPException(status_code=400, detail="Only draft rulesets can be published")
     if item.created_by != maker.id:
@@ -811,14 +920,14 @@ def publish_ruleset(
         db.commit()
         if response is not None:
             response.status_code = status.HTTP_202_ACCEPTED
-        return {"approval_status": "PENDING", "approval_request_id": request.id, **_serialize_ruleset(item)}
+        return {"approval_status": "PENDING", "approval_request_id": request.id, **_serialize_ruleset(item, db)}
     item.status = "PUBLISHED"
     item.is_active = True
     item.approved_by = maker.id
     item.published_at = datetime.now(timezone.utc)
     log_audit(db, user_id=maker.id, action="RULESET_PUBLISHED", entity_type="RULESET_VERSION", entity_id=item.id, new_value={"version": item.version_number, "status": item.status})
     db.commit()
-    return _serialize_ruleset(item)
+    return _serialize_ruleset(item, db)
 
 
 @router.get("/ruleset-requests")
@@ -881,4 +990,4 @@ def decide_ruleset_request(
     if payload.decision == "APPROVE":
         log_audit(db, user_id=admin.id, action="RULESET_PUBLISHED", entity_type="RULESET_VERSION", entity_id=item.id, new_value={"version": item.version_number, "status": item.status}, checker_id=admin.id)
     db.commit()
-    return {"id": request.id, "status": request.status, "checker_id": request.checker_id, "ruleset": _serialize_ruleset(item), "comment": request.comment}
+    return {"id": request.id, "status": request.status, "checker_id": request.checker_id, "ruleset": _serialize_ruleset(item, db), "comment": request.comment}

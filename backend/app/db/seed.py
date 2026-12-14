@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import io
 import json
 import csv
 from pathlib import Path
@@ -16,10 +15,11 @@ from app.core.config import settings
 from app.core.logging import logger
 from app.core.security import hash_password
 from app.services.encryption import encrypt_text
-from app.services.storage import storage_client
 from app.services.audit import log_audit
+from app.services.campaign_codes import campaign_codes
 from app.db.models import (
     Campaign,
+    MemberPopulation,
     DeceasedRecord,
     DoNotMailRecord,
     Policyholder,
@@ -37,7 +37,7 @@ from app.db.session import Base, SessionLocal, engine
 
 
 def init_db() -> None:
-    """Create schema and reference data; the first Admin signs up separately."""
+    """Create the schema and platform defaults; the first Admin signs up separately."""
     Base.metadata.create_all(bind=engine)
     ensure_configuration_schema()
     ensure_pii_schema()
@@ -45,10 +45,36 @@ def init_db() -> None:
     try:
         from app.services.widget_library import seed_widgets
         seed_widgets(db)
-        seed_backend_reference_data(db)
+        seed_demo_member_population(db)
         consolidate_global_suppression_sources(db)
     finally:
         db.close()
+
+
+def seed_demo_member_population(db: Session) -> None:
+    """Publish an idempotent synthetic member-holdings file for the AXIS demo partner."""
+    partners = [partner for partner in db.query(Partner).all()
+                if partner.code.upper().startswith("AXIS") or "AXIS" in partner.name.upper()]
+    if not partners:
+        return
+    partner = partners[0]
+    filename = "AXIS_MEMBER_POPULATION_DEMO.csv"
+    if db.query(MemberPopulation.id).filter_by(partner_id=partner.id, filename=filename).first():
+        return
+    path = Path(__file__).parent / "demo_data" / "member_population_axis.csv"
+    if not path.exists():
+        logger.warning("demo_member_population_fixture_missing", path=str(path))
+        return
+    with path.open(newline="", encoding="utf-8") as source:
+        rows = list(csv.DictReader(source))
+    population = MemberPopulation(partner_id=partner.id, filename=filename, status="PUBLISHED",
+                                  record_count=len(rows), rows=rows)
+    db.add(population)
+    db.flush()
+    log_audit(db, user_id=None, action="DEMO_MEMBER_POPULATION_PUBLISHED",
+              entity_type="MEMBER_POPULATION", entity_id=population.id,
+              new_value={"partner_id": partner.id, "filename": filename, "record_count": len(rows)})
+    db.commit()
 
 
 def consolidate_global_suppression_sources(db: Session) -> None:
@@ -96,132 +122,6 @@ def consolidate_global_suppression_sources(db: Session) -> None:
     db.commit()
 
 
-def seed_backend_reference_data(db: Session) -> None:
-    """Seed the simulated reference datasets used silently by the pipeline."""
-    ref_dir = Path(settings.local_storage_path) / "reference"
-    ref_dir.mkdir(parents=True, exist_ok=True)
-    files = {
-        "cass_reference.csv": "address_std,city_std,state,zip5,zip4,dpv_status\n100 MAIN ST,CHICAGO,IL,60601,1234,DELIVERABLE\n200 OAK AVE,COLUMBUS,OH,43215,5678,DELIVERABLE\n",
-        "ncoa_movers.csv": "last_name_std,old_address_std,old_zip5,new_address_std,new_city_std,new_state,new_zip5,new_zip4,move_date\nDOE,100 MAIN ST,60601,500 NEW ST,CHICAGO,IL,60602,1111,2026-01-15\n",
-    }
-    for name, content in files.items():
-        path = ref_dir / name
-        if not path.exists():
-            path.write_text(content, encoding="utf-8")
-        ref_type = "CASS" if name.startswith("cass") else "NCOA"
-        if db.query(ReferenceVersion).filter(ReferenceVersion.ref_type == ref_type).first() is None:
-            db.add(ReferenceVersion(ref_type=ref_type, version_number=1, storage_uri=str(path), checksum_sha256=hashlib.sha256(path.read_bytes()).hexdigest(), record_count=max(0, len(content.splitlines()) - 1), original_file_name=name, status="PUBLISHED", validation_errors_json=[], is_active=True))
-    _publish_expanded_cass_reference(db)
-    seed_synthetic_acxiom_data(db)
-    exclusion_specs = {
-        "POLICYHOLDERS": (Policyholder, {"policy_number": "POL-1001", "partner_customer_id": "POLICY-1001", "first_name": "Alex", "last_name": "Policy", "address_std": "10 POLICY ST", "zip5": "60601"}),
-        "DECEASED": (DeceasedRecord, {"first_name": "Jordan", "last_name": "Deceased", "address_std": "20 MEMORIAL ST", "zip5": "43215", "date_of_death": "2025-04-01"}),
-        "DO_NOT_MAIL": (DoNotMailRecord, {"first_name": "Morgan", "last_name": "Optout", "address_std": "40 OPT OUT RD", "zip5": "43215", "requested_date": "2025-06-01"}),
-        "PRIOR_RESPONDERS": (PriorResponder, {"first_name": "Casey", "last_name": "Responder", "address_std": "50 RESPONSE LN", "zip5": "60601", "campaign_id": "PRIOR-2025", "response_date": "2025-07-01"}),
-    }
-    for ref_type, (model, values) in exclusion_specs.items():
-        if db.query(ReferenceVersion).filter(ReferenceVersion.ref_type == ref_type).first() is not None:
-            continue
-        version = ReferenceVersion(ref_type=ref_type, version_number=1, storage_uri=f"database://{ref_type.lower()}/v1", checksum_sha256=hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest(), record_count=1, original_file_name=f"{ref_type.lower()}-backend-v1", status="PUBLISHED", validation_errors_json=[], is_active=True)
-        db.add(version)
-        db.flush()
-        common = {"reference_version_id": version.id, **values, "match_key": "|".join(str(values.get(key) or "").upper().strip() for key in ("first_name", "last_name", "address_std", "zip5")), "is_active": True}
-        db.add(model(**common))
-    db.commit()
-
-
-def seed_synthetic_acxiom_data(db: Session) -> None:
-    """Store synthetic source CSVs once, without replacing user uploads.
-
-    The storage client writes encrypted bytes to local storage in development
-    and to S3 in deployment. Matching rows live in PostgreSQL (RDS in AWS).
-    """
-    source_dir = Path(__file__).resolve().parents[2] / "seed_data"
-    sources = {
-        "DECEASED": (DeceasedRecord, source_dir / "acxiom_synthetic_deceased.csv", "date_of_death"),
-        "DO_NOT_MAIL": (DoNotMailRecord, source_dir / "acxiom_synthetic_do_not_mail.csv", "requested_date"),
-    }
-    for ref_type, (model, path, date_field) in sources.items():
-        if db.query(ReferenceVersion.id).filter(ReferenceVersion.ref_type == ref_type, ReferenceVersion.original_file_name == path.name).first():
-            continue
-        latest = db.query(ReferenceVersion).filter(ReferenceVersion.ref_type == ref_type).order_by(ReferenceVersion.version_number.desc()).first()
-        legacy_uri = f"database://{ref_type.lower()}/v1"
-        replace_legacy = bool(latest and latest.version_number == 1 and latest.storage_uri == legacy_uri and latest.original_file_name == f"{ref_type.lower()}-backend-v1")
-        publish_now = latest is None or replace_legacy
-
-        data = path.read_bytes()
-        rows = list(csv.DictReader(io.StringIO(data.decode("utf-8"))))
-        required = {"first_name", "last_name", "address_std", "zip5", date_field}
-        if not rows or any(not required.issubset(row) or any(not str(row.get(field) or "").strip() for field in required) for row in rows):
-            raise ValueError(f"Synthetic {ref_type} source has missing required fields")
-
-        version_number = (latest.version_number + 1) if latest else 1
-        uri = storage_client.put_bytes(f"reference/{ref_type.lower()}/v{version_number}_{path.name}", data)
-        version = ReferenceVersion(
-            ref_type=ref_type,
-            version_number=version_number,
-            storage_uri=uri,
-            checksum_sha256=hashlib.sha256(data).hexdigest(),
-            record_count=len(rows),
-            original_file_name=path.name,
-            status="PUBLISHED" if publish_now else "VALIDATED",
-            validation_errors_json=[],
-            is_active=publish_now,
-        )
-        db.add(version)
-        db.flush()
-        for row in rows:
-            match_key = "|".join(" ".join(str(row[field]).upper().split()) for field in ("first_name", "last_name", "address_std", "zip5"))
-            db.add(model(
-                reference_version_id=version.id,
-                first_name=row["first_name"],
-                last_name=row["last_name"],
-                address_std=row["address_std"],
-                zip5=row["zip5"],
-                match_key=match_key,
-                is_active=publish_now,
-                **{date_field: row[date_field]},
-            ))
-        if replace_legacy:
-            latest.status = "RETIRED"
-            latest.is_active = False
-            db.query(model).filter(model.reference_version_id == latest.id).update({"is_active": False}, synchronize_session=False)
-        log_audit(db, user_id=None, action="SYNTHETIC_REFERENCE_PUBLISHED" if publish_now else "SYNTHETIC_REFERENCE_STAGED", entity_type="REFERENCE_VERSION", entity_id=version.id, new_value={"ref_type": ref_type, "version": version_number, "record_count": len(rows)})
-    db.commit()
-
-
-def _publish_expanded_cass_reference(db: Session) -> None:
-    """Publish expanded simulated CASS coverage without mutating old versions."""
-    if db.query(ReferenceVersion).filter(ReferenceVersion.ref_type == "CASS", ReferenceVersion.version_number >= 2).first():
-        return
-    current = db.query(ReferenceVersion).filter(ReferenceVersion.ref_type == "CASS").order_by(ReferenceVersion.version_number.desc()).first()
-    if current is None:
-        return
-    current_frame = pl.read_csv(io.BytesIO(storage_client.get_bytes(current.storage_uri)), infer_schema_length=100).with_columns(
-        [pl.col(column).cast(pl.Utf8) for column in ["address_std", "city_std", "state", "zip5", "zip4", "dpv_status"]]
-    )
-    additions = pl.DataFrame([
-        {"address_std": "8861 S DANIEL AVE", "city_std": "NEW JACOBPORT", "state": "OH", "zip5": "79828", "zip4": "1001", "dpv_status": "CONFIRMED"},
-        {"address_std": "9085 S KIMBERLY LN", "city_std": "NORTH ANGELA", "state": "MN", "zip5": "73373", "zip4": "1002", "dpv_status": "DELIVERABLE"},
-        {"address_std": "8164 N BAKER ST", "city_std": "CHRISTINEFORT", "state": "IN", "zip5": "20459", "zip4": "1003", "dpv_status": "DELIVERABLE"},
-        {"address_std": "6215 W RAY AVE", "city_std": "ELIZABETHTOWN", "state": "CO", "zip5": "83580", "zip4": "1004", "dpv_status": "DELIVERABLE"},
-        {"address_std": "5032 N STEWART ST", "city_std": "PORT DAVID", "state": "GA", "zip5": "44688", "zip4": "1005", "dpv_status": "DELIVERABLE"},
-        {"address_std": "7544 N MARK DR", "city_std": "OWENSLAND", "state": "IN", "zip5": "91352", "zip4": "1006", "dpv_status": "DELIVERABLE"},
-        {"address_std": "7249 S HOFFMAN LN", "city_std": "ANDRADESTAD", "state": "FL", "zip5": "47763", "zip4": "1007", "dpv_status": "DELIVERABLE"},
-        {"address_std": "245 OAK AVE", "city_std": "COLUMBUS", "state": "OH", "zip5": "43215", "zip4": "1008", "dpv_status": "DELIVERABLE"},
-        {"address_std": "910 CEDAR BLVD", "city_std": "DETROIT", "state": "MI", "zip5": "48201", "zip4": "1009", "dpv_status": "DELIVERABLE"},
-        {"address_std": "33 BIRCH LN", "city_std": "MILWAUKEE", "state": "WI", "zip5": "53202", "zip4": "1010", "dpv_status": "DELIVERABLE"},
-    ])
-    expanded = pl.concat([current_frame, additions], how="diagonal").unique(subset=["address_std", "city_std", "state", "zip5"])
-    data = expanded.write_csv().encode("utf-8")
-    uri = storage_client.put_bytes("reference/cass/v2_cass-expanded.csv", data)
-    for item in db.query(ReferenceVersion).filter(ReferenceVersion.ref_type == "CASS", ReferenceVersion.status == "PUBLISHED").all():
-        item.status = "RETIRED"
-        item.is_active = False
-    db.add(ReferenceVersion(ref_type="CASS", version_number=2, storage_uri=uri, checksum_sha256=hashlib.sha256(data).hexdigest(), record_count=expanded.height, original_file_name="v2_cass-expanded.csv", status="PUBLISHED", validation_errors_json=[], is_active=True))
-    db.flush()
-
-
 def ensure_configuration_schema() -> None:
     """Apply additive configuration columns for existing local databases.
 
@@ -234,6 +134,8 @@ def ensure_configuration_schema() -> None:
         "ruleset_versions": {
             "status": "VARCHAR(32) DEFAULT 'DRAFT'",
             "published_at": "TIMESTAMP WITH TIME ZONE",
+            "partner_id": "INTEGER REFERENCES partners(id)",
+            "section_key": "VARCHAR(32) NOT NULL DEFAULT 'ALL'",
         },
         "reference_versions": {
             "product_code": "VARCHAR(64)",
@@ -273,6 +175,8 @@ def ensure_configuration_schema() -> None:
         "campaigns": {
             "run_schedule_cron": "VARCHAR(64)",
             "target_states_json": "JSON DEFAULT '[]'::json",
+            "campaign_code": "VARCHAR(64)",
+            "offer_code": "VARCHAR(64)",
         },
     }
     with engine.begin() as connection:
@@ -282,6 +186,14 @@ def ensure_configuration_schema() -> None:
             for column, definition in columns.items():
                 if column not in existing:
                     connection.execute(text(f'ALTER TABLE "{table}" ADD COLUMN "{column}" {definition}'))
+        campaigns_without_codes = connection.execute(text(
+            "SELECT id, name FROM campaigns WHERE campaign_code IS NULL OR offer_code IS NULL"
+        )).mappings().all()
+        for campaign in campaigns_without_codes:
+            campaign_code, offer_code = campaign_codes(campaign["name"], campaign["id"])
+            connection.execute(text(
+                "UPDATE campaigns SET campaign_code = :campaign_code, offer_code = :offer_code WHERE id = :id"
+            ), {"campaign_code": campaign_code, "offer_code": offer_code, "id": campaign["id"]})
         # Rows created by the original seed predates lifecycle columns. Their
         # existing active flag identifies them as the published baseline.
         connection.execute(text("UPDATE ruleset_versions SET status = 'PUBLISHED' WHERE is_active = TRUE AND status = 'DRAFT'"))
@@ -331,7 +243,7 @@ def ensure_pii_schema() -> None:
 
 
 def seed_initial_data(db: Session) -> None:
-    """Create baseline records by natural key without overwriting user data."""
+    """Create isolated test fixtures by natural key without overwriting user data."""
     logger.info("ensuring_initial_database")
 
     # 1. Seed 5 Synthetic Partners + Layouts + Default Campaigns
@@ -453,7 +365,7 @@ def seed_initial_data(db: Session) -> None:
     user_defs = [
         ("admin@marketflow.local", "System Admin", "ADMIN", None),
         ("ops@marketflow.local", "Data Ops Lead", "DATA_OPS", None),
-        ("analyst@marketflow.local", "Priya Analyst", "ANALYST", partners[0].id),
+        ("analyst@marketflow.local", "Campaign Analyst", "ANALYST", partners[0].id),
         ("viewer@marketflow.local", "Audit ReadOnly", "READ_ONLY", partners[0].id),
     ]
     users: list[User] = []

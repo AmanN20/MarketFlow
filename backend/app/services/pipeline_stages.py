@@ -2,16 +2,19 @@
 
 PIPELINE_STAGES = {
     "Intake": ("INTAKE",),
+    "File standardisation": ("FILE_STANDARDISATION",),
     "Validation": ("VALIDATION",),
-    "Standardisation and hygiene": ("HYGIENE", "CASS"),
-    "Change of address": ("NCOA", "POST_AUDIT"),
-    "Deduplication": ("MATCH_KEY", "MEDIA_LINK", "UNIVERSE", "DEDUPLICATION"),
+    "Address hygiene": ("HYGIENE", "CASS"),
+    "Post-hygiene audit": ("NCOA", "POST_AUDIT"),
+    "Media link": ("MEDIA_LINK",),
+    "Universe assembly": ("UNIVERSE",),
+    "Deduplication": ("MATCH_KEY", "DEDUPLICATION"),
     "Suppression": ("MEMBER_MATCH", "STATE_FILTER", "SUPPRESSION"),
     "Error-rate tolerance checks": ("TOLERANCE",),
     "Selection and scoring": ("SEED_BUILD", "SELECTION", "SPOKEN_KEY"),
     "Output and reporting": ("OUTPUT",),
 }
-DEFAULT_STEPS = ("INTAKE", "VALIDATION", "HYGIENE", "CASS", "NCOA", "MATCH_KEY",
+DEFAULT_STEPS = ("INTAKE", "FILE_STANDARDISATION", "VALIDATION", "HYGIENE", "CASS", "NCOA", "MATCH_KEY",
                  "DEDUPLICATION", "SUPPRESSION", "TOLERANCE", "SELECTION", "OUTPUT")
 ACTIONS = {"classify", "exclude_members", "exclude_product_owners"}
 
@@ -23,7 +26,7 @@ def ordered_steps(steps):
 
 def validate_plan(steps, member_action):
     if list(steps) != ordered_steps(steps):
-        raise ValueError("Include all nine pipeline stages in order and use each operation once.")
+        raise ValueError("Include all required pipeline stages in order and use each operation once.")
     if "UNIVERSE" in steps and "MEMBER_MATCH" not in steps:
         raise ValueError("Add Member Match after Universe Assembly.")
     if member_action not in ACTIONS:

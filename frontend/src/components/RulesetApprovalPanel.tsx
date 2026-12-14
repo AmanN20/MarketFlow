@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 
 interface RequestItem { id: number; status: string; maker_id: number; payload: { ruleset_version_id?: number; version?: number }; comment: string | null; }
-interface Ruleset { id: number; version_number: number; effective_from: string | null; effective_to: string | null; validation_rules: object; hygiene_rules: object; match_key_config: object; scoring_config: object; }
+interface Ruleset { id: number; version_number: number; display_name: string; section_key?: "ALL" | "VALIDATION" | "HYGIENE" | "MATCHING" | "SCORING" | "TOLERANCE"; tolerance_rules?: { partner_id?: number | null; step_name: string; metric_name: string; warn_threshold_pct: number; stop_threshold_pct: number }[]; effective_from: string | null; effective_to: string | null; validation_rules: object; hygiene_rules: object; match_key_config: object; scoring_config: object; }
 
 export default function RulesetApprovalPanel() {
   const [requests, setRequests] = useState<RequestItem[]>([]);
@@ -50,11 +50,12 @@ export default function RulesetApprovalPanel() {
         const ruleset = rulesets.find((item) => item.id === request.payload.ruleset_version_id);
         return <tr key={request.id} style={{ borderTop: "1px solid #E2E8F0" }}>
           <td style={cell}>#{request.id}<small style={small}>{request.status}</small></td>
-          <td style={cell}>Version {request.payload.version ?? ruleset?.version_number ?? "—"}
+          <td style={cell}>{ruleset?.display_name ?? `Version ${request.payload.version ?? "—"}`}{ruleset?.section_key && <small style={small}>{ruleset.section_key === "ALL" ? "Combined legacy rules" : ruleset.section_key.toLowerCase()}</small>}
             {ruleset && <details style={{ marginTop: 6, minWidth: 250 }}><summary style={{ cursor: "pointer" }}>Review configuration</summary>
               <small style={small}>Effective from: {ruleset.effective_from ? new Date(ruleset.effective_from).toLocaleString() : "Immediately"}</small>
               <small style={small}>Effective to: {ruleset.effective_to ? new Date(ruleset.effective_to).toLocaleString() : "No end date"}</small>
-              {([ ["Validation", ruleset.validation_rules], ["Hygiene", ruleset.hygiene_rules], ["Matching", ruleset.match_key_config], ["Scoring", ruleset.scoring_config] ] as const).map(([name, value]) => <div key={name} style={{ marginTop: 7 }}><strong>{name}</strong><pre style={json}>{JSON.stringify(value, null, 2)}</pre></div>)}
+              {([ ["VALIDATION", "Validation", ruleset.validation_rules], ["HYGIENE", "Hygiene", ruleset.hygiene_rules], ["MATCHING", "Matching", ruleset.match_key_config], ["SCORING", "Scoring", ruleset.scoring_config] ] as const).filter(([key]) => !ruleset.section_key || ruleset.section_key === "ALL" || ruleset.section_key === key).map(([, name, value]) => <div key={name} style={{ marginTop: 7 }}><strong>{name}</strong><pre style={json}>{JSON.stringify(value, null, 2)}</pre></div>)}
+              {(ruleset.section_key === "TOLERANCE" || ruleset.section_key === "ALL") && <div style={{ marginTop: 7 }}><strong>Threshold rules</strong><pre style={json}>{JSON.stringify(ruleset.tolerance_rules || [], null, 2)}</pre></div>}
             </details>}
           </td>
           <td style={cell}>User #{request.maker_id}</td>

@@ -30,7 +30,7 @@ class Plan(BaseModel):
 def state(db, partner_id):
     current = latest(db, partner_id)
     published = latest(db, partner_id, "PUBLISHED")
-    rules = published_ruleset_for(db)
+    rules = published_ruleset_for(db, partner_id=partner_id)
     refs = db.query(ReferenceVersion).filter_by(is_active=True, status="PUBLISHED").order_by(ReferenceVersion.id).all()
     partner = db.get(Partner, partner_id)
     campaigns = db.query(Campaign).filter_by(partner_id=partner_id).order_by(Campaign.id).all()
@@ -52,7 +52,7 @@ def state(db, partner_id):
                 "landing": partner.landing_prefix, "delivery_schedule": partner.delivery_schedule_cron,
                 "layouts": [{"id": x.id, "display_name": x.display_name, "version": x.version, "format": x.file_format, "mapping": x.column_map_json, "intake": policy_for(db,x), "active": x.is_active}
                             for x in db.query(PartnerLayout).filter_by(partner_id=partner_id).order_by(PartnerLayout.version.desc())],
-                "campaigns": [{"id": c.id, "name": c.name, "product": c.product_code, "states": c.target_states_json,
+                "campaigns": [{"id": c.id, "name": c.name, "campaign_code": c.campaign_code, "offer_code": c.offer_code, "product": c.product_code, "states": c.target_states_json,
                                "cap": c.max_mail_quantity, "control_pct": c.control_group_pct, "drop_date": c.drop_date,
                                "schedule": c.run_schedule_cron} for c in campaigns],
                 "tolerances": [{"step": t.step_name, "metric": t.metric_name, "warn": t.warn_threshold_pct,
@@ -63,9 +63,9 @@ def state(db, partner_id):
                 "exclusions": [{"product": x.product_code, "states": x.excluded_states_json, "days": x.contact_frequency_days}
                                for x in db.query(SuppressionRule).filter_by(ruleset_version_id=rules.id).filter(
                                    SuppressionRule.product_code.in_(products))] if rules else [],
-                "rulesets": [{"id": r.id, "version": r.version_number, "VALIDATION": r.validation_rules_json, "POST_AUDIT": r.validation_rules_json,
+                "rulesets": [{"id": r.id, "version": r.version_number, "partner_id": r.partner_id, "section_key": r.section_key or "ALL", "display_name": f"{r.partner.name} v{r.version_number}" if r.partner else f"Global v{r.version_number}", "tolerance_rules": [{"partner_id": t.partner_id, "step_name": t.step_name, "metric_name": t.metric_name, "warn_threshold_pct": t.warn_threshold_pct, "stop_threshold_pct": t.stop_threshold_pct} for t in db.query(ToleranceRule).filter_by(ruleset_version_id=r.id).all()], "VALIDATION": r.validation_rules_json, "POST_AUDIT": r.validation_rules_json,
                              "HYGIENE": r.hygiene_rules_json, "MATCH_KEY": r.match_key_config_json,
-                             "DEDUPLICATION": r.match_key_config_json, "SELECTION": r.scoring_config_json} for r in db.query(RulesetVersion).filter_by(status="PUBLISHED").order_by(RulesetVersion.version_number.desc())],
+                             "DEDUPLICATION": r.match_key_config_json, "SELECTION": r.scoring_config_json} for r in db.query(RulesetVersion).filter(RulesetVersion.status == "PUBLISHED", (RulesetVersion.partner_id == partner_id) | RulesetVersion.partner_id.is_(None)).order_by(RulesetVersion.version_number.desc())],
                 "ruleset": rules.version_number if rules else None,
                 "references": [{"id": r.id, "type": r.ref_type, "product": r.product_code, "rows": r.record_count, "file": r.original_file_name, "name": r.dataset_name,
                                 "version": r.version_number} for r in refs],
@@ -93,10 +93,11 @@ def pipeline_history(partner_id: int, user: User = Depends(require_roles("ADMIN"
 
 
 def validate_stage(db, partner_id, step, settings, *, draft=False):
-    files = {"UNIVERSE": (MemberPopulation, "population_id"), "MEDIA_LINK": (MediaLinkTable, "media_id"),
-             "SEED_BUILD": (SeedAddressFile, "seed_id")}
+    files = {"UNIVERSE": (MemberPopulation, "population_id"), "SEED_BUILD": (SeedAddressFile, "seed_id")}
     if step in files:
         if draft and not settings:
+            return
+        if draft and step == "UNIVERSE" and settings.get("population_id") is None:
             return
         model, field = files[step]
         source_id = settings.get(field)
@@ -105,6 +106,11 @@ def validate_stage(db, partner_id, step, settings, *, draft=False):
         if not source:
             raise ValueError("Select a published file for this partner.")
         expected = {field}
+        if step == "UNIVERSE":
+            if "max_member_records" in settings:
+                expected.add("max_member_records")
+                if type(settings["max_member_records"]) is not int or settings["max_member_records"] < 0:
+                    raise ValueError("Maximum existing-customer records must be a non-negative whole number.")
         if step == "SEED_BUILD":
             expected.update(("quantity", "interval", "cap_mode"))
             if type(settings.get("quantity")) is not int or not 1 <= settings["quantity"] <= source.record_count:
@@ -113,11 +119,37 @@ def validate_stage(db, partner_id, step, settings, *, draft=False):
                 raise ValueError("Choose positive spacing and a valid quantity rule.")
         if set(settings) != expected:
             raise ValueError("Unexpected file configuration.")
+    elif step == "MEDIA_LINK":
+        if not settings:
+            if draft:
+                return
+            raise ValueError("Choose one campaign for the Media link stage.")
+        if set(settings) - {"media_id", "campaign_id", "campaign_ids"}:
+            raise ValueError("Unexpected Media link setting.")
+        campaign_id = settings.get("campaign_id")
+        legacy_ids = settings.get("campaign_ids")
+        if legacy_ids is not None:
+            if (not isinstance(legacy_ids, list) or len(legacy_ids) != 1 or
+                    any(type(value) is not int or value <= 0 for value in legacy_ids)):
+                raise ValueError("Select exactly one campaign for this pipeline.")
+            if campaign_id is not None:
+                raise ValueError("Select one campaign using the campaign selector.")
+            campaign_id = legacy_ids[0]
+        if type(campaign_id) is not int or campaign_id <= 0:
+            raise ValueError("Choose one campaign for the Media link stage.")
+        if not db.query(Campaign.id).filter_by(id=campaign_id, partner_id=partner_id).first():
+            raise ValueError("Select a campaign that belongs to this partner.")
+        media_id = settings.get("media_id")
+        if media_id is not None and (type(media_id) is not int or not db.query(MediaLinkTable.id).filter_by(
+            id=media_id, partner_id=partner_id, status="PUBLISHED").first()):
+            raise ValueError("Select a published media table for this partner.")
     elif step == "INTAKE" and settings:
         lid = settings.get("layout_id")
         if set(settings) != {"layout_id"} or type(lid) is not int or not db.query(PartnerLayout.id).filter_by(
             id=lid, partner_id=partner_id).first():
             raise ValueError("Select an approved layout for this partner.")
+    elif step == "FILE_STANDARDISATION" and settings:
+        raise ValueError("File standardisation automatically uses the layout pinned to the run at intake.")
     else:
         validate_settings(db, step, settings)
 

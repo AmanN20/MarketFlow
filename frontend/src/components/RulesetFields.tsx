@@ -1,6 +1,7 @@
 import { useState } from "react";
 
 type Rules = Record<string, unknown>;
+export type RuleSectionKey = "VALIDATION" | "HYGIENE" | "MATCHING" | "SCORING" | "TOLERANCE";
 type SectionKey = "validation" | "hygiene" | "matchKey" | "scoring";
 type FormRules = Record<SectionKey, Rules>;
 
@@ -16,7 +17,7 @@ function list(value: unknown): string[] { return Array.isArray(value) ? value.ma
 function map(value: unknown): Record<string, unknown> { return value && typeof value === "object" && !Array.isArray(value) ? value as Rules : {}; }
 function numberValue(value: unknown): string { return value === null || value === undefined ? "" : String(value); }
 
-export default function RulesetFields({ form, onChange }: { form: FormRules; onChange: (change: Partial<FormRules>) => void }) {
+export default function RulesetFields({ form, onChange, sectionKey = "VALIDATION" }: { form: FormRules; onChange: (change: Partial<FormRules>) => void; sectionKey?: RuleSectionKey }) {
   const set = (section: SectionKey, key: string, value: unknown) => onChange({ [section]: { ...form[section], [key]: value } });
   const remove = (section: SectionKey, key: string) => { const next = { ...form[section] }; delete next[key]; onChange({ [section]: next }); };
   const numeric = (section: SectionKey, key: string, value: string) => value === "" ? remove(section, key) : set(section, key, Number(value));
@@ -26,6 +27,7 @@ export default function RulesetFields({ form, onChange }: { form: FormRules; onC
   const setBand = (index: number, key: string, value: string) => set("scoring", "age_bands", bands.map((band, i) => i === index ? { ...band, [key]: key === "name" ? value : Number(value) } : band));
 
   return <>
+    {sectionKey === "VALIDATION" && <>
     <section style={card}><h4 style={{ margin: "0 0 12px" }}>Validation</h4>
       <TagList title="Required fields" values={list(form.validation.required_fields)} suggestions={fieldChoices} onChange={(value) => set("validation", "required_fields", value)} />
       <div style={{ ...grid, marginTop: 12 }}><NumberInput title="Minimum age" value={form.validation.min_age} onChange={(value) => numeric("validation", "min_age", value)} /><NumberInput title="Maximum age" value={form.validation.max_age} onChange={(value) => numeric("validation", "max_age", value)} /></div>
@@ -43,27 +45,28 @@ export default function RulesetFields({ form, onChange }: { form: FormRules; onC
         <button type="button" style={button} onClick={()=>set("validation","phase_rules",phaseRules.filter((_,j)=>j!==i))}>Remove rule</button></fieldset>)}
       <button type="button" style={button} onClick={()=>set("validation","phase_rules",[...phaseRules,{phase:"before",field:"address_1",condition:"blank",action:"alert",threshold:1}])}>Add rule</button>
     </section>
-    <section style={card}><h4 style={{ margin: "0 0 5px" }}>Hygiene</h4>
+    </>}
+    {sectionKey === "HYGIENE" && <section style={card}><h4 style={{ margin: "0 0 5px" }}>Hygiene</h4>
       <p style={hint}>Automatic cleanup applies to every run: name and city casing, extra spaces, full state names, common street and direction abbreviations, and apartment or suite details.</p>
       <p style={hint}>Postal address verification and ZIP+4 assignment happen in the CASS stage.</p>
       <HygieneMappings rules={form.hygiene} onChange={(key,value)=>set("hygiene",key,value)} />
       <TagList title="Additional combined address columns" values={list(form.hygiene.combined_address_fields)} onChange={value=>set("hygiene","combined_address_fields",value)}/>
-    </section>
+    </section>}
 
-    <section style={card}><h4 style={{ margin: "0 0 12px" }}>Matching and deduplication</h4>
+    {sectionKey === "MATCHING" && <section style={card}><h4 style={{ margin: "0 0 12px" }}>Matching and deduplication</h4>
       <TagList title="Fields in match key" values={list(form.matchKey.fields)} suggestions={fieldChoices} onChange={(value) => set("matchKey", "fields", value)} />
       <div style={{ ...grid, marginTop: 12 }}><label style={label}>Field separator<input value={String(form.matchKey.separator ?? "|")} onChange={(e) => set("matchKey", "separator", e.target.value)} style={input} /></label></div>
       <p style={hint}>When duplicates match, the most recent and complete record survives.</p>
-    </section>
+    </section>}
 
-    <section style={card}><h4 style={{ margin: "0 0 12px" }}>Selection scoring</h4>
+    {sectionKey === "SCORING" && <section style={card}><h4 style={{ margin: "0 0 12px" }}>Selection scoring</h4>
       <p style={hint}>Every record starts at 0 points. The boosts below determine its ranking.</p>
       <div style={grid}><NumberInput title="Preferred state boost" value={form.scoring.state_boost} onChange={(value) => numeric("scoring", "state_boost", value)} /></div>
       <StateCheckboxes title="Preferred state codes" description="Records in these states receive the preferred state boost." values={list(form.scoring.preferred_states)} onChange={(value) => set("scoring", "preferred_states", value)} />
       <Mapping title="Partner score boosts (partner ID → points)" values={map(form.scoring.partner_boosts)} numeric onChange={(value) => set("scoring", "partner_boosts", value)} />
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 16 }}><strong style={{ fontSize: 12 }}>Age bands</strong><button type="button" style={button} onClick={() => set("scoring", "age_bands", [...bands, { name: "", min_age: 18, max_age: 35, score: 0 }])}>Add age band</button></div>
       {bands.map((band, index) => <div key={index} style={{ ...grid, marginTop: 8, alignItems: "end" }}><label style={label}>Name<input value={String(band.name ?? "")} onChange={(e) => setBand(index, "name", e.target.value)} style={input} /></label>{([ ["min_age", "From age"], ["max_age", "To age"], ["score", "Score boost"] ] as const).map(([key, title]) => <NumberInput key={key} title={title} value={band[key]} onChange={(value) => setBand(index, key, value)} />)}<button type="button" style={button} onClick={() => set("scoring", "age_bands", bands.filter((_, i) => i !== index))}>Remove</button></div>)}
-    </section>
+    </section>}
   </>;
 }
 

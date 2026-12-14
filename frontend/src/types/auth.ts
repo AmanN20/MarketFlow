@@ -22,7 +22,6 @@ export interface RolePortalConfig {
   subtitle: string;
   accentColor: string;
   badgeBg: string;
-  demoEmail: string;
   permissions: string[];
 }
 
@@ -34,7 +33,6 @@ export const ROLE_PORTALS: RolePortalConfig[] = [
     subtitle: "User governance, partner onboarding, rule configuration & Maker-Checker approvals",
     accentColor: "#DC9B9B",
     badgeBg: "#F6F4E8",
-    demoEmail: "admin@marketflow.local",
     permissions: [
       "Manage user accounts, RBAC roles, and partner access scopes",
       "Onboard partners, configure layouts, and manage reference datasets",
@@ -49,7 +47,6 @@ export const ROLE_PORTALS: RolePortalConfig[] = [
     subtitle: "File intake, layout mapping, pipeline execution & tolerance breach investigation",
     accentColor: "#C0E1D2",
     badgeBg: "#E5EEE4",
-    demoEmail: "ops@marketflow.local",
     permissions: [
       "Upload partner CSV/Excel files and apply existing partner layouts",
       "Submit new layout configurations and suppression lists for Admin approval",
@@ -65,7 +62,6 @@ export const ROLE_PORTALS: RolePortalConfig[] = [
     subtitle: "Quality reporting, error-rate trend monitoring & DBM selection configuration",
     accentColor: "#C0E1D2",
     badgeBg: "#E5EEE4",
-    demoEmail: "analyst@marketflow.local",
     permissions: [
       "View run waterfall reports and partner data-quality dashboards",
       "Monitor error-rate trends, deduplication, and suppression statistics",
@@ -80,7 +76,6 @@ export const ROLE_PORTALS: RolePortalConfig[] = [
     subtitle: "Restricted view-only access to dashboards, run status & masked audit records",
     accentColor: "#E5EEE4",
     badgeBg: "#F6F4E8",
-    demoEmail: "viewer@marketflow.local",
     permissions: [
       "View authorized operational dashboards and pipeline run statuses",
       "Inspect waterfall counts and aggregate suppression statistics",
@@ -95,7 +90,6 @@ export const ROLE_PORTALS: RolePortalConfig[] = [
     subtitle: "Create and maintain marketing offers used by partner file runs",
     accentColor: "#C0E1D2",
     badgeBg: "#E5EEE4",
-    demoEmail: "campaign@marketflow.local",
     permissions: [
       "Create and update campaign offers",
       "Configure product, quantity, control-group, and drop-date settings",

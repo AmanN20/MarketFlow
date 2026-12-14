@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 from stat import S_ISREG
+from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
 import boto3
@@ -123,6 +124,25 @@ class StorageClient:
         if not root.exists():
             return []
         return [str(path.relative_to(self.local_root)).replace("\\", "/") for path in root.rglob("*") if path.is_file()]
+
+    def last_modified(self, uri_or_key: str) -> datetime | None:
+        """Return the source object's receive timestamp in UTC when available."""
+        if uri_or_key.startswith("sftp://"):
+            parsed = urlsplit(uri_or_key)
+            with self._sftp_client(parsed.hostname or "", parsed.port or settings.sftp_port) as sftp:
+                modified = sftp.stat(parsed.path).st_mtime
+            return datetime.fromtimestamp(modified, tz=timezone.utc)
+        if uri_or_key.startswith("s3://"):
+            _, _, rest = uri_or_key.partition("s3://")
+            bucket, _, key = rest.partition("/")
+            return self.s3.head_object(Bucket=bucket, Key=key)["LastModified"].astimezone(timezone.utc)
+        if self.backend == "s3":
+            key = uri_or_key.lstrip("/")
+            return self.s3.head_object(Bucket=self.bucket, Key=key)["LastModified"].astimezone(timezone.utc)
+        path = Path(uri_or_key)
+        if not path.is_absolute():
+            path = self.local_root / uri_or_key
+        return datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
 
     @staticmethod
     def _sftp_client(host: str, port: int) -> paramiko.SFTPClient:

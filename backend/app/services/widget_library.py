@@ -7,10 +7,11 @@ from app.services.state_codes import STATE_NAME_TO_CODE
 # the business-facing name and the configuration the handler will actually use.
 TEMPLATES = {
     "INTAKE": ("Widget 1 - File upload", "Intake"),
-    "VALIDATION": ("Client rules", "Rules & hygiene"),
-    "HYGIENE": ("Address standardisation", "Rules & hygiene"),
-    "CASS": ("Postal address check", "Rules & hygiene"),
-    "NCOA": ("Move update", "Rules & hygiene"),
+    "FILE_STANDARDISATION": ("Widget 2 - File standardisation", "Intake"),
+    "VALIDATION": ("Widget 3 - Client rules", "Rules & hygiene"),
+    "HYGIENE": ("Widget 4 - Address hygiene", "Address hygiene"),
+    "CASS": ("CASS verification and ZIP+4", "Address hygiene"),
+    "NCOA": ("NCOA move update", "Post-hygiene audit"),
     "POST_AUDIT": ("Post-hygiene audit", "Rules & hygiene"),
     "MATCH_KEY": ("Generate match key", "Matching"),
     "MEDIA_LINK": ("Media link", "Matching"),
@@ -44,15 +45,22 @@ def catalog(db, partner_id):
 
 
 def serialize_widget(w):
-    return {"id": w.id, "step": w.step, "name": TEMPLATES[w.step][0] if w.step == "INTAKE" and w.partner_id is None else w.name, "category": w.category,
+    renamed_default_steps = {"INTAKE", "FILE_STANDARDISATION", "VALIDATION", "HYGIENE", "CASS", "NCOA"}
+    return {"id": w.id, "step": w.step, "name": TEMPLATES[w.step][0] if w.step in renamed_default_steps and w.partner_id is None else w.name, "category": TEMPLATES[w.step][1] if w.step in {"HYGIENE", "CASS", "NCOA"} and w.partner_id is None else w.category,
             "version": w.version, "status": w.status, "settings": w.settings, "partner_id": w.partner_id}
 
 
 def validate_settings(db, step, settings):
     allowed = {"STATE_FILTER": {"states", "mode"}, "MEMBER_MATCH": {"action", "reference_id"},
                "CASS": {"reference_id"}, "NCOA": {"reference_id"}}
-    if step in {"HYGIENE", "VALIDATION", "POST_AUDIT", "MATCH_KEY", "DEDUPLICATION", "SELECTION"}:
+    if step == "MEDIA_LINK":
+        allowed[step] = {"media_id", "campaign_id", "campaign_ids"}
+    if step == "UNIVERSE":
+        allowed[step] = {"population_id", "max_member_records"}
+    if step in {"HYGIENE", "VALIDATION", "POST_AUDIT", "MATCH_KEY", "DEDUPLICATION", "SELECTION", "TOLERANCE"}:
         allowed[step] = {"ruleset_id"}
+    if step == "VALIDATION":
+        allowed[step] = {"ruleset_id", "threshold_ruleset_id"}
     if step == "SPOKEN_KEY":
         allowed[step] = {"prefix", "suffix"}
         for value in settings.values():
@@ -63,6 +71,19 @@ def validate_settings(db, step, settings):
         rule = db.get(RulesetVersion, rid) if type(rid) is int else None
         if not rule or rule.status != "PUBLISHED":
             raise ValueError("Select a published ruleset.")
+        required_section = {
+            "VALIDATION": "VALIDATION", "POST_AUDIT": "VALIDATION",
+            "HYGIENE": "HYGIENE", "MATCH_KEY": "MATCHING",
+            "DEDUPLICATION": "MATCHING", "SELECTION": "SCORING",
+            "TOLERANCE": "TOLERANCE",
+        }[step]
+        if (rule.section_key or "ALL") not in {"ALL", required_section}:
+            raise ValueError(f"Select a published {required_section.lower()} ruleset for this pipeline stage.")
+    if step == "VALIDATION" and "threshold_ruleset_id" in settings:
+        threshold_id = settings["threshold_ruleset_id"]
+        threshold = db.get(RulesetVersion, threshold_id) if type(threshold_id) is int else None
+        if not threshold or threshold.status != "PUBLISHED" or (threshold.section_key or "ALL") not in {"ALL", "TOLERANCE"}:
+            raise ValueError("Select a published threshold ruleset.")
     if step == "SUPPRESSION":
         allowed[step] = {"list_ids"}
         ids = settings.get("list_ids", [])

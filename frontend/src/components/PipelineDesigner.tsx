@@ -8,21 +8,22 @@ import PartnerFileUploadPanel from "./PartnerFileUploadPanel";
 import "./PipelineDesigner.css";
 
 const sources: Record<string, string> = {
-  MEDIA_LINK: "Assign the campaign media, mailing package and offer codes from a published table.",
-  POST_AUDIT: "Evaluate published after-cleaning rules on the surviving records.",
+  FILE_STANDARDISATION: "Uses the published file layout pinned at Intake to rename partner columns and emit a canonical FMG CSV before validation.",
+  MEDIA_LINK: "Uses the campaign selected for this pipeline and tags every record with its generated campaign code and offer code.",
+  POST_AUDIT: "After NCOA move updates, apply any after-cleaning rules from the active client rules automatically. CASS handles address deliverability checks and ZIP+4.",
   SEED_BUILD: "Choose how many test copies to mail and whether they count toward the campaign quantity. Only addresses passing the configured mailing checks qualify.",
   SPOKEN_KEY: "Create a unique tracking ID for each selected mailpiece.",
-  UNIVERSE: "Combines cleaned prospects and members from the selected file before member matching. Overlapping member rows contribute their product holdings to the surviving record.",
+  UNIVERSE: "Combines incoming prospects with the selected product-holdings file. Existing owners of the campaign product are excluded; owners of other products can be added up to the configured record limit. Prospect rows do not count toward that limit.",
   STATE_FILTER: "Keep or exclude records by state before final selection.",
   INTAKE: "Widget 1 checks the filename, size and file structure against the published partner layout before starting the run.",
-  VALIDATION: "Uses the published validation rules and tolerance thresholds.",
-  HYGIENE: "Parses US addresses and standardises street types and units automatically. Published rules can override the defaults.",
-  CASS: "Checks the postal reference for this run. Unverified addresses are held out of the mail file for review.",
-  NCOA: "Checks the pinned NCOA reference dataset for moves.",
+  VALIDATION: "Widget 3 validates incoming records using the selected partner-specific Client rules version.",
+  HYGIENE: "Widget 4 cleans and standardizes address text, street types, directions, units, and spacing before the postal lookup.",
+  CASS: "Checks each cleaned address against the CASS reference pinned for this run. A match can correct the address and adds ZIP+4; unverified or explicitly undeliverable addresses are kept out of the mailing file.",
+  NCOA: "Matches cleaned names and prior addresses against the pinned NCOA mover data. When a person is found, updates their address, city, state and ZIP+4 to the new deliverable address.",
   MATCH_KEY: "Builds each record’s key using the published match settings.",
   MEMBER_MATCH: "Matches approved policyholder lists by name, standardised address and ZIP. Only product-specific lists confirm ownership. Matches and known products are recorded in lineage.",
   DEDUPLICATION: "Uses match keys and the configured survivorship rules.",
-  TOLERANCE: "Checks recorded rejection and change rates against published thresholds before selection. A stop threshold sends the run for review.",
+  TOLERANCE: "Uses the partner-specific threshold rules version selected here to check recorded rejection and change rates. A stop threshold sends the run for review.",
   SUPPRESSION: "Applies mandatory global lists, campaign states, product exclusions and the approved lists selected here.",
   SELECTION: "Applies campaign quantity, control group and published scoring settings.",
   OUTPUT: "Writes the final mailing file and the rejects file with reasons.",
@@ -32,8 +33,13 @@ function orderedSteps(plan: Plan, steps: string[]) {
   const enabled = new Set([...plan.required_steps, ...steps]);
   return plan.stages.flatMap(stage => stage.operations.filter(step => enabled.has(step)));
 }
+function mediaCampaignSelection(settings: Settings | undefined): number[] | undefined {
+  if (typeof settings?.campaign_id === "number") return [settings.campaign_id];
+  if (settings?.campaign_ids !== undefined) return settings.campaign_ids.length === 1 ? settings.campaign_ids : [];
+  return undefined;
+}
 type Plan = {stages: Stage[]; required_steps: string[]; library: Widget[]; widgets: Record<string,number>; stage_settings:Record<string,Settings>; configuration:Configuration; id:number|null; published_id:number|null; status:string; steps:string[]; member_action:string};
-const icons:Record<string,typeof Filter> = {Intake:Upload, "Rules & hygiene":Settings2, Matching:Users, Suppression:Filter, "Selection & build":ListFilter, Output:Database};
+const icons:Record<string,typeof Filter> = {Intake:Upload, "Rules & hygiene":Settings2, "Address hygiene":Settings2, Matching:Users, Suppression:Filter, "Selection & build":ListFilter, Output:Database};
 type Partner = {id: number; name: string; layout?: {version: number} | null};
 
 export default function PipelineDesigner({partners, onRunCreated,onConfigure}: {onConfigure:(tab:string)=>void; partners: Partner[]; onRunCreated: (id: string) => void}) {
@@ -119,26 +125,42 @@ function Editor({partner, onRunCreated,onConfigure}: {onConfigure:(tab:string)=>
     const config=plan!.configuration;
     const settings=plan!.stage_settings[step]||{};
     if(step==="SEED_BUILD") return settings.seed_id?(settings.quantity||1)+" test copies":"Choose test addresses";
-    if(step==="MEDIA_LINK") return config.media_links.find(s=>s.id===settings.media_id)?.filename || "Choose a media table";
+    if(step==="MEDIA_LINK") return "Campaign codes from the run selection";
     if(step==="SPOKEN_KEY") return "Unique mailpiece ID";
-    if(step==="UNIVERSE") return config.member_populations.find(s=>s.id===settings.population_id)?.filename || "Choose a member file";
+    if(step==="UNIVERSE") {
+      const population=config.member_populations.find(s=>s.id===settings.population_id);
+      return population?`${population.rows.toLocaleString()} holdings · up to ${(settings.max_member_records??1000).toLocaleString()} additions`:"Choose member holdings";
+    }
     if(step==="INTAKE") return settings.layout_id?(config.layouts.find(l=>l.id===settings.layout_id)?.display_name||"Published layout"):config.layouts.length+" approved layouts";
     if(step==="SUPPRESSION") return (settings.list_ids?.length||0)+" selected + global lists";
     if(step==="MEMBER_MATCH" || step==="CASS" || step==="NCOA") return config.references.filter(r=>r.type===(step==="MEMBER_MATCH"?"POLICYHOLDERS":step) && (!settings.reference_id||settings.reference_id===r.id)).length+" datasets";
     if(step==="STATE_FILTER") return settings.mode ? settings.mode+" "+(settings.states||[]).join(", ") : "Campaign states";
     if(step==="OUTPUT") return "Mail and rejects CSV";
+    if(step==="VALIDATION") {
+      const validationLabel=settings.ruleset_id?config.rulesets.find(r=>r.id===settings.ruleset_id)?.display_name:undefined;
+      const thresholdLabel=settings.threshold_ruleset_id?config.rulesets.find(r=>r.id===settings.threshold_ruleset_id)?.display_name:undefined;
+      return [validationLabel||"Effective client rules",thresholdLabel?"Thresholds: "+thresholdLabel:""].filter(Boolean).join(" · ");
+    }
+    if(step==="HYGIENE") {
+      const hygieneLabel=settings.ruleset_id?config.rulesets.find(r=>r.id===settings.ruleset_id)?.display_name:"Default address cleanup";
+      const cassSettings=plan!.stage_settings.CASS||{};
+      const cassRef=config.references.find(r=>r.type==="CASS"&&r.id===cassSettings.reference_id);
+      const cassLabel=cassRef?`${cassRef.name||cassRef.file||"CASS"} v${cassRef.version}`:config.references.some(r=>r.type==="CASS")?"active CASS reference":"No published CASS reference";
+      return `${hygieneLabel} · CASS: ${cassLabel}`;
+    }
     const version=settings.ruleset_id?config.rulesets.find(r=>r.id===settings.ruleset_id)?.version:config.ruleset;
-    return version?"Ruleset v"+version:"No effective ruleset";
+    const selectedRule=settings.ruleset_id?config.rulesets.find(r=>r.id===settings.ruleset_id):undefined;
+    return selectedRule?.display_name || (version?"Ruleset v"+version:"No effective ruleset");
   }
   const nodes: Node[] = plan.stages.map((stage, index) => {
     const row = Math.floor(index / 3), col = index % 3, backwards = row % 2 === 1;
-    const primary = stage.operations.find(step => plan.required_steps.includes(step))!;
+    const primary = stage.operations.find(step => plan.required_steps.includes(step)) ?? stage.operations[0];
     const Icon = icons[bound(primary).category] || Layers;
     return {id:primary, position:{x:(backwards ? 2-col : col)*213, y:row*150},
       sourcePosition:col===2 ? Position.Bottom : backwards ? Position.Left : Position.Right,
       targetPosition:col===0 && row>0 ? Position.Top : backwards ? Position.Right : Position.Left,
       className:"pd-node"+(index===stageIndex?" pd-node-active":""),
-      data:{label:<div className="pd-stage-label"><Icon size={19}/><strong>{index+1}. {stage.name}</strong><small>{primary==="TOLERANCE" ? plan.configuration.tolerances.length+" thresholds" : stageSummary(primary)}</small></div>}
+      data:{label:<div className="pd-stage-label"><Icon size={19}/><strong>{index+1}. {stage.name}</strong><small>{stageSummary(primary)}</small></div>}
     };
   });
   const edges: Edge[] = nodes.slice(1).map((node,i)=>({id:"edge-"+i,source:nodes[i].id,target:node.id,type:"smoothstep",markerEnd:{type:MarkerType.ArrowClosed}}));
@@ -171,7 +193,7 @@ function Editor({partner, onRunCreated,onConfigure}: {onConfigure:(tab:string)=>
           const operationIncluded = plan.steps.includes(step);
           return <section className="pd-operation" key={step}>
             <h4>{operationIndex + 1}. {operation.name}</h4>
-            <WidgetInspector widget={operation} config={plan.configuration} description={sources[step]}
+            <WidgetInspector widget={operation} config={plan.configuration} description={sources[step]} partnerId={partner.id} intakeLayoutId={plan.stage_settings.INTAKE?.layout_id}
               settings={plan.stage_settings[step] || {}} onChange={settings => {
                 const steps = plan.steps.includes(step) ? [...plan.steps] : [...plan.steps, step];
                 const widgets = {...plan.widgets};
@@ -180,7 +202,7 @@ function Editor({partner, onRunCreated,onConfigure}: {onConfigure:(tab:string)=>
               }} />
             {!operationIncluded && <button onClick={() => update({steps:[...plan.steps,step]})}>Add operation to pipeline</button>}
           </section>;
-        }) : <WidgetInspector widget={widget} config={plan.configuration} description={sources[widget.step]}
+        }) : <WidgetInspector widget={widget} config={plan.configuration} description={sources[widget.step]} partnerId={partner.id} intakeLayoutId={plan.stage_settings.INTAKE?.layout_id}
           settings={(!included && widget.partner_id ? widget.settings : plan.stage_settings[widget.step]) || (widget.step==="MEMBER_MATCH"?{action:plan.member_action}:{})}
           onChange={settings=>{
             const steps=[...plan.steps, widget.step];
@@ -188,8 +210,8 @@ function Editor({partner, onRunCreated,onConfigure}: {onConfigure:(tab:string)=>
             update({steps,widgets,stage_settings:{...plan.stage_settings,[widget.step]:settings}});
           }}/>
         }
-        {widget.step === "INTAKE" && <div className="pd-upload"><PartnerFileUploadPanel fixedPartnerId={partner.id} layoutId={plan.stage_settings.INTAKE?.layout_id ?? plan.configuration.layouts.find(layout=>layout.active)?.id} canRun={!dirty && plan.status!=="DRAFT"} onConfigureLayout={()=>onConfigure("layout-management")} onRunCreated={onRunCreated} compact /></div>}
-        {widget.step!=="SPOKEN_KEY" && <button className="pd-source-link" disabled={busy} onClick={async()=>{
+        {widget.step === "INTAKE" && <div className="pd-upload"><PartnerFileUploadPanel fixedPartnerId={partner.id} allowedCampaignIds={mediaCampaignSelection(plan.stage_settings.MEDIA_LINK)} layoutId={plan.stage_settings.INTAKE?.layout_id ?? plan.configuration.layouts.find(layout=>layout.active)?.id} canRun={!dirty && plan.status!=="DRAFT"} onConfigureLayout={()=>onConfigure("layout-management")} onRunCreated={onRunCreated} compact /></div>}
+        {widget.step!=="SPOKEN_KEY"&&widget.step!=="MEDIA_LINK" && <button className="pd-source-link" disabled={busy} onClick={async()=>{
           if(dirty && !await save("draft")) return;
           const sourceTabs:Record<string,string>={SEED_BUILD:"seeds",MEDIA_LINK:"media-links",UNIVERSE:"members",INTAKE:"layout-management",SUPPRESSION:"suppression",CASS:"postal",NCOA:"postal",MEMBER_MATCH:"suppression",STATE_FILTER:"instructions",OUTPUT:"run-monitoring"};
           onConfigure(sourceTabs[widget.step]||"configuration");
@@ -221,7 +243,7 @@ function Editor({partner, onRunCreated,onConfigure}: {onConfigure:(tab:string)=>
     <details className="pd-run" open><summary>Partner configuration sources</summary>
       <div className="pd-source-grid">{[
         ["INTAKE","Published file layouts",plan.configuration.layouts.map(l=>l.display_name+" ? "+Object.keys(l.mapping).length+" mapped columns")],
-        ["VALIDATION","Rules & Reference Data",plan.configuration.rulesets.map(r=>"Ruleset v"+r.version+(r.version===plan.configuration.ruleset?" ? effective":""))],
+        ["VALIDATION","Rules & Reference Data",plan.configuration.rulesets.map(r=>(r.display_name||"Ruleset v"+r.version)+(r.section_key&&r.section_key!=="ALL"?" · "+r.section_key.toLowerCase():" · combined")+(r.version===plan.configuration.ruleset?" · effective":""))],
         ["SUPPRESSION","Suppression lists",plan.configuration.references.filter(r=>["DECEASED","DO_NOT_MAIL","POLICYHOLDERS","PRIOR_RESPONDERS"].includes(r.type)).map(r=>(r.name||r.file||r.type)+" ? "+r.rows+" rows")],
         ["SELECTION","Campaigns",plan.configuration.campaigns.map(c=>c.name+" ? "+c.product+" ? cap "+c.cap)],
         ["CASS","Postal reference data",plan.configuration.references.filter(r=>["CASS","NCOA"].includes(r.type)).map(r=>r.type+" ? v"+r.version+" ? "+r.rows+" rows")],

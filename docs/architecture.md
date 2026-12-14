@@ -1,7 +1,7 @@
 # MarketFlow Platform — Architecture Reference
 
 **Version:** 1.0  
-**Aligned With:** [build design.txt](build%20design.txt) & [agile-breakdown.md](agile-breakdown.md)
+**Aligned With:** [agile-breakdown.md](agile-breakdown.md)
 **Purpose:** Single source of truth for developers building the MarketFlow platform locally (Docker Compose) and deploying to AWS (ECS Fargate + S3/CloudFront + Terraform).
 
 ---
@@ -217,7 +217,6 @@ MarketFlow/
 ├── docs/
 │   ├── agile-breakdown.md
 │   ├── architecture.md
-│   ├── build design.txt
 │   └── runbook.md
 └── README.md
 ```

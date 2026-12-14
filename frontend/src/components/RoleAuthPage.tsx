@@ -78,13 +78,6 @@ export default function RoleAuthPage({ portal }: RoleAuthPageProps) {
     }
   }
 
-  function fillDemo() {
-    setMode("login");
-    setEmail(portal.demoEmail);
-    setPassword("MarketFlow!2026");
-    setError(null);
-  }
-
   return (
     <div style={{ minHeight: "100vh", background: "#F6F4E8", display: "flex", flexDirection: "column" }}>
       {/* Enterprise Top Bar */}
@@ -208,39 +201,6 @@ export default function RoleAuthPage({ portal }: RoleAuthPageProps) {
               </div>
             </div>
 
-            <div
-              style={{
-                marginTop: 28,
-                paddingTop: 16,
-                borderTop: "1px solid rgba(229, 238, 228, 0.14)",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 8,
-                fontSize: 12,
-                color: "#94A3B8",
-              }}
-            >
-              <span>
-                Test account: <code style={{ color: "#E5EEE4" }}>{portal.demoEmail}</code>
-              </span>
-              <button
-                type="button"
-                onClick={fillDemo}
-                style={{
-                  padding: "4px 10px",
-                  borderRadius: 4,
-                  border: "1px solid rgba(192, 225, 210, 0.45)",
-                  background: "transparent",
-                  color: "#C0E1D2",
-                  fontSize: 11,
-                  fontWeight: 600,
-                  cursor: "pointer",
-                }}
-              >
-                Auto-fill
-              </button>
-            </div>
           </section>
 
           {/* Right Panel: Clean Authentication Form */}
@@ -342,7 +302,7 @@ export default function RoleAuthPage({ portal }: RoleAuthPageProps) {
                   required
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  placeholder={portal.demoEmail}
+                  placeholder="name@organization.com"
                   style={inputStyle}
                 />
               </div>

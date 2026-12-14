@@ -93,7 +93,7 @@ class ApprovalDecision(BaseModel):
         return value
 
 
-from app.services.file_intake import check_file, check_width, policy_for, read_csv, resolve_layout
+from app.services.file_intake import check_file, check_width, policy_for, prospect_filename_error, read_csv, resolve_layout
 
 
 def _inspect_file(data: bytes, extension: str, policy=None) -> tuple[list[str], int]:
@@ -225,7 +225,7 @@ async def inspect_upload(file, name, extension, layout, policy):
     data = await file.read(policy["max_size_mb"] * 1024 * 1024 + 1) if policy else await file.read()
     try:
         if policy:
-            check_file(name, len(data), layout, policy)
+            check_file(name, len(data), layout, policy, validate_filename=False)
         structure = _inspect_file(data, extension, policy)
         if policy and not structure[1]:
             raise ValueError("The file has no data rows.")
@@ -241,6 +241,7 @@ async def inspect_partner_file_layout(
     file: UploadFile = File(...),
     partner_id: int | None = Form(default=None),
     layout_id: int | None = Form(default=None),
+    received_date: str | None = Form(default=None),
     user: User = Depends(require_roles("ADMIN", "DATA_OPS")),
     db: Session = Depends(get_db),
 ) -> dict:
@@ -248,6 +249,19 @@ async def inspect_partner_file_layout(
     if partner_id is not None:
         enforce_partner_scope(user, partner_id)
     original_name = file.filename or ""
+    if partner_id is not None:
+        if not received_date:
+            raise HTTPException(status_code=400, detail="received_date is required to validate the filename")
+        partner = db.query(Partner).filter(Partner.id == partner_id, Partner.is_active.is_(True)).first()
+        if not partner:
+            raise HTTPException(status_code=404, detail="Active partner not found")
+        try:
+            parsed_received_date = date.fromisoformat(received_date)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="received_date must use YYYY-MM-DD format") from exc
+        filename_error = prospect_filename_error(original_name, partner, parsed_received_date)
+        if filename_error:
+            raise HTTPException(status_code=400, detail=filename_error)
     extension = "." + original_name.rsplit(".", 1)[-1].lower() if "." in original_name else ""
     if extension not in SUPPORTED_EXTENSIONS:
         raise HTTPException(status_code=400, detail="Only CSV and XLSX files are supported")
@@ -260,7 +274,7 @@ async def inspect_partner_file_layout(
     mapping, unmapped = _suggest_layout(columns)
     matches = []
     if partner_id is not None:
-        matches = _matching_layouts(db, partner_id, extension, columns, published_ruleset_for(db), user, fixed)
+        matches = _matching_layouts(db, partner_id, extension, columns, published_ruleset_for(db, partner_id=partner_id), user, fixed)
         if policy and not matches:
             raise HTTPException(400, "File headers do not contain the mapped columns in the published layout.")
     active_matches = bool(active_layout and any(row.id == active_layout.id for row in matches))
@@ -337,6 +351,13 @@ async def upload_partner_file(
     partner = db.query(Partner).filter(Partner.id == partner_id, Partner.is_active.is_(True)).first()
     if not partner:
         raise HTTPException(status_code=404, detail="Active partner not found")
+    try:
+        parsed_received_date = date.fromisoformat(received_date)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="received_date must use YYYY-MM-DD format") from exc
+    filename_error = prospect_filename_error(file.filename or "", partner, parsed_received_date)
+    if filename_error:
+        raise HTTPException(status_code=400, detail=filename_error)
     campaign = db.query(Campaign).filter(Campaign.id == campaign_id, Campaign.partner_id == partner_id).first()
     if not campaign:
         raise HTTPException(status_code=400, detail="Campaign does not belong to the selected partner")
@@ -345,19 +366,26 @@ async def upload_partner_file(
     if selected_product not in partner_products:
         raise HTTPException(status_code=400, detail="Product does not belong to the selected partner")
 
-    try:
-        parsed_received_date = date.fromisoformat(received_date)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="received_date must use YYYY-MM-DD format") from exc
-
     original_name = file.filename or ""
     extension = "." + original_name.rsplit(".", 1)[-1].lower() if "." in original_name else ""
     if extension not in SUPPORTED_EXTENSIONS:
         raise HTTPException(status_code=400, detail="Only CSV and XLSX files are supported")
     pipeline, layout, policy, fixed = intake_context(db, partner_id)
+    media_settings = stage_settings(db, pipeline).get("MEDIA_LINK", {})
+    if pipeline and "MEDIA_LINK" in pipeline.steps:
+        selected_media_campaign_id = media_settings.get("campaign_id")
+        legacy_campaign_ids = media_settings.get("campaign_ids")
+        if selected_media_campaign_id is None and legacy_campaign_ids is not None:
+            if len(legacy_campaign_ids) != 1:
+                raise HTTPException(status_code=409, detail="Update the pipeline's Media link stage to select exactly one campaign.")
+            selected_media_campaign_id = legacy_campaign_ids[0]
+        if selected_media_campaign_id is None:
+            raise HTTPException(status_code=409, detail="Select one campaign in the pipeline's Media link stage before starting a run.")
+        if campaign.id != selected_media_campaign_id:
+            raise HTTPException(status_code=400, detail="Choose the campaign selected in this pipeline's Media link stage.")
     data, (columns, row_count) = await inspect_upload(file, original_name, extension, layout, policy)
 
-    ruleset = published_ruleset_for(db)
+    ruleset = published_ruleset_for(db, partner_id=partner_id)
     if not ruleset:
         raise HTTPException(status_code=409, detail="No published ruleset is effective at this time")
     matches = _matching_layouts(db, partner_id, extension, columns, ruleset, user, fixed) if columns and row_count else []

@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from datetime import date
 import calendar
+import csv
 import hashlib
 import io
 import json
@@ -44,7 +45,7 @@ from app.services.notifications import notify_run_event
 from app.services.storage import storage_client
 from app.services.suppression import build_match_key, suppress_run
 from app.services.pipelines import stage_settings
-from app.services.pipeline_stages import DEFAULT_STEPS
+from app.services.pipeline_stages import DEFAULT_STEPS, ordered_steps
 from app.services.tolerance import evaluate_run_tolerances
 from app.services.phase_rules import triggered_rules
 from app.services.validation import ValidationResult, persist_validation_result, validate_records
@@ -68,14 +69,14 @@ MAIL_OUTPUT_FIELDS = (
 REJECT_OUTPUT_FIELDS = MAIL_OUTPUT_FIELDS + ("rejected_step", "reason_code", "reason_codes")
 
 
-def _checkpoint(db, run: Run, step: str, *, counts: dict, started: float) -> None:
+def _checkpoint(db, run: Run, step: str, *, counts: dict, started: float, artifact_uri: str | None = None) -> None:
     payload = {
         "run_id": run.id,
         "step_name": step,
         "counts": counts,
         "completed_at": datetime.now(timezone.utc).isoformat(),
     }
-    uri = storage_client.put_bytes(
+    uri = artifact_uri or storage_client.put_bytes(
         f"runs/{run.id}/checkpoints/{step.lower()}.json", json.dumps(payload).encode()
     )
     metric = (
@@ -122,7 +123,7 @@ def _is_checkpointed(db, run_id: str, step: str) -> bool:
 from app.services.file_intake import policy_for, read_csv
 
 
-def _load_input(run: Run, layout: PartnerLayout, policy=None) -> list[dict]:
+def _load_raw_input(run: Run, layout: PartnerLayout, policy=None) -> list[dict]:
     data = storage_client.get_bytes(run.raw_file_uri)
     if run.raw_file_name.lower().endswith(".csv"):
         if policy:
@@ -144,6 +145,15 @@ def _load_input(run: Run, layout: PartnerLayout, policy=None) -> list[dict]:
         {standard: row.get(source_names.get(source.casefold(), source)) for source, standard in mapping.items()}
         for row in frame.to_dicts()
     ]
+
+
+def _load_input(run: Run, layout: PartnerLayout, policy=None, db=None) -> list[dict]:
+    metric = db.query(RunStepMetric).filter_by(run_id=run.id, step_name="FILE_STANDARDISATION").order_by(RunStepMetric.id.desc()).first() if db else None
+    if metric and metric.checkpoint_uri:
+        data = storage_client.get_bytes(metric.checkpoint_uri)
+        reader = csv.DictReader(io.StringIO(data.decode("utf-8-sig")))
+        return [{(key or "").strip().lower(): value for key, value in row.items()} for row in reader]
+    return _load_raw_input(run, layout, policy)
 
 
 def _passed_records(db, run_id: str) -> list[ProspectRecord]:
@@ -401,7 +411,13 @@ def _write_outputs(db, run: Run, *, spoken_keys=False, media_link=False, seed_co
                  .filter_by(run_id=run.id, step_name="MEDIA_LINK")}
         for row, record in zip(mail_rows, (r for r in records if r.status == "MAILED")):
             row.update(media[record.id])
-        mail_fields += ("media_code", "package_code", "offer_code")
+        for row, record in zip(reject_rows, (r for r in records if r.status != "MAILED")):
+            row.update(media[record.id])
+        media_fields = tuple(dict.fromkeys(key for values in media.values() for key in values))
+        mail_fields += media_fields
+        reject_fields = REJECT_OUTPUT_FIELDS + media_fields
+    else:
+        reject_fields = REJECT_OUTPUT_FIELDS
     if seed_config:
         seed_ids = {line.record_id for line in db.query(RecordLineage.record_id).filter_by(
             run_id=run.id, step_name="SEED_BUILD", status="PASSED")}
@@ -417,7 +433,7 @@ def _write_outputs(db, run: Run, *, spoken_keys=False, media_link=False, seed_co
             start += interval
         mail_rows.extend(customers[start:])
     mail = write_csv(mail_rows, mail_fields)
-    rejects = write_csv(reject_rows, REJECT_OUTPUT_FIELDS)
+    rejects = write_csv(reject_rows, reject_fields)
     run.mail_file_uri = storage_client.put_bytes(f"runs/{run.id}/mail.csv", mail.encode())
     run.rejects_file_uri = storage_client.put_bytes(f"runs/{run.id}/rejects.csv", rejects.encode())
     return {
@@ -456,7 +472,7 @@ def execute_pipeline(run_id: str) -> dict:
 
         def execute_intake():
             started = time.monotonic()
-            total = len(_load_input(run, layout, policy_for(db, layout)))
+            total = len(_load_raw_input(run, layout, policy_for(db, layout)))
             if population:
                 total += population.record_count
             if seed_file:
@@ -475,9 +491,42 @@ def execute_pipeline(run_id: str) -> dict:
             )
             db.commit()
 
+        def execute_file_standardisation():
+            started = time.monotonic()
+            rows = _load_raw_input(run, layout, policy_for(db, layout))
+            standard_fields = (
+                "first_name", "last_name", "address_1", "address_2", "city", "state", "zip", "dob", "last_mailed_date",
+            )
+            extras = sorted({key for row in rows for key in row if key not in standard_fields})
+            fields = [field for field in standard_fields if field in layout.column_map_json.values()] + extras
+            buffer = io.StringIO(newline="")
+            writer = csv.DictWriter(buffer, fieldnames=[field.upper() for field in fields], extrasaction="ignore", lineterminator="\n")
+            writer.writeheader()
+            def standard_value(field: str, value: object) -> str:
+                if value is None:
+                    return ""
+                if isinstance(value, (datetime, date)):
+                    return value.strftime("%Y-%m-%d")
+                text = str(value).strip()
+                if field == "zip":
+                    if re.fullmatch(r"\d+\.0+", text):
+                        text = text.partition(".")[0]
+                    if text.isdigit() and len(text) <= 5:
+                        text = text.zfill(5)
+                    elif text.isdigit() and len(text) == 9:
+                        text = f"{text[:5]}-{text[5:]}"
+                return text
+            writer.writerows({key.upper(): standard_value(key, value) for key, value in row.items()} for row in rows)
+            artifact = storage_client.put_bytes(f"runs/{run.id}/standardized/fmg_standard.csv", buffer.getvalue().encode("utf-8"))
+            renamed = any(source.casefold() != target.casefold() for source, target in layout.column_map_json.items())
+            _checkpoint(db, run, "FILE_STANDARDISATION", counts={
+                "in_count": len(rows), "passed_count": len(rows), "changed_count": len(rows) if renamed else 0, "rejected_count": 0,
+            }, started=started, artifact_uri=artifact)
+            db.commit()
+
         def execute_validation():
             started = time.monotonic()
-            rows = _load_input(run, layout, policy_for(db, layout))
+            rows = _load_input(run, layout, policy_for(db, layout), db)
             prospect_count = len(rows)
             if population:
                 rows.extend({**row, "partner_customer_id": row["member_id"]} for row in population.rows)
@@ -745,7 +794,7 @@ def execute_pipeline(run_id: str) -> dict:
         flags = db.get(ClientInstructions, instructions.instructions_id).flags if instructions else {}
         binding = db.get(RunPipeline, run.id)
         version = db.get(PipelineVersion, binding.version_id) if binding else None
-        steps = version.steps if version else DEFAULT_STEPS
+        steps = ordered_steps(version.steps) if version else DEFAULT_STEPS
 
         widgets = stage_settings(db, version)
 
@@ -761,9 +810,14 @@ def execute_pipeline(run_id: str) -> dict:
             inputs = {line.record_id: line.after_snapshot_json for line in db.query(RecordLineage).filter_by(
                 run_id=run.id, step_name="MEMBER_INPUT")}
             records = _passed_records(db, run.id)
+            max_member_records = widgets.get("UNIVERSE", {}).get("max_member_records", 1000)
+            campaign_product = (run.product_code or "").strip().upper()
             survivors = {}
             memberships = {}
             merged = 0
+            existing_target_product = 0
+            over_member_limit = 0
+            added_member_records = 0
             for record in records:
                 key = build_match_key(_record_dict(record))
                 origin = inputs.get(record.id)
@@ -781,11 +835,39 @@ def execute_pipeline(run_id: str) -> dict:
                         continue
                 survivors.setdefault(key, record)
             for record in records:
-                if record.status == "PASSED":
-                    matches = memberships.get(build_match_key(_record_dict(record)), [])
-                    _lineage(db, record, "UNIVERSE", {}, {"members": matches})
+                if record.status != "PASSED":
+                    continue
+                matches = memberships.get(build_match_key(_record_dict(record)), [])
+                products = sorted({str(member.get("product", "")).strip().upper() for member in matches if member.get("product")})
+                audience_type = "EXISTING_CUSTOMER" if products else "PROSPECT"
+                is_member_only_record = inputs.get(record.id) is not None
+                reason = None
+                if campaign_product and campaign_product in products:
+                    reason = "ALREADY_OWNS_CAMPAIGN_PRODUCT"
+                    record.status = "SUPPRESSED"
+                    record.final_step = "UNIVERSE"
+                    existing_target_product += 1
+                elif is_member_only_record and products:
+                    if added_member_records >= max_member_records:
+                        reason = "UNIVERSE_MEMBER_LIMIT"
+                        record.status = "OVER_CAP"
+                        record.final_step = "UNIVERSE"
+                        over_member_limit += 1
+                    else:
+                        added_member_records += 1
+                if reason:
+                    record.reason_code = reason
+                    record.reason_codes_json = [*(record.reason_codes_json or []), reason]
+                _lineage(db, record, "UNIVERSE", {}, {
+                    "members": matches,
+                    "known_products": products,
+                    "audience_type": audience_type,
+                    "member_added_from_population": bool(is_member_only_record and not reason),
+                }, status=record.status, reason=reason)
             _checkpoint(db, run, "UNIVERSE", counts={"in_count": len(records),
-                        "passed_count": len(records) - merged, "rejected_count": merged}, started=started)
+                        "passed_count": len(records) - merged - existing_target_product - over_member_limit,
+                        "changed_count": added_member_records,
+                        "rejected_count": merged + existing_target_product + over_member_limit}, started=started)
             db.commit()
 
         def widget_rules(step):
@@ -888,17 +970,34 @@ def execute_pipeline(run_id: str) -> dict:
 
         def execute_media_link():
             started = time.monotonic()
-            table = db.query(MediaLinkTable).filter_by(id=widgets["MEDIA_LINK"]["media_id"], partner_id=run.partner_id,
-                                                      status="PUBLISHED").one()
-            mapping = next((r for r in table.rows if r["campaign_id"] == str(campaign.id)), None)
-            if not mapping:
-                raise ValueError("The selected media table has no offer for this campaign.")
-            values = {key: mapping[key] for key in ("media_code", "package_code", "offer_code")}
-            records = _passed_records(db, run.id)
+            media_settings = widgets.get("MEDIA_LINK", {})
+            selected_media_campaign_id = media_settings.get("campaign_id")
+            legacy_campaign_ids = media_settings.get("campaign_ids")
+            if selected_media_campaign_id is None and legacy_campaign_ids is not None:
+                if len(legacy_campaign_ids) != 1:
+                    raise ValueError("The pipeline Media link stage must select exactly one campaign.")
+                selected_media_campaign_id = legacy_campaign_ids[0]
+            if selected_media_campaign_id != campaign.id:
+                raise ValueError("The run campaign does not match the campaign selected in the Media link stage.")
+            if not campaign.campaign_code or not campaign.offer_code:
+                raise ValueError("The selected campaign is missing its generated campaign and offer codes.")
+            values = {"campaign_code": campaign.campaign_code, "offer_code": campaign.offer_code}
+            media_id = widgets.get("MEDIA_LINK", {}).get("media_id")
+            if media_id:
+                table = db.query(MediaLinkTable).filter_by(id=media_id, partner_id=run.partner_id,
+                                                          status="PUBLISHED").one()
+                mapping = next((r for r in table.rows if r["campaign_id"] == str(campaign.id)), None)
+                if not mapping:
+                    raise ValueError("The selected media table has no row for this campaign.")
+                values.update({key: mapping[key] for key in ("media_code", "package_code")})
+                if mapping.get("offer_code"):
+                    values["media_offer_code"] = mapping["offer_code"]
+            records = db.query(ProspectRecord).filter_by(run_id=run.id).order_by(ProspectRecord.raw_row_num).all()
             for record in records:
-                _lineage(db, record, "MEDIA_LINK", {}, values)
-            _checkpoint(db, run, "MEDIA_LINK", counts={"in_count": len(records), "passed_count": len(records),
-                        "changed_count": len(records)}, started=started)
+                _lineage(db, record, "MEDIA_LINK", {}, values, status=record.status, reason=record.reason_code)
+            passed = sum(record.status == "PASSED" for record in records)
+            _checkpoint(db, run, "MEDIA_LINK", counts={"in_count": len(records), "passed_count": passed,
+                        "changed_count": len(records), "rejected_count": len(records) - passed}, started=started)
             db.commit()
 
         def execute_seed_build():
@@ -936,6 +1035,7 @@ def execute_pipeline(run_id: str) -> dict:
 
         handlers = {
             "SEED_BUILD": execute_seed_build,
+            "FILE_STANDARDISATION": execute_file_standardisation,
             "POST_AUDIT": execute_post_audit,
             "MEDIA_LINK": execute_media_link,
             "SPOKEN_KEY": execute_spoken_key,

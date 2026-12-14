@@ -7,7 +7,8 @@ from dataclasses import dataclass
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app.db.models import ApprovalRequest, Run, RunStepMetric, ToleranceRule
+from app.db.models import ApprovalRequest, PipelineVersion, Run, RunPipeline, RunStepMetric, ToleranceRule
+from app.services.pipelines import stage_settings
 
 
 @dataclass(frozen=True)
@@ -41,20 +42,32 @@ def metric_rate_pct(metric: RunStepMetric, metric_name: str) -> float:
 def tolerance_rule_for(db: Session, run: Run, metric: RunStepMetric) -> ToleranceRule | None:
     metric_name = metric.metric_name.strip().lower()
     step_name = metric.step_name.strip().upper()
+    binding = db.get(RunPipeline, run.id)
+    pipeline = db.get(PipelineVersion, binding.version_id) if binding else None
+    pipeline_settings = stage_settings(db, pipeline) if pipeline else {}
+    tolerance_settings = pipeline_settings.get("TOLERANCE", {})
+    validation_settings = pipeline_settings.get("VALIDATION", {})
+    selected_ruleset_id = validation_settings.get("threshold_ruleset_id") or tolerance_settings.get("ruleset_id")
+    ruleset_version_id = selected_ruleset_id or run.ruleset_version_id
     partner_rule = db.query(ToleranceRule).filter(
-        ToleranceRule.ruleset_version_id == run.ruleset_version_id,
+        ToleranceRule.ruleset_version_id == ruleset_version_id,
         ToleranceRule.partner_id == run.partner_id,
         func.upper(ToleranceRule.step_name) == step_name,
         func.lower(ToleranceRule.metric_name) == metric_name,
     ).order_by(ToleranceRule.id.desc()).first()
     if partner_rule:
         return partner_rule
-    return db.query(ToleranceRule).filter(
-        ToleranceRule.ruleset_version_id == run.ruleset_version_id,
+    global_rule = db.query(ToleranceRule).filter(
+        ToleranceRule.ruleset_version_id == ruleset_version_id,
         ToleranceRule.partner_id.is_(None),
         func.upper(ToleranceRule.step_name) == step_name,
         func.lower(ToleranceRule.metric_name) == metric_name,
     ).order_by(ToleranceRule.id.desc()).first()
+    if global_rule or selected_ruleset_id:
+        return global_rule
+    # A pinned threshold version is authoritative. Without one, keep legacy
+    # runs using their baseline ruleset's partner/global tolerance rows.
+    return None
 
 
 def displayed_tolerance_status(rule: ToleranceRule | None, metric: RunStepMetric) -> str:
