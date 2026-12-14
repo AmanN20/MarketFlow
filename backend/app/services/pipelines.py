@@ -1,8 +1,8 @@
 from sqlalchemy.orm import Session
 
-from app.services.reference_scope import reference_key
+from app.services.reference_scope import client_suppression_owner, reference_key
 from app.services.widget_library import bound_widgets
-from app.db.models import ClientInstructions, RunInstructions, PipelineConfiguration, PipelineVersion, ReferenceVersion, RunPipeline
+from app.db.models import ClientInstructions, ClientSuppressionRecord, RunInstructions, PipelineConfiguration, PipelineVersion, ReferenceVersion, RunPipeline
 
 def latest(db, partner_id, status=None):
     query = db.query(PipelineVersion).filter_by(partner_id=partner_id)
@@ -35,6 +35,22 @@ def pin_pipeline(db: Session, run, version):
             for ref in db.query(ReferenceVersion).filter(ReferenceVersion.id.in_(suppression["list_ids"])):
                 if ref.product_code is None or ref.product_code == run.product_code:
                     pinned[reference_key(ref.ref_type, ref.product_code, ref.dataset_name)] = ref.id
+        client_suppression = widgets.get("CLIENT_SUPPRESSION")
+        if client_suppression and client_suppression.get("list_ids"):
+            for ref in db.query(ReferenceVersion).filter(
+                ReferenceVersion.id.in_(client_suppression["list_ids"]),
+                ReferenceVersion.ref_type == "CLIENT_SUPPRESSION",
+                ReferenceVersion.status == "PUBLISHED",
+                ReferenceVersion.is_active.is_(True),
+            ).all():
+                if client_suppression_owner(db, ref) != run.partner_id:
+                    continue
+                ref.partner_id = run.partner_id
+                db.query(ClientSuppressionRecord).filter(
+                    ClientSuppressionRecord.reference_version_id == ref.id,
+                    ClientSuppressionRecord.partner_id.is_(None),
+                ).update({"partner_id": run.partner_id}, synchronize_session=False)
+                pinned[reference_key(ref.ref_type, None, ref.dataset_name)] = ref.id
         run.reference_version_ids = pinned
         sources = {}
         if "MEMBER_MATCH" in version.steps:

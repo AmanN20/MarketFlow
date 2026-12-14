@@ -17,12 +17,14 @@ TEMPLATES = {
     "MEDIA_LINK": ("Media link", "Matching"),
     "UNIVERSE": ("Universe assembly", "Matching"),
     "MEMBER_MATCH": ("Member match", "Matching"),
-    "STATE_FILTER": ("State filter", "Suppression"),
-    "DEDUPLICATION": ("Deduplication", "Suppression"),
-    "SUPPRESSION": ("Global & client suppression", "Suppression"),
+    "PROSPECT_SPLIT": ("Widget 9 - Prospect/member split", "Matching"),
+    "STATE_FILTER": ("Widget 11 - State filter", "Suppression"),
+    "DEDUPLICATION": ("Widget 12 - Deduplication", "Matching"),
+    "CLIENT_SUPPRESSION": ("Widget 13 - Client suppression", "Suppression"),
+    "SUPPRESSION": ("Widget 10 - Global drops", "Suppression"),
     "TOLERANCE": ("Error-rate tolerance checks", "Rules & hygiene"),
-    "SELECTION": ("Campaign selection", "Selection & build"),
-    "SEED_BUILD": ("Test-address insertion", "Selection & build"),
+    "SELECTION": ("Widget 15 - Selection", "Selection & build"),
+    "SEED_BUILD": ("Widget 14 - SD file build", "SD file build"),
     "SPOKEN_KEY": ("Spoken key", "Selection & build"),
     "OUTPUT": ("Mail & rejects", "Output"),
 }
@@ -45,7 +47,7 @@ def catalog(db, partner_id):
 
 
 def serialize_widget(w):
-    renamed_default_steps = {"INTAKE", "FILE_STANDARDISATION", "VALIDATION", "HYGIENE", "CASS", "NCOA"}
+    renamed_default_steps = {"INTAKE", "FILE_STANDARDISATION", "VALIDATION", "HYGIENE", "CASS", "NCOA", "SUPPRESSION", "STATE_FILTER", "DEDUPLICATION", "SEED_BUILD", "SELECTION"}
     return {"id": w.id, "step": w.step, "name": TEMPLATES[w.step][0] if w.step in renamed_default_steps and w.partner_id is None else w.name, "category": TEMPLATES[w.step][1] if w.step in {"HYGIENE", "CASS", "NCOA"} and w.partner_id is None else w.category,
             "version": w.version, "status": w.status, "settings": w.settings, "partner_id": w.partner_id}
 
@@ -57,6 +59,12 @@ def validate_settings(db, step, settings):
         allowed[step] = {"media_id", "campaign_id", "campaign_ids"}
     if step == "UNIVERSE":
         allowed[step] = {"population_id", "max_member_records"}
+    if step == "SEED_BUILD":
+        allowed[step] = {"seed_id", "quantity", "interval", "cap_mode"}
+    if step == "CLIENT_SUPPRESSION":
+        allowed[step] = {"list_ids"}
+    if step == "MEMBER_MATCH":
+        allowed[step] = {"action", "reference_id", "ruleset_id"}
     if step in {"HYGIENE", "VALIDATION", "POST_AUDIT", "MATCH_KEY", "DEDUPLICATION", "SELECTION", "TOLERANCE"}:
         allowed[step] = {"ruleset_id"}
     if step == "VALIDATION":
@@ -73,7 +81,7 @@ def validate_settings(db, step, settings):
             raise ValueError("Select a published ruleset.")
         required_section = {
             "VALIDATION": "VALIDATION", "POST_AUDIT": "VALIDATION",
-            "HYGIENE": "HYGIENE", "MATCH_KEY": "MATCHING",
+            "HYGIENE": "HYGIENE", "MATCH_KEY": "MATCHING", "MEMBER_MATCH": "MATCHING",
             "DEDUPLICATION": "MATCHING", "SELECTION": "SCORING",
             "TOLERANCE": "TOLERANCE",
         }[step]
@@ -96,6 +104,10 @@ def validate_settings(db, step, settings):
             ).count()
             if count != len(set(ids)):
                 raise ValueError("A selected suppression list is unavailable.")
+    if step == "CLIENT_SUPPRESSION":
+        ids = settings.get("list_ids", [])
+        if not isinstance(ids, list) or any(type(value) is not int for value in ids):
+            raise ValueError("Choose published client suppression lists.")
     if set(settings) - allowed.get(step, set()):
         raise ValueError("Unsupported widget setting.")
     if step == "STATE_FILTER" and settings:

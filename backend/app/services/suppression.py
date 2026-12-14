@@ -9,13 +9,21 @@ from datetime import date
 from sqlalchemy.orm import Session
 from sqlalchemy import false
 
-from app.db.models import Campaign, DeceasedRecord, DoNotMailRecord, InactiveBankCustomer, Policyholder, PriorResponder, ProspectRecord, RecordLineage, ReferenceVersion, Run, RunStepMetric, SuppressionRule
+from app.db.models import Campaign, ClientSuppressionRecord, DeceasedRecord, DoNotMailRecord, InactiveBankCustomer, Policyholder, PriorResponder, ProspectRecord, RecordLineage, ReferenceVersion, Run, RunStepMetric, SuppressionRule
 from app.services.reference_scope import pinned_keys_for
 from app.services.tolerance import evaluate_run_tolerances
 
 
 @dataclass(frozen=True)
 class SuppressionSummary:
+    in_count: int
+    passed_count: int
+    suppressed_count: int
+    reason_breakdown: dict[str, int]
+
+
+@dataclass(frozen=True)
+class ClientSuppressionSummary:
     in_count: int
     passed_count: int
     suppressed_count: int
@@ -160,7 +168,6 @@ def suppress_run(db: Session, *, run_id: str, partner_id: int) -> SuppressionSum
     campaign = db.query(Campaign).filter(Campaign.id == run.campaign_id).first()
     if campaign is None:
         raise ValueError("Campaign was not found")
-    target_states = {str(value).strip().upper() for value in (run.campaign_target_states_json or campaign.target_states_json or []) if str(value).strip()}
     records = db.query(ProspectRecord).filter(
         ProspectRecord.run_id == run_id,
         ProspectRecord.status == "PASSED",
@@ -185,9 +192,7 @@ def suppress_run(db: Session, *, run_id: str, partner_id: int) -> SuppressionSum
             product_code=run.product_code or campaign.product_code,
             as_of=run.received_date,
         )
-        state = str(record_values.get("state") or "").strip().upper()
-        campaign_state_reasons = ["SUPP_CAMPAIGN_STATE_OUTSIDE_TARGET"] if target_states and state not in target_states else []
-        reasons = list_reasons + campaign_state_reasons + [reason for reason, _ in configured_reasons]
+        reasons = list_reasons + [reason for reason, _ in configured_reasons]
         rule_ids = [rule_id for _, rule_id in configured_reasons]
         record.final_step = "SUPPRESSION"
         if reasons:
@@ -231,6 +236,95 @@ def suppress_run(db: Session, *, run_id: str, partner_id: int) -> SuppressionSum
     db.flush()
     evaluate_run_tolerances(db, run_id=run_id)
     run.current_step = "SUPPRESSION"
+    if run.status == "QUEUED":
+        run.status = "RUNNING"
+    return summary
+
+
+def suppress_client_records(db: Session, *, run_id: str, partner_id: int) -> ClientSuppressionSummary:
+    """Apply only the partner-owned, pipeline-selected opt-out/JIT datasets."""
+    existing_metric = db.query(RunStepMetric).filter_by(run_id=run_id, step_name="CLIENT_SUPPRESSION").first()
+    if existing_metric:
+        return ClientSuppressionSummary(
+            in_count=existing_metric.in_count,
+            passed_count=existing_metric.passed_count,
+            suppressed_count=existing_metric.rejected_count,
+            reason_breakdown=existing_metric.reason_breakdown_json or {},
+        )
+
+    run = db.query(Run).filter(Run.id == run_id, Run.partner_id == partner_id).first()
+    if run is None:
+        raise ValueError("Run was not found")
+    pinned = run.reference_version_ids or {}
+    selected_ids = [
+        int(pinned[key]) for key in pinned_keys_for("CLIENT_SUPPRESSION", run.product_code, pinned)
+        if pinned.get(key) is not None
+    ]
+    records = db.query(ProspectRecord).filter(
+        ProspectRecord.run_id == run_id, ProspectRecord.status == "PASSED",
+    ).order_by(ProspectRecord.raw_row_num).all()
+    matched_versions: dict[str, list[int]] = {}
+    suppressed_count = 0
+    if selected_ids:
+        for record in records:
+            record_match_key = build_match_key(_record_values(record))
+            matches = sorted({version_id for (version_id,) in db.query(ClientSuppressionRecord.reference_version_id).filter(
+                ClientSuppressionRecord.partner_id == partner_id,
+                ClientSuppressionRecord.reference_version_id.in_(selected_ids),
+                ClientSuppressionRecord.match_key == record_match_key,
+                ClientSuppressionRecord.is_active.is_(True),
+            ).all()})
+            reason = "SUPP_CLIENT_OPTOUT" if matches else None
+            if reason:
+                suppressed_count += 1
+                record.status = "SUPPRESSED"
+                record.final_step = "CLIENT_SUPPRESSION"
+                record.reason_code = reason
+                record.reason_codes_json = list(dict.fromkeys([*(record.reason_codes_json or []), reason]))
+                matched_versions[record.id] = matches
+            db.add(RecordLineage(
+                record_id=record.id,
+                run_id=run_id,
+                step_name="CLIENT_SUPPRESSION",
+                status=record.status,
+                reason_code=reason,
+                reason_codes_json=[reason] if reason else [],
+                before_snapshot_json={"status": "PASSED"},
+                after_snapshot_json={
+                    "status": record.status,
+                    "matched_reference_version_ids": matched_versions.get(record.id, []),
+                },
+            ))
+    else:
+        for record in records:
+            db.add(RecordLineage(
+                record_id=record.id,
+                run_id=run_id,
+                step_name="CLIENT_SUPPRESSION",
+                status=record.status,
+                before_snapshot_json={"status": record.status},
+                after_snapshot_json={"status": record.status, "matched_reference_version_ids": []},
+            ))
+
+    summary = ClientSuppressionSummary(
+        in_count=len(records),
+        passed_count=len(records) - suppressed_count,
+        suppressed_count=suppressed_count,
+        reason_breakdown={"SUPP_CLIENT_OPTOUT": suppressed_count} if suppressed_count else {},
+    )
+    db.add(RunStepMetric(
+        run_id=run_id,
+        step_name="CLIENT_SUPPRESSION",
+        in_count=summary.in_count,
+        passed_count=summary.passed_count,
+        changed_count=0,
+        rejected_count=summary.suppressed_count,
+        tolerance_status="OK",
+        reason_breakdown_json=summary.reason_breakdown,
+    ))
+    db.flush()
+    evaluate_run_tolerances(db, run_id=run_id)
+    run.current_step = "CLIENT_SUPPRESSION"
     if run.status == "QUEUED":
         run.status = "RUNNING"
     return summary

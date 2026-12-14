@@ -160,6 +160,7 @@ class ReferenceVersion(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     ref_type: Mapped[str] = mapped_column(String(32), nullable=False, index=True)  # CASS, NCOA, SUPPRESSION
+    partner_id: Mapped[int | None] = mapped_column(ForeignKey("partners.id"), nullable=True, index=True)
     product_code: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     dataset_name: Mapped[str | None] = mapped_column(String(120), nullable=True, index=True)
     version_number: Mapped[int] = mapped_column(Integer, default=1)
@@ -233,6 +234,21 @@ class DoNotMailRecord(Base):
     address_std: Mapped[str | None] = mapped_column(PIIString(), nullable=True, index=True)
     zip5: Mapped[str | None] = mapped_column(PIIString(), nullable=True, index=True)
     requested_date: Mapped[str | None] = mapped_column(PIIString(), nullable=True)
+    match_key: Mapped[str] = mapped_column(String(512), nullable=False, index=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+
+
+class ClientSuppressionRecord(Base):
+    __tablename__ = "client_suppression_records"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    reference_version_id: Mapped[int] = mapped_column(ForeignKey("reference_versions.id"), nullable=False, index=True)
+    partner_id: Mapped[int] = mapped_column(ForeignKey("partners.id"), nullable=False, index=True)
+    first_name: Mapped[str | None] = mapped_column(PIIString(), nullable=True)
+    last_name: Mapped[str | None] = mapped_column(PIIString(), nullable=True, index=True)
+    address_std: Mapped[str | None] = mapped_column(PIIString(), nullable=True, index=True)
+    zip5: Mapped[str | None] = mapped_column(PIIString(), nullable=True, index=True)
+    added_date: Mapped[str | None] = mapped_column(PIIString(), nullable=True)
     match_key: Mapped[str] = mapped_column(String(512), nullable=False, index=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
 

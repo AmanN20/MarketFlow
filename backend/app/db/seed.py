@@ -138,6 +138,7 @@ def ensure_configuration_schema() -> None:
             "section_key": "VARCHAR(32) NOT NULL DEFAULT 'ALL'",
         },
         "reference_versions": {
+            "partner_id": "INTEGER REFERENCES partners(id)",
             "product_code": "VARCHAR(64)",
             "dataset_name": "VARCHAR(120)",
             "original_file_name": "VARCHAR(255)",
@@ -198,6 +199,30 @@ def ensure_configuration_schema() -> None:
         # existing active flag identifies them as the published baseline.
         connection.execute(text("UPDATE ruleset_versions SET status = 'PUBLISHED' WHERE is_active = TRUE AND status = 'DRAFT'"))
         connection.execute(text("UPDATE reference_versions SET status = 'PUBLISHED' WHERE is_active = TRUE AND status = 'DRAFT'"))
+        # Older client opt-out approvals could carry the partner on the
+        # approval request while the reference version itself remained global.
+        # Backfill ownership from the approved upload metadata so the pipeline
+        # can safely expose that list only to its owning partner.
+        connection.execute(text("""
+            UPDATE reference_versions AS rv
+            SET partner_id = (ar.payload_json->>'partner_id')::INTEGER
+            FROM approval_requests AS ar
+            WHERE rv.ref_type = 'CLIENT_SUPPRESSION'
+              AND rv.partner_id IS NULL
+              AND ar.entity_type = 'SUPPRESSION_LIST'
+              AND ar.entity_id ~ '^[0-9]+$'
+              AND ar.entity_id::INTEGER = rv.id
+              AND COALESCE(ar.payload_json->>'ref_type', '') = 'CLIENT_SUPPRESSION'
+              AND COALESCE(ar.payload_json->>'partner_id', '') ~ '^[0-9]+$'
+        """))
+        connection.execute(text("""
+            UPDATE client_suppression_records AS csr
+            SET partner_id = rv.partner_id
+            FROM reference_versions AS rv
+            WHERE csr.reference_version_id = rv.id
+              AND csr.partner_id IS NULL
+              AND rv.partner_id IS NOT NULL
+        """))
 
 
 def ensure_pii_schema() -> None:
@@ -210,6 +235,7 @@ def ensure_pii_schema() -> None:
         "inactive_bank_customers": ("id", "customer_id", "first_name", "last_name", "address_std", "zip5", "inactive_date"),
         "do_not_mail_records": ("id", "first_name", "last_name", "address_std", "zip5", "requested_date"),
         "prior_responders": ("id", "first_name", "last_name", "address_std", "zip5", "response_date"),
+        "client_suppression_records": ("id", "first_name", "last_name", "address_std", "zip5", "added_date"),
         "prospect_records": ("id", "first_name", "last_name", "address_1", "city", "state", "zip_code", "dob", "last_mailed_date"),
         "record_lineage": ("id", "before_snapshot_json", "after_snapshot_json"),
     }

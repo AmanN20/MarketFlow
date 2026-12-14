@@ -4,13 +4,45 @@ from collections.abc import Mapping
 
 from sqlalchemy.orm import Session
 
-from app.db.models import ReferenceVersion
+from app.db.models import ApprovalRequest, ClientSuppressionRecord, ReferenceVersion
 
 
-PRODUCT_SCOPED_TYPES = {"POLICYHOLDERS", "DECEASED", "DO_NOT_MAIL", "PRIOR_RESPONDERS", "INACTIVE_BANK_CUSTOMERS"}
+PRODUCT_SCOPED_TYPES = {"POLICYHOLDERS", "DECEASED", "DO_NOT_MAIL", "PRIOR_RESPONDERS", "INACTIVE_BANK_CUSTOMERS", "CLIENT_SUPPRESSION"}
 NEW_RUN_SUPPRESSION_TYPES = {"POLICYHOLDERS", "DECEASED", "DO_NOT_MAIL", "PRIOR_RESPONDERS"}
 GLOBAL_SAFEGUARD_TYPES = {"DECEASED", "DO_NOT_MAIL"}
 OPTIONAL_SUPPRESSION_TYPES = {"POLICYHOLDERS", "PRIOR_RESPONDERS"}
+
+
+def client_suppression_owner(db: Session, reference: ReferenceVersion) -> int | None:
+    """Resolve a list's partner from rows or upload approval metadata."""
+    row_owners = {
+        partner_id for (partner_id,) in db.query(ClientSuppressionRecord.partner_id).filter(
+            ClientSuppressionRecord.reference_version_id == reference.id,
+            ClientSuppressionRecord.partner_id.is_not(None),
+        ).distinct().all() if partner_id is not None
+    }
+    if len(row_owners) == 1:
+        return next(iter(row_owners))
+    if len(row_owners) > 1:
+        return None
+    requests = db.query(ApprovalRequest.payload_json).filter(
+        ApprovalRequest.entity_type == "SUPPRESSION_LIST",
+        ApprovalRequest.entity_id == str(reference.id),
+    ).order_by(ApprovalRequest.id.desc()).all()
+    request_owners: set[int] = set()
+    for (payload,) in requests:
+        if not isinstance(payload, dict) or payload.get("ref_type") != "CLIENT_SUPPRESSION":
+            continue
+        owner = payload.get("partner_id")
+        if type(owner) is int:
+            request_owners.add(owner)
+        elif isinstance(owner, str) and owner.isdigit():
+            request_owners.add(int(owner))
+    if len(request_owners) == 1:
+        return next(iter(request_owners))
+    if len(request_owners) > 1:
+        return None
+    return reference.partner_id
 
 
 def reference_key(ref_type: str, product_code: str | None, dataset_name: str | None = None) -> str:

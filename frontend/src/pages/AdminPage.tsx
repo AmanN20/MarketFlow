@@ -33,7 +33,7 @@ const sections = {
   Configure: [
     ["partners","Partners"], ["layout-management","File layouts"], ["configuration","Business rules"],
     ["postal","Postal references"], ["media-links","Campaign media links"], ["members","Member populations"],
-    ["suppression","Suppression lists"], ["exclusions","Product exclusions"], ["seeds","Test addresses"],
+    ["suppression","Suppression lists"], ["exclusions","Product exclusions"], ["seeds","SD file records"],
   ],
   Review: [["layout-approvals","Layout approvals"],["sandbox","Rules sandbox"],["ruleset-approvals","Ruleset approvals"],["suppression-approvals","Suppression approvals"],["run-approvals","Run decisions"]],
   Pipelines: [["pipeline","Pipeline Designer"],["run-monitoring","Runs & downloads"],["lineage","Record lineage"]],
@@ -46,7 +46,7 @@ const destinations: Record<string,[string,string]> = {
   "layout-approvals":["configuration","Configure business rules"], "ruleset-approvals":["postal","Configure postal references"],
   postal:["media-links","Configure campaign media links"], "media-links":["members","Configure member populations"],
   members:["suppression","Configure suppression lists"], suppression:["suppression-approvals","Review suppression submissions"],
-  "suppression-approvals":["exclusions","Configure product exclusions"], exclusions:["seeds","Configure test addresses"],
+  "suppression-approvals":["exclusions","Configure product exclusions"], exclusions:["seeds","Configure SD file records"],
   seeds:["pipeline","Open Pipeline Designer"], "run-approvals":["run-monitoring","View run status"],
   "run-monitoring":["lineage","Inspect record history"], lineage:["run-monitoring","Return to runs"],
 };

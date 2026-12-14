@@ -15,7 +15,7 @@ function partnerFilenameToken(name: string): string {
 
 function expectedProspectFilename(partner: Partner | undefined, receivedDate: string): string {
   const token = partner ? partnerFilenameToken(partner.name) : "PARTNERNAME";
-  const dateToken = receivedDate ? receivedDate.replaceAll("-", "") : "YYYYMMDD";
+  const dateToken = receivedDate ? receivedDate.replace(/-/g, "") : "YYYYMMDD";
   return `${token}_PROSPECTS_${dateToken}.{csv,xlsx}`;
 }
 
@@ -26,7 +26,7 @@ function prospectFilenameError(filename: string, partner: Partner | undefined, r
   const expected = expectedProspectFilename(partner, receivedDate);
   if (!match) return `Filename must match ${expected}. The date in the filename must be the received date.`;
   const filenameDate = `${match[1].slice(0, 4)}-${match[1].slice(4, 6)}-${match[1].slice(6, 8)}`;
-  if (filenameDate !== receivedDate) return `The filename date must match the received date (${receivedDate.replaceAll("-", "")}). Expected ${expected}.`;
+  if (filenameDate !== receivedDate) return `The filename date must match the received date (${receivedDate.replace(/-/g, "")}). Expected ${expected}.`;
   return null;
 }
 

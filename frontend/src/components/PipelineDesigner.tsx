@@ -11,26 +11,29 @@ const sources: Record<string, string> = {
   FILE_STANDARDISATION: "Uses the published file layout pinned at Intake to rename partner columns and emit a canonical FMG CSV before validation.",
   MEDIA_LINK: "Uses the campaign selected for this pipeline and tags every record with its generated campaign code and offer code.",
   POST_AUDIT: "After NCOA move updates, apply any after-cleaning rules from the active client rules automatically. CASS handles address deliverability checks and ZIP+4.",
-  SEED_BUILD: "Choose how many test copies to mail and whether they count toward the campaign quantity. Only addresses passing the configured mailing checks qualify.",
+  SEED_BUILD: "Add controlled SD records to verify the mail file and pipeline filters. Upload and publish your partner's SD CSV, then choose the number of records and their spacing. SD records enter before filtering; rejected records remain in the rejects output and only passing records enter the mail file.",
   SPOKEN_KEY: "Create a unique tracking ID for each selected mailpiece.",
-  UNIVERSE: "Combines incoming prospects with the selected product-holdings file. Existing owners of the campaign product are excluded; owners of other products can be added up to the configured record limit. Prospect rows do not count toward that limit.",
-  STATE_FILTER: "Keep or exclude records by state before final selection.",
+  UNIVERSE: "Combines incoming prospects with the selected product-holdings file. Widget 8 uses the configured match key to remove campaign-product owners and keep other-product customers up to this stage’s record limit.",
+  STATE_FILTER: "Widget 11 uses the target states from the campaign selected for the run. Records outside those states are removed automatically.",
   INTAKE: "Widget 1 checks the filename, size and file structure against the published partner layout before starting the run.",
   VALIDATION: "Widget 3 validates incoming records using the selected partner-specific Client rules version.",
   HYGIENE: "Widget 4 cleans and standardizes address text, street types, directions, units, and spacing before the postal lookup.",
   CASS: "Checks each cleaned address against the CASS reference pinned for this run. A match can correct the address and adds ZIP+4; unverified or explicitly undeliverable addresses are kept out of the mailing file.",
   NCOA: "Matches cleaned names and prior addresses against the pinned NCOA mover data. When a person is found, updates their address, city, state and ZIP+4 to the new deliverable address.",
-  MATCH_KEY: "Builds each record’s key using the published match settings.",
-  MEMBER_MATCH: "Matches approved policyholder lists by name, standardised address and ZIP. Only product-specific lists confirm ownership. Matches and known products are recorded in lineage.",
-  DEDUPLICATION: "Uses match keys and the configured survivorship rules.",
+  MATCH_KEY: "Generates the match key from the matching configuration selected in Member Match.",
+  MEMBER_MATCH: "Select the matching configuration used to compare records with FMG member holdings. Campaign-product owners are removed; other-product members remain eligible.",
+  PROSPECT_SPLIT: "Removes existing customers and policyholders identified by the earlier member merge and matching stages. Only prospects continue to the mailing file.",
+  DEDUPLICATION: "Choose a published match key configuration. The stage uses it to find duplicate records in this file, keeps the most complete copy, and removes the other copies. It also checks for records already mailed for this campaign.",
   TOLERANCE: "Uses the partner-specific threshold rules version selected here to check recorded rejection and change rates. A stop threshold sends the run for review.",
-  SUPPRESSION: "Applies mandatory global lists, campaign states, product exclusions and the approved lists selected here.",
+  SUPPRESSION: "Applies required deceased and do-not-mail safeguards, plus the published suppression lists selected here.",
+  CLIENT_SUPPRESSION: "Removes records matching this partner's published opt-out, do-not-mail, and just-in-time suppression files.",
   SELECTION: "Applies campaign quantity, control group and published scoring settings.",
   OUTPUT: "Writes the final mailing file and the rejects file with reasons.",
 };
 type Stage = {name: string; operations: string[]};
 function orderedSteps(plan: Plan, steps: string[]) {
   const enabled = new Set([...plan.required_steps, ...steps]);
+  if (enabled.has("UNIVERSE")) { enabled.add("MEMBER_MATCH"); enabled.add("PROSPECT_SPLIT"); }
   return plan.stages.flatMap(stage => stage.operations.filter(step => enabled.has(step)));
 }
 function mediaCampaignSelection(settings: Settings | undefined): number[] | undefined {
@@ -65,6 +68,17 @@ function Editor({partner, onRunCreated,onConfigure}: {onConfigure:(tab:string)=>
   const [dirty, markDirty] = useState(false);
   const url = "/api/v1/pipelines/" + partner.id;
   const headers = {Authorization: "Bearer " + sessionStorage.getItem("mf_token"), "Content-Type": "application/json"};
+  async function refreshPipelineConfiguration() {
+    try {
+      const response = await fetch(url, {headers});
+      if (!response.ok) throw Error("Could not refresh partner configuration.");
+      const latest: Plan = await response.json();
+      setPlan(current => current ? {...current, configuration: latest.configuration} : latest);
+      report("Published partner lists refreshed.");
+    } catch (error) {
+      report((error as Error).message);
+    }
+  }
   useEffect(() => {
     const controller = new AbortController();
     fetch(url, {headers, signal: controller.signal}).then(async r => {
@@ -74,10 +88,19 @@ function Editor({partner, onRunCreated,onConfigure}: {onConfigure:(tab:string)=>
       setPlan({...saved, steps});
       if (steps.join() !== saved.steps.join()) {
         markDirty(true);
-        report("Review and publish the nine-stage workflow to use it for new runs.");
+        report("Review and publish the updated workflow to use it for new runs.");
       }
     }).catch(e => {if (e.name !== "AbortError") report(e.message);});
     return () => controller.abort();
+  }, [url]);
+  useEffect(() => {
+    const refreshOnReturn = () => { if (document.visibilityState === "visible") void refreshPipelineConfiguration(); };
+    window.addEventListener("focus", refreshOnReturn);
+    document.addEventListener("visibilitychange", refreshOnReturn);
+    return () => {
+      window.removeEventListener("focus", refreshOnReturn);
+      document.removeEventListener("visibilitychange", refreshOnReturn);
+    };
   }, [url]);
 
   async function loadHistory() {
@@ -124,7 +147,7 @@ function Editor({partner, onRunCreated,onConfigure}: {onConfigure:(tab:string)=>
   function stageSummary(step:string) {
     const config=plan!.configuration;
     const settings=plan!.stage_settings[step]||{};
-    if(step==="SEED_BUILD") return settings.seed_id?(settings.quantity||1)+" test copies":"Choose test addresses";
+    if(step==="SEED_BUILD") return settings.seed_id?(settings.quantity||1)+" SD records":"Choose a published SD file";
     if(step==="MEDIA_LINK") return "Campaign codes from the run selection";
     if(step==="SPOKEN_KEY") return "Unique mailpiece ID";
     if(step==="UNIVERSE") {
@@ -132,9 +155,12 @@ function Editor({partner, onRunCreated,onConfigure}: {onConfigure:(tab:string)=>
       return population?`${population.rows.toLocaleString()} holdings · up to ${(settings.max_member_records??1000).toLocaleString()} additions`:"Choose member holdings";
     }
     if(step==="INTAKE") return settings.layout_id?(config.layouts.find(l=>l.id===settings.layout_id)?.display_name||"Published layout"):config.layouts.length+" approved layouts";
-    if(step==="SUPPRESSION") return (settings.list_ids?.length||0)+" selected + global lists";
-    if(step==="MEMBER_MATCH" || step==="CASS" || step==="NCOA") return config.references.filter(r=>r.type===(step==="MEMBER_MATCH"?"POLICYHOLDERS":step) && (!settings.reference_id||settings.reference_id===r.id)).length+" datasets";
-    if(step==="STATE_FILTER") return settings.mode ? settings.mode+" "+(settings.states||[]).join(", ") : "Campaign states";
+    if(step==="SUPPRESSION") return (settings.list_ids?.length||0)+" selected · required global lists";
+    if(step==="CLIENT_SUPPRESSION") return (settings.list_ids?.length||0)+" partner lists selected";
+    if(step==="MEMBER_MATCH") return "Match FMG members using configured key";
+    if(step==="PROSPECT_SPLIT") return "Keep prospects only";
+    if(step==="CASS" || step==="NCOA") return config.references.filter(r=>r.type===step && (!settings.reference_id||settings.reference_id===r.id)).length+" datasets";
+    if(step==="STATE_FILTER") return "Campaign target states";
     if(step==="OUTPUT") return "Mail and rejects CSV";
     if(step==="VALIDATION") {
       const validationLabel=settings.ruleset_id?config.rulesets.find(r=>r.id===settings.ruleset_id)?.display_name:undefined;
@@ -193,7 +219,7 @@ function Editor({partner, onRunCreated,onConfigure}: {onConfigure:(tab:string)=>
           const operationIncluded = plan.steps.includes(step);
           return <section className="pd-operation" key={step}>
             <h4>{operationIndex + 1}. {operation.name}</h4>
-            <WidgetInspector widget={operation} config={plan.configuration} description={sources[step]} partnerId={partner.id} intakeLayoutId={plan.stage_settings.INTAKE?.layout_id}
+            <WidgetInspector widget={operation} config={plan.configuration} description={sources[step]} partnerId={partner.id} intakeLayoutId={plan.stage_settings.INTAKE?.layout_id} selectedCampaignId={mediaCampaignSelection(plan.stage_settings.MEDIA_LINK)?.[0]} onRefresh={()=>void refreshPipelineConfiguration()}
               settings={plan.stage_settings[step] || {}} onChange={settings => {
                 const steps = plan.steps.includes(step) ? [...plan.steps] : [...plan.steps, step];
                 const widgets = {...plan.widgets};
@@ -202,7 +228,7 @@ function Editor({partner, onRunCreated,onConfigure}: {onConfigure:(tab:string)=>
               }} />
             {!operationIncluded && <button onClick={() => update({steps:[...plan.steps,step]})}>Add operation to pipeline</button>}
           </section>;
-        }) : <WidgetInspector widget={widget} config={plan.configuration} description={sources[widget.step]} partnerId={partner.id} intakeLayoutId={plan.stage_settings.INTAKE?.layout_id}
+        }) : <WidgetInspector widget={widget} config={plan.configuration} description={sources[widget.step]} partnerId={partner.id} intakeLayoutId={plan.stage_settings.INTAKE?.layout_id} selectedCampaignId={mediaCampaignSelection(plan.stage_settings.MEDIA_LINK)?.[0]} onRefresh={()=>void refreshPipelineConfiguration()}
           settings={(!included && widget.partner_id ? widget.settings : plan.stage_settings[widget.step]) || (widget.step==="MEMBER_MATCH"?{action:plan.member_action}:{})}
           onChange={settings=>{
             const steps=[...plan.steps, widget.step];
@@ -211,9 +237,9 @@ function Editor({partner, onRunCreated,onConfigure}: {onConfigure:(tab:string)=>
           }}/>
         }
         {widget.step === "INTAKE" && <div className="pd-upload"><PartnerFileUploadPanel fixedPartnerId={partner.id} allowedCampaignIds={mediaCampaignSelection(plan.stage_settings.MEDIA_LINK)} layoutId={plan.stage_settings.INTAKE?.layout_id ?? plan.configuration.layouts.find(layout=>layout.active)?.id} canRun={!dirty && plan.status!=="DRAFT"} onConfigureLayout={()=>onConfigure("layout-management")} onRunCreated={onRunCreated} compact /></div>}
-        {widget.step!=="SPOKEN_KEY"&&widget.step!=="MEDIA_LINK" && <button className="pd-source-link" disabled={busy} onClick={async()=>{
+        {widget.step!=="SPOKEN_KEY"&&widget.step!=="MEDIA_LINK"&&widget.step!=="STATE_FILTER" && <button className="pd-source-link" disabled={busy} onClick={async()=>{
           if(dirty && !await save("draft")) return;
-          const sourceTabs:Record<string,string>={SEED_BUILD:"seeds",MEDIA_LINK:"media-links",UNIVERSE:"members",INTAKE:"layout-management",SUPPRESSION:"suppression",CASS:"postal",NCOA:"postal",MEMBER_MATCH:"suppression",STATE_FILTER:"instructions",OUTPUT:"run-monitoring"};
+          const sourceTabs:Record<string,string>={SEED_BUILD:"seeds",MEDIA_LINK:"media-links",UNIVERSE:"members",INTAKE:"layout-management",SUPPRESSION:"suppression",CLIENT_SUPPRESSION:"suppression",CASS:"postal",NCOA:"postal",MEMBER_MATCH:"suppression",OUTPUT:"run-monitoring"};
           onConfigure(sourceTabs[widget.step]||"configuration");
         }}>{dirty?"Save pipeline draft & open source":"Open configuration source"}</button>}
         {included && <details><summary>Save as reusable stage</summary><label>Stage name<input value={presetName} maxLength={100} onChange={e=>setPresetName(e.target.value)} /></label>

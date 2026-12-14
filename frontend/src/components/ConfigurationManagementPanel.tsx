@@ -20,7 +20,7 @@ const DEFAULT_RULE_FORM: RuleForm = {
   validation: { required_fields: ["first_name", "last_name", "address_1", "city", "state", "zip"], min_age: 18, max_age: 95, junk_values: ["TEST", "N/A", "NA", "UNKNOWN"] },
   hygiene: {},
   matchKey: { fields: ["last_name", "address_1", "zip5"], level: "INDIVIDUAL" },
-  scoring: { base_score: 0, preferred_states: ["IL", "OH", "MI", "WI"], state_boost: 20 },
+  scoring: { base_score: 0, preferred_states: ["IL", "OH", "MI", "WI"], state_boost: 20, attribute_boosts: {} },
   toleranceRules: [
     { step_name: "VALIDATION", metric_name: "reject_rate", warn_threshold_pct: 5, stop_threshold_pct: 10 },
     { step_name: "CASS", metric_name: "reject_rate", warn_threshold_pct: 5, stop_threshold_pct: 8 },
@@ -39,6 +39,12 @@ function rulesObject(value: unknown): Record<string, unknown> {
   const parsed = typeof value === "string" ? JSON.parse(value) : value;
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Each rules section must be an object.");
   return parsed as Record<string, unknown>;
+}
+
+function scoringRules(value: unknown): Record<string, unknown> {
+  const scoring = rulesObject(value);
+  delete scoring.partner_boosts;
+  return { ...scoring, base_score: 0, attribute_boosts: rulesObject(scoring.attribute_boosts || {}) };
 }
 
 function thresholdsFor(item: Ruleset, partnerId: string): ThresholdRule[] {
@@ -95,7 +101,7 @@ export default function ConfigurationManagementPanel({section = "rules"}: Props)
     try {
       if (item.partner_id) setPartnerId(String(item.partner_id));
       if (item.section_key && item.section_key !== "ALL") setActiveSection(item.section_key);
-      setForm({ validation: rulesObject(item.validation_rules || {}), hygiene: rulesObject(item.hygiene_rules || {}), matchKey: rulesObject(item.match_key_config || {}), scoring: { ...rulesObject(item.scoring_config || {}), base_score: 0 }, toleranceRules: thresholdsFor(item, String(item.partner_id ?? partnerId)), effectiveFrom: item.effective_from ? localDateTimeInput(item.effective_from) : "", effectiveTo: item.effective_to ? localDateTimeInput(item.effective_to) : "" });
+      setForm({ validation: rulesObject(item.validation_rules || {}), hygiene: rulesObject(item.hygiene_rules || {}), matchKey: rulesObject(item.match_key_config || {}), scoring: scoringRules(item.scoring_config || {}), toleranceRules: thresholdsFor(item, String(item.partner_id ?? partnerId)), effectiveFrom: item.effective_from ? localDateTimeInput(item.effective_from) : "", effectiveTo: item.effective_to ? localDateTimeInput(item.effective_to) : "" });
       setError("");
     } catch { setError("This ruleset contains an invalid rules section and cannot be edited."); }
   }
@@ -107,7 +113,7 @@ export default function ConfigurationManagementPanel({section = "rules"}: Props)
     setEditingId(null); markDirty(false);
     if (!source) { setForm({ ...DEFAULT_RULE_FORM, effectiveFrom: localDateTimeInput(), effectiveTo: "" }); return; }
     try {
-      setForm({ validation: rulesObject(source.validation_rules || {}), hygiene: rulesObject(source.hygiene_rules || {}), matchKey: rulesObject(source.match_key_config || {}), scoring: { ...rulesObject(source.scoring_config || {}), base_score: 0 }, toleranceRules: thresholdsFor(source, targetPartnerId), effectiveFrom: localDateTimeInput(), effectiveTo: "" });
+      setForm({ validation: rulesObject(source.validation_rules || {}), hygiene: rulesObject(source.hygiene_rules || {}), matchKey: rulesObject(source.match_key_config || {}), scoring: scoringRules(source.scoring_config || {}), toleranceRules: thresholdsFor(source, targetPartnerId), effectiveFrom: localDateTimeInput(), effectiveTo: "" });
     } catch { setForm({ ...DEFAULT_RULE_FORM, effectiveFrom: localDateTimeInput(), effectiveTo: "" }); }
   }
 

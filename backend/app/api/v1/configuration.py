@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import io
 import json
+import math
 import re
 from pathlib import PurePath
 
@@ -17,6 +18,7 @@ from sqlalchemy.orm import Session
 from app.core.security import get_accessible_partner_ids, require_roles
 from app.db.models import (
     Campaign,
+    ClientSuppressionRecord,
     DeceasedRecord,
     DoNotMailRecord,
     InactiveBankCustomer,
@@ -34,7 +36,7 @@ from app.db.session import get_db
 from app.services.audit import log_audit
 from app.services.storage import storage_client
 from app.services.rulesets import published_ruleset_for
-from app.services.reference_scope import GLOBAL_SAFEGUARD_TYPES, NEW_RUN_SUPPRESSION_TYPES, PRODUCT_SCOPED_TYPES
+from app.services.reference_scope import GLOBAL_SAFEGUARD_TYPES, NEW_RUN_SUPPRESSION_TYPES, PRODUCT_SCOPED_TYPES, client_suppression_owner
 
 router = APIRouter(prefix="/api/v1", tags=["Rules & Reference Data"])
 RULESET_SECTIONS = {"ALL", "VALIDATION", "HYGIENE", "MATCHING", "SCORING", "TOLERANCE"}
@@ -48,10 +50,11 @@ REFERENCE_REQUIREMENTS = {
     "INACTIVE_BANK_CUSTOMERS": {"customer_id", "first_name", "last_name", "address_std", "zip5", "customer_status"},
     "DO_NOT_MAIL": {"first_name", "last_name", "address_std", "zip5"},
     "PRIOR_RESPONDERS": {"first_name", "last_name", "address_std", "zip5", "response_date"},
+    "CLIENT_SUPPRESSION": {"first_name", "last_name", "address_std", "zip5"},
 }
 
-EXCLUSION_TYPES = {"POLICYHOLDERS", "DECEASED", "INACTIVE_BANK_CUSTOMERS", "DO_NOT_MAIL", "PRIOR_RESPONDERS"}
-EXCLUSION_MODELS = {"POLICYHOLDERS": Policyholder, "DECEASED": DeceasedRecord, "INACTIVE_BANK_CUSTOMERS": InactiveBankCustomer, "DO_NOT_MAIL": DoNotMailRecord, "PRIOR_RESPONDERS": PriorResponder}
+EXCLUSION_TYPES = {"POLICYHOLDERS", "DECEASED", "INACTIVE_BANK_CUSTOMERS", "DO_NOT_MAIL", "PRIOR_RESPONDERS", "CLIENT_SUPPRESSION"}
+EXCLUSION_MODELS = {"POLICYHOLDERS": Policyholder, "DECEASED": DeceasedRecord, "INACTIVE_BANK_CUSTOMERS": InactiveBankCustomer, "DO_NOT_MAIL": DoNotMailRecord, "PRIOR_RESPONDERS": PriorResponder, "CLIENT_SUPPRESSION": ClientSuppressionRecord}
 
 
 def _normalized_dataset_name(value: str) -> str:
@@ -127,6 +130,26 @@ class RulesetPayload(BaseModel):
                 raise ValueError("Rules must contain a valid JSON object") from exc
         if not isinstance(value, dict):
             raise ValueError("Rules must be an object")
+        return value
+
+    @field_validator("scoring_config")
+    @classmethod
+    def validate_scoring_config(cls, value: dict) -> dict:
+        boosts = value.get("attribute_boosts", {})
+        if not isinstance(boosts, dict):
+            raise ValueError("attribute_boosts must be a field=value to points mapping")
+        for selector, points in boosts.items():
+            if not isinstance(selector, str) or "=" not in selector:
+                raise ValueError("Record boosts must use field=value keys")
+            field_name, target = (part.strip() for part in selector.split("=", 1))
+            if field_name.lower() not in {"state", "city", "zip"} or not target:
+                raise ValueError("Record boosts support state, city, or zip5 values")
+            try:
+                score = float(points)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Record boost points must be numeric") from exc
+            if not math.isfinite(score):
+                raise ValueError("Record boost points must be finite")
         return value
 
     @field_validator("section_key")
@@ -217,6 +240,7 @@ def _serialize_reference(item: ReferenceVersion) -> dict:
     return {
         "id": item.id,
         "ref_type": item.ref_type,
+        "partner_id": item.partner_id,
         "product_code": item.product_code,
         "dataset_name": item.dataset_name,
         "version_number": item.version_number,
@@ -280,7 +304,7 @@ def _match_key(row: dict) -> str:
     return "|".join(_normalise(row.get(field)) for field in ("first_name", "last_name", "address_std", "zip5"))
 
 
-def _persist_exclusion_rows(db: Session, ref_type: str, reference_version_id: int, data: bytes, filename: str) -> None:
+def _persist_exclusion_rows(db: Session, ref_type: str, reference_version_id: int, data: bytes, filename: str, partner_id: int | None = None) -> None:
     frame = _read_reference(data, filename)
     rows = frame.to_dicts()
     if ref_type == "SUPPRESSION":
@@ -298,21 +322,31 @@ def _persist_exclusion_rows(db: Session, ref_type: str, reference_version_id: in
             db.add(DoNotMailRecord(reference_version_id=reference_version_id, first_name=row.get("first_name"), last_name=row.get("last_name"), address_std=row.get("address_std"), zip5=str(row.get("zip5") or ""), requested_date=row.get("requested_date"), match_key=_match_key(row), is_active=False))
         elif ref_type == "PRIOR_RESPONDERS":
             db.add(PriorResponder(reference_version_id=reference_version_id, first_name=row.get("first_name"), last_name=row.get("last_name"), address_std=row.get("address_std"), zip5=str(row.get("zip5") or ""), campaign_id=row.get("campaign_id"), response_date=row.get("response_date"), match_key=_match_key(row), is_active=False))
+        elif ref_type == "CLIENT_SUPPRESSION":
+            db.add(ClientSuppressionRecord(reference_version_id=reference_version_id, partner_id=partner_id, first_name=row.get("first_name"), last_name=row.get("last_name"), address_std=row.get("address_std"), zip5=str(row.get("zip5") or ""), added_date=row.get("added_date"), match_key=_match_key(row), is_active=False))
 
 
 def _set_exclusion_rows_active(db: Session, ref_type: str, reference_version_id: int, active: bool) -> None:
-    model = {"POLICYHOLDERS": Policyholder, "DECEASED": DeceasedRecord, "INACTIVE_BANK_CUSTOMERS": InactiveBankCustomer, "DO_NOT_MAIL": DoNotMailRecord, "PRIOR_RESPONDERS": PriorResponder}.get(ref_type)
+    model = EXCLUSION_MODELS.get(ref_type)
     if model:
         db.query(model).filter(model.reference_version_id == reference_version_id).update({"is_active": active}, synchronize_session=False)
 
 
 @router.get("/reference-data")
 def list_reference_versions(
-    _: User = Depends(require_roles("ADMIN", "DATA_OPS")),
+    current_user: User = Depends(require_roles("ADMIN", "DATA_OPS")),
     db: Session = Depends(get_db),
 ) -> list[dict]:
     versions = db.query(ReferenceVersion).order_by(ReferenceVersion.ref_type, ReferenceVersion.version_number.desc()).all()
-    return [_serialize_reference(item) for item in versions]
+    if current_user.role != "ADMIN":
+        allowed_partners = get_accessible_partner_ids(current_user)
+        if allowed_partners is not None:
+            versions = [item for item in versions if item.ref_type != "CLIENT_SUPPRESSION" or item.partner_id in allowed_partners]
+    serialized = [_serialize_reference(item) for item in versions]
+    for item, payload in zip(versions, serialized):
+        if item.ref_type == "CLIENT_SUPPRESSION":
+            payload["partner_id"] = client_suppression_owner(db, item)
+    return serialized
 
 
 @router.get("/suppression-products")
@@ -330,6 +364,7 @@ async def upload_reference_data(
     effective_from: str | None = Form(default=None),
     product_code: str | None = Form(default=None),
     dataset_name: str | None = Form(default=None),
+    partner_id: int | None = Form(default=None),
     current_user: User = Depends(require_roles("ADMIN", "DATA_OPS")),
     db: Session = Depends(get_db),
 ) -> dict:
@@ -338,6 +373,14 @@ async def upload_reference_data(
         raise HTTPException(status_code=400, detail=f"Unsupported reference type: {ref_type}")
     if ref_type == "INACTIVE_BANK_CUSTOMERS":
         raise HTTPException(status_code=400, detail="Inactive bank customer lists are no longer used for new runs")
+    if ref_type == "CLIENT_SUPPRESSION":
+        if not partner_id or not db.query(Partner.id).filter(Partner.id == partner_id).first():
+            raise HTTPException(status_code=400, detail="Select the partner that owns this client suppression list")
+        allowed_partners = get_accessible_partner_ids(current_user)
+        if allowed_partners is not None and partner_id not in allowed_partners:
+            raise HTTPException(status_code=403, detail="You do not have access to this partner's suppression lists")
+        if product_code:
+            raise HTTPException(status_code=400, detail="Client suppression lists are scoped to a partner, not a product")
     if current_user.role != "ADMIN" and ref_type not in EXCLUSION_TYPES:
         raise HTTPException(status_code=403, detail="Only Admin users can upload postal reference data")
     product_code = _validated_product_code(db, product_code)
@@ -359,11 +402,17 @@ async def upload_reference_data(
     if not data:
         raise HTTPException(status_code=400, detail="Reference file is empty")
 
-    current = db.query(ReferenceVersion).filter(ReferenceVersion.ref_type == ref_type).order_by(ReferenceVersion.version_number.desc()).first()
+    current_query = db.query(ReferenceVersion).filter(ReferenceVersion.ref_type == ref_type)
+    if ref_type == "CLIENT_SUPPRESSION":
+        current_query = current_query.filter(ReferenceVersion.partner_id == partner_id, ReferenceVersion.dataset_name == dataset_name)
+    current = current_query.order_by(ReferenceVersion.version_number.desc()).first()
     version = (current.version_number + 1) if current else 1
     record_count, errors = _validate_reference(ref_type, data, file.filename or "reference.csv")
     safe_name = re.sub(r"[^A-Za-z0-9_.-]", "_", file.filename or f"{ref_type.lower()}.csv")
-    storage_uri = storage_client.put_bytes(f"reference/{ref_type.lower()}/v{version}_{safe_name}", data)
+    object_key = f"reference/{ref_type.lower()}/v{version}_{safe_name}"
+    if ref_type == "CLIENT_SUPPRESSION":
+        object_key = f"partners/{partner_id}/{object_key}"
+    storage_uri = storage_client.put_bytes(object_key, data)
     try:
         effective = datetime.fromisoformat(effective_from) if effective_from else datetime.now(timezone.utc)
     except ValueError:
@@ -371,6 +420,7 @@ async def upload_reference_data(
 
     item = ReferenceVersion(
         ref_type=ref_type,
+        partner_id=partner_id if ref_type == "CLIENT_SUPPRESSION" else None,
         product_code=product_code,
         dataset_name=dataset_name,
         version_number=version,
@@ -387,14 +437,14 @@ async def upload_reference_data(
     db.add(item)
     db.flush()
     if not errors and ref_type in EXCLUSION_TYPES:
-        _persist_exclusion_rows(db, ref_type, item.id, data, file.filename or "reference.csv")
+        _persist_exclusion_rows(db, ref_type, item.id, data, file.filename or "reference.csv", partner_id)
     log_audit(db, user_id=current_user.id, action="REFERENCE_DATA_UPLOADED", entity_type="REFERENCE_VERSION", entity_id=item.id, new_value={"ref_type": ref_type, "product_code": product_code, "dataset_name": dataset_name, "version": version, "status": item.status, "record_count": record_count})
     approval_request_id: int | None = None
     if ref_type in EXCLUSION_TYPES and not errors:
         request = ApprovalRequest(
             entity_type="SUPPRESSION_LIST",
             entity_id=str(item.id),
-            payload_json={"reference_version_id": item.id, "ref_type": ref_type, "product_code": product_code, "dataset_name": dataset_name, "version": version, "maker_role": current_user.role},
+            payload_json={"reference_version_id": item.id, "ref_type": ref_type, "product_code": product_code, "partner_id": partner_id, "dataset_name": dataset_name, "version": version, "maker_role": current_user.role},
             status="PENDING",
             maker_id=current_user.id,
         )
@@ -498,6 +548,8 @@ def _publish_reference_version(db: Session, item: ReferenceVersion, publisher: U
     previous_query = db.query(ReferenceVersion).filter(ReferenceVersion.ref_type == item.ref_type, ReferenceVersion.status == "PUBLISHED")
     if item.ref_type not in GLOBAL_SAFEGUARD_TYPES:
         previous_query = previous_query.filter(ReferenceVersion.product_code == item.product_code, ReferenceVersion.dataset_name == item.dataset_name)
+    if item.ref_type == "CLIENT_SUPPRESSION":
+        previous_query = previous_query.filter(ReferenceVersion.partner_id == item.partner_id)
     previous = previous_query.all()
     for version in previous:
         version.status = "RETIRED"
@@ -567,7 +619,10 @@ def _ops_can_review_suppression(db: Session, user: User, request: ApprovalReques
     allowed_partners = get_accessible_partner_ids(user)
     if allowed_partners is None:
         return True
-    product_code = (request.payload_json or {}).get("product_code")
+    payload = request.payload_json or {}
+    if payload.get("ref_type") == "CLIENT_SUPPRESSION":
+        return payload.get("partner_id") in allowed_partners
+    product_code = payload.get("product_code")
     if not product_code:
         return False
     partner_ids = {partner_id for (partner_id,) in db.query(Campaign.partner_id).filter(func.upper(func.trim(Campaign.product_code)) == product_code).distinct().all()}

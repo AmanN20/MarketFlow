@@ -1,12 +1,14 @@
+import {useState} from "react";
 import {Filter, SlidersHorizontal} from "lucide-react";
 
 export type Settings = {seed_id?:number;quantity?:number;interval?:number;cap_mode?:string;media_id?:number;campaign_id?:number;campaign_ids?:number[];max_member_records?:number;prefix?:string;suffix?:string;population_id?:number;layout_id?:number; list_ids?:number[];ruleset_id?:number;threshold_ruleset_id?:number;mode?:string; states?:string[]; action?:string; reference_id?:number};
 export type Widget = {id:number; step:string; name:string; category:string; status:string; version:number; partner_id:number|null; settings:Settings};
-type Reference = {id:number; type:string; name:string|null; file:string|null; rows:number; version:number; product:string|null};
+type Reference = {id:number; type:string; name:string|null; file:string|null; rows:number; version:number; product:string|null; partner_id?:number|null};
 type Threshold = {partner_id:number|null;step_name:string;metric_name:string;warn_threshold_pct:number;stop_threshold_pct:number};
 type Rule = {id:number;version:number;display_name?:string;partner_id?:number|null;section_key?:"ALL"|"VALIDATION"|"HYGIENE"|"MATCHING"|"SCORING"|"TOLERANCE";tolerance_rules?:Threshold[]} & Partial<Record<"HYGIENE"|"POST_AUDIT"|"VALIDATION"|"DEDUPLICATION"|"MATCH_KEY"|"SELECTION", Record<string,unknown>>>;
 export type Configuration = {
   client_instructions:Record<string,unknown>;
+  valid_states:{name:string;code:string}[];
   seed_files:{id:number;rows:number;filename:string}[];
   media_links:{id:number;rows:number;filename:string}[];
   member_populations:{id:number;rows:number;filename:string}[];
@@ -29,12 +31,15 @@ function Values({values}:{values:Record<string,unknown>}) {
 }
 function refLabel(r:Reference){return (r.name||r.file||r.type)+" · v"+r.version+" · "+(r.product||"Global")+" · "+r.rows.toLocaleString()+" rows";}
 
-export default function WidgetInspector({widget,config,settings,onChange,description,intakeLayoutId,partnerId}:{
-  widget:Widget;config:Configuration;settings:Settings;onChange:(s:Settings)=>void;description:string;intakeLayoutId?:number;partnerId?:number;
+export default function WidgetInspector({widget,config,settings,onChange,description,intakeLayoutId,partnerId,selectedCampaignId,onRefresh}:{
+  widget:Widget;config:Configuration;settings:Settings;onChange:(s:Settings)=>void;description:string;intakeLayoutId?:number;partnerId?:number;selectedCampaignId?:number;onRefresh?:()=>void;
 }) {
+  const [seedUploadFile,setSeedUploadFile]=useState<File|null>(null);
+  const [seedUploadBusy,setSeedUploadBusy]=useState(false);
+  const [seedUploadMessage,setSeedUploadMessage]=useState("");
   const step=widget.step;
-  const ruleStep=["HYGIENE","VALIDATION","MATCH_KEY","DEDUPLICATION","SELECTION","TOLERANCE"].includes(step);
-  const neededSection=step==="TOLERANCE"?"TOLERANCE":(["VALIDATION","POST_AUDIT"].includes(step)?"VALIDATION":step==="HYGIENE"?"HYGIENE":["MATCH_KEY","DEDUPLICATION"].includes(step)?"MATCHING":"SCORING");
+  const ruleStep=["HYGIENE","VALIDATION","MEMBER_MATCH","DEDUPLICATION","SELECTION","TOLERANCE"].includes(step);
+  const neededSection=step==="TOLERANCE"?"TOLERANCE":(["VALIDATION","POST_AUDIT"].includes(step)?"VALIDATION":step==="HYGIENE"?"HYGIENE":["MATCH_KEY","MEMBER_MATCH","DEDUPLICATION"].includes(step)?"MATCHING":"SCORING");
   const availableRulesets=config.rulesets.filter(r=>(r.section_key||"ALL")==="ALL"||r.section_key===neededSection)
     .filter(r=>r.partner_id==null||r.partner_id===partnerId);
   const availableThresholdRulesets=config.rulesets.filter(r=>(r.section_key||"ALL")==="ALL"||r.section_key==="TOLERANCE")
@@ -47,18 +52,43 @@ export default function WidgetInspector({widget,config,settings,onChange,descrip
   const values=Object.fromEntries(Object.entries(rule?.[step as "HYGIENE"]||{}).filter(([key])=>!/^\d+$/.test(key)));
   const refs=config.references.filter(r=>r.type===(step==="MEMBER_MATCH"?"POLICYHOLDERS":step));
   const rules=step==="TOLERANCE"?(rule?.section_key==="TOLERANCE"?(rule.tolerance_rules||[]).filter(t=>t.partner_id===partnerId||t.partner_id===null).map(t=>({step:t.step_name,metric:t.metric_name,warn:t.warn_threshold_pct,stop:t.stop_threshold_pct,scope:t.partner_id===null?"Global":"Partner"})):config.tolerances):config.tolerances.filter(t=>t.step.toUpperCase()===step);
-  const campaigns=["SUPPRESSION","SELECTION","STATE_FILTER"].includes(step);
-  const source=step==="UNIVERSE"?"Member populations":step==="MEDIA_LINK"?"Campaigns & media links":step==="SEED_BUILD"?"Test addresses":step==="SPOKEN_KEY"?"Pipeline configuration":step==="INTAKE"||step==="FILE_STANDARDISATION"?"Layouts & File Uploads":step==="HYGIENE"||step==="CASS"?"Address hygiene":step==="NCOA"||step==="POST_AUDIT"?"Post-hygiene audit":step==="SUPPRESSION"?"Suppression Management":step==="STATE_FILTER"?"Campaigns":step==="OUTPUT"?"Run Monitoring & Downloads":"Rules & Reference Data";
+  const campaigns=step==="SELECTION";
+  const targetCampaigns=config.campaigns.filter(c=>selectedCampaignId==null||c.id===selectedCampaignId);
+  const source=step==="UNIVERSE"?"Member populations":step==="MEDIA_LINK"?"Campaigns & media links":step==="SEED_BUILD"?"SD file records":step==="SPOKEN_KEY"?"Pipeline configuration":step==="INTAKE"||step==="FILE_STANDARDISATION"?"Layouts & File Uploads":step==="HYGIENE"||step==="CASS"?"Address hygiene":step==="NCOA"||step==="POST_AUDIT"?"Post-hygiene audit":step==="SUPPRESSION"?"Global drops":step==="CLIENT_SUPPRESSION"?"Partner opt-outs & JIT lists":step==="STATE_FILTER"?"Campaign target states":step==="DEDUPLICATION"?"Matching rules":step==="OUTPUT"?"Run Monitoring & Downloads":"Rules & Reference Data";
   return <section className="pd-inspector">
     <header><span className="pd-symbol">{step==="STATE_FILTER"?<Filter/>:<SlidersHorizontal/>}</span><div><h3>{widget.name}</h3><small>{source}</small></div></header>
     <p>{description}</p>
     {step==="SEED_BUILD" && <>
-      <label>Published test addresses<select value={settings.seed_id||""} onChange={e=>onChange({quantity:1,interval:1,cap_mode:"inside",...settings,seed_id:Number(e.target.value)||undefined})}>
-        <option value="">Select a file</option>{config.seed_files.map(s=><option key={s.id} value={s.id}>{s.filename} / v{s.id} / {s.rows} addresses</option>)}</select></label>
-      {settings.seed_id && <><label>Maximum test copies<input type="number" min="1" value={settings.quantity??1} onChange={e=>onChange({...settings,quantity:Number(e.target.value)})}/></label>
-      <label>Insert one test copy after this many customer letters<input type="number" min="1" value={settings.interval??1} onChange={e=>onChange({...settings,interval:Number(e.target.value)})}/></label>
-      <label>Campaign mailing quantity<select value={settings.cap_mode||"inside"} onChange={e=>onChange({...settings,cap_mode:e.target.value})}><option value="inside">Include test copies in the total</option><option value="additional">Add test copies to the customer total</option></select></label>
-      <p>Any remaining test copies go at the end of the file.</p></>}
+      <p>Upload and publish an SD CSV here. Its records enter at the start of the run and pass through the same validation, address, member, state, and suppression checks as other records.</p>
+      <label>Upload SD CSV<input type="file" accept=".csv,text/csv" disabled={seedUploadBusy||!partnerId} onChange={event=>{setSeedUploadFile(event.target.files?.[0]||null);setSeedUploadMessage("")}}/></label>
+      <button type="button" disabled={!seedUploadFile||seedUploadBusy||!partnerId} onClick={async()=>{
+        if(!seedUploadFile||!partnerId)return;
+        setSeedUploadBusy(true);setSeedUploadMessage("");
+        try {
+          const headers={Authorization:"Bearer "+(sessionStorage.getItem("mf_token")||"")};
+          const body=new FormData();body.append("file",seedUploadFile);
+          const uploaded=await fetch(`/api/v1/config-files/seed-addresses/${partnerId}`,{method:"POST",headers,body});
+          const draft=await uploaded.json();
+          if(!uploaded.ok)throw new Error(draft.detail||"Could not upload the SD file.");
+          const published=await fetch(`/api/v1/config-files/seed-addresses/${partnerId}/${draft.id}/publish`,{method:"POST",headers});
+          const result=await published.json();
+          if(!published.ok)throw new Error(result.detail||"Could not publish the SD file.");
+          onChange({...settings,seed_id:result.id,quantity:1,interval:1,cap_mode:"inside"});
+          setSeedUploadFile(null);setSeedUploadMessage(`${result.filename} published and selected (${result.rows} records).`);
+          await onRefresh?.();
+        } catch(error) {
+          setSeedUploadMessage(error instanceof Error?error.message:"SD file upload failed.");
+        } finally {setSeedUploadBusy(false)}
+      }}>{seedUploadBusy?"Uploading and publishing…":"Upload and publish SD file"}</button>
+      {seedUploadMessage&&<p role="status">{seedUploadMessage}</p>}
+      <p>CSV headers: first_name, last_name, address_1, city, state, zip. dob and last_mailed_date are optional. Only passing SD records enter the mail file; rejected records remain in the rejects output.</p>
+      <label>Published SD file<select value={settings.seed_id||""} onChange={e=>onChange({quantity:1,interval:1,cap_mode:"inside",...settings,seed_id:Number(e.target.value)||undefined})}>
+        <option value="">Select a published SD file</option>{config.seed_files.map(s=><option key={s.id} value={s.id}>{s.filename} / v{s.id} / {s.rows} records</option>)}</select></label>
+      {!config.seed_files.length && <p>No SD files are published for this partner. Open the SD file records source to upload one.</p>}
+      {settings.seed_id && <><label>Maximum SD records<input type="number" min="1" value={settings.quantity??1} onChange={e=>onChange({...settings,quantity:Number(e.target.value)})}/></label>
+      <label>Place one SD record after this many mail records<input type="number" min="1" value={settings.interval??1} onChange={e=>onChange({...settings,interval:Number(e.target.value)})}/></label>
+      <label>Campaign mailing quantity<select value={settings.cap_mode||"inside"} onChange={e=>onChange({...settings,cap_mode:e.target.value})}><option value="inside">Count SD records within the campaign limit</option><option value="additional">Add SD records after the customer quantity</option></select></label>
+      <p>SD records rejected by the pipeline are written to the rejects output. Passing SD records are placed at the selected interval; extras are placed at the end.</p></>}
     </>}
     {step==="MEDIA_LINK" && <>
       <p>Choose one campaign for this pipeline. Its campaign code and offer code will be attached to every record.</p>
@@ -90,17 +120,17 @@ export default function WidgetInspector({widget,config,settings,onChange,descrip
       {!config.layouts.length && <p>No published partner layout is available. Intake needs an approved layout before a run can start.</p>}
     </>}
     {ruleStep && step!=="HYGIENE" && <>
-      <label>{step==="TOLERANCE"?"Published threshold ruleset":"Published ruleset"}<select value={settings.ruleset_id||""} onChange={e=>onChange({...settings,ruleset_id:Number(e.target.value)||undefined})}>
-        <option value="">Effective at intake{config.ruleset?" · currently v"+config.ruleset:""}</option>{availableRulesets.map(r=><option key={r.id} value={r.id}>Pin {r.display_name||`v${r.version}`}{r.section_key&&r.section_key!=="ALL"?` · ${r.section_key.toLowerCase()}`:""}</option>)}</select></label>
+      <label>{step==="TOLERANCE"?"Published threshold ruleset":["MEMBER_MATCH","DEDUPLICATION"].includes(step)?"Match key configuration":"Published ruleset"}<select value={settings.ruleset_id||""} onChange={e=>onChange({...settings,ruleset_id:Number(e.target.value)||undefined})}>
+        <option value="">{["MEMBER_MATCH","DEDUPLICATION"].includes(step)?"Use effective match key":"Effective at intake"}{!["MEMBER_MATCH","DEDUPLICATION"].includes(step)&&config.ruleset?" · currently v"+config.ruleset:""}</option>{availableRulesets.map(r=><option key={r.id} value={r.id}>{["MEMBER_MATCH","DEDUPLICATION"].includes(step)?(r.display_name||`Matching v${r.version}`):`Pin ${r.display_name||`v${r.version}`}`}{r.section_key&&r.section_key!=="ALL"?` · ${r.section_key.toLowerCase()}`:""}</option>)}</select></label>
       {step==="VALIDATION" && <><label>Published threshold ruleset<select value={settings.threshold_ruleset_id||""} onChange={e=>onChange({...settings,threshold_ruleset_id:Number(e.target.value)||undefined})}>
         <option value="">Use effective threshold rules</option>{availableThresholdRulesets.map(r=><option key={r.id} value={r.id}>Pin {r.display_name||`v${r.version}`}{r.section_key&&r.section_key!=="ALL"?` · ${r.section_key.toLowerCase()}`:" · combined legacy thresholds"}</option>)}</select></label>
         {thresholdRule && <details open><summary>Thresholds · {thresholdRule.display_name}</summary>{(thresholdRule.tolerance_rules||[]).filter(t=>t.partner_id===partnerId||t.partner_id===null).map((t,i)=><p key={i}>{t.step_name} / {t.metric_name} · warn {t.warn_threshold_pct}% / stop {t.stop_threshold_pct}%</p>)}</details>}
         {!availableThresholdRulesets.some(r=>r.section_key==="TOLERANCE") && <p>No published threshold rulesets are available for this partner. Publish one under Business Rules → Threshold rules.</p>}</>}
-      <h4>Configured values{rule?" · v"+rule.version:""}</h4>
-      {Object.keys(values).length?<Values values={values}/>:<p>{rule?"No overrides in this ruleset.":"No effective ruleset available."}</p>}
+      {!(["MEMBER_MATCH","DEDUPLICATION"].includes(step)) && <><h4>Configured values{rule?" · v"+rule.version:""}</h4>
+      {Object.keys(values).length?<Values values={values}/>:<p>{rule?"No overrides in this ruleset.":"No effective ruleset available."}</p>}</>}
       {step==="HYGIENE" && <details><summary>Standardisation defaults</summary><Values values={config.hygiene_defaults}/></details>}
     </>}
-    {["CASS","NCOA","MEMBER_MATCH"].includes(step) && <>
+    {["CASS","NCOA"].includes(step) && <>
       <label>Published reference data<select value={settings.reference_id||""} onChange={e=>onChange({...settings,reference_id:Number(e.target.value)||undefined})}><option value="">Use active data at intake</option>
         {refs.map(r=><option key={r.id} value={r.id}>{refLabel(r)}</option>)}</select></label>
       {refs.filter(r=>!settings.reference_id||r.id===settings.reference_id).map(r=><p key={r.id}>{refLabel(r)}</p>)}
@@ -108,19 +138,41 @@ export default function WidgetInspector({widget,config,settings,onChange,descrip
       {step==="CASS" && <p>The CASS lookup uses the cleaned address, city, state, and ZIP5. Matching reference rows provide deliverability status and ZIP+4; address corrections are applied when supplied by the reference.</p>}
       {step==="NCOA" && <p>When the person and previous address match an NCOA mover record, their address, city, state, and ZIP+4 are updated to the new address. The post-hygiene audit then evaluates the updated record.</p>}
     </>}
-    {step==="MEMBER_MATCH" && <label>Member eligibility<select value={settings.action||"classify"} onChange={e=>onChange({...settings,action:e.target.value})}><option value="classify">Keep members and prospects</option><option value="exclude_members">Exclude all matched members</option><option value="exclude_product_owners">Exclude campaign product owners</option></select></label>}
+    {step==="DEDUPLICATION" && <p>Duplicate keys are generated from the matching configuration selected above. One record survives for each key; duplicates in the same file and previously mailed campaign records are removed.</p>}
     {step==="STATE_FILTER" && <>
-      <label>Filter mode<select value={settings.mode||"campaign"} onChange={e=>onChange(e.target.value==="campaign"?{}:{...settings,mode:e.target.value})}><option value="campaign">Use campaign target states</option><option value="include">Include states</option><option value="exclude">Exclude states</option></select></label>
-      {settings.mode && <><label>States<select value="" onChange={e=>onChange({...settings,states:[...(settings.states||[]),e.target.value]})}><option value="">Add a state</option>{states.filter(s=>!settings.states?.includes(s)).map(s=><option key={s}>{s}</option>)}</select></label>
-      <div className="pd-chips">{settings.states?.map(s=><button key={s} onClick={()=>onChange({...settings,states:settings.states?.filter(x=>x!==s)})}>{s} ×</button>)}</div></>}
+      <h4>Campaign target states</h4>
+      <p>The run keeps records from the selected campaign’s target states. A campaign with no state targets allows all valid states.</p>
+      {targetCampaigns.length?targetCampaigns.map(c=><div className="pd-state-campaign" key={c.id}><strong>{c.name}</strong><span>{c.states?.length?c.states.join(", "):"All valid states"}</span></div>):<p>No campaigns are configured for this partner.</p>}
+      <details open><summary>Valid U.S. state codes · {config.valid_states.length} states and DC</summary>
+        <p>Incoming state values must use one of these two-letter postal codes.</p>
+        <div className="pd-state-grid">{config.valid_states.map(state=><span className="pd-state-code" key={state.code}><strong>{state.code}</strong><small>{state.name}</small></span>)}</div>
+      </details>
     </>}
     {step==="SUPPRESSION" && <>
-      <h4>Mandatory global lists</h4>{config.references.filter(r=>!r.product && ["DECEASED","DO_NOT_MAIL"].includes(r.type)).map(r=><p key={r.id}>{refLabel(r)}</p>)}
-      <fieldset><legend>Additional approved lists</legend>{config.references.filter(r=>["PRIOR_RESPONDERS","POLICYHOLDERS"].includes(r.type)).map(r=><label key={r.id} className="pd-list-option"><input type="checkbox" checked={settings.list_ids?.includes(r.id)||false} onChange={e=>onChange({list_ids:e.target.checked?[...(settings.list_ids||[]),r.id]:(settings.list_ids||[]).filter(id=>id!==r.id)})}/>{refLabel(r)}</label>)}</fieldset>
+      <details open><summary>Published suppression lists</summary>
+        <p>Deceased and do-not-mail safeguards are always applied. Select any additional lists for this pipeline.</p>
+        <fieldset><legend>Available lists</legend>{config.references.filter(r=>["DECEASED","DO_NOT_MAIL","PRIOR_RESPONDERS","POLICYHOLDERS"].includes(r.type)).map(r=>{
+          const mandatory=["DECEASED","DO_NOT_MAIL"].includes(r.type);
+          return <label key={r.id} className="pd-list-option"><input type="checkbox" disabled={mandatory} checked={mandatory||settings.list_ids?.includes(r.id)||false} onChange={e=>onChange({list_ids:e.target.checked?[...(settings.list_ids||[]),r.id]:(settings.list_ids||[]).filter(id=>id!==r.id)})}/>
+            <span><strong>{r.type.replace(/_/g," ")}{mandatory?" · required":""}</strong><br/><small>{refLabel(r)}</small></span></label>;
+        })}{!config.references.some(r=>["DECEASED","DO_NOT_MAIL","PRIOR_RESPONDERS","POLICYHOLDERS"].includes(r.type))&&<p>No published suppression lists are available for this partner.</p>}</fieldset>
+      </details>
       <h4>Product exclusions · run ruleset</h4>{config.exclusions.length?config.exclusions.map((x,i)=><Values key={i} values={{Product:x.product,"Excluded states":x.states,"Contact cooldown (days)":x.days}}/>):<p>No exclusions configured for this partner’s campaign products.</p>}
     </>}
+    {step==="CLIENT_SUPPRESSION" && <>
+      <p>Remove records found in the selected partner-owned do-not-mail, opt-out, or just-in-time files. These lists are separate from the required global drops.</p>
+      <button type="button" onClick={onRefresh} disabled={!onRefresh}>Refresh published lists</button>
+      <fieldset><legend>Published client suppression lists</legend>
+        {config.references.filter(r=>r.type==="CLIENT_SUPPRESSION"&&r.partner_id===partnerId).map(r=>{
+          const selected=settings.list_ids?.includes(r.id)||false;
+          return <label key={r.id} className="pd-list-option"><input type="checkbox" checked={selected} onChange={e=>onChange({...settings,list_ids:e.target.checked?[...(settings.list_ids||[]),r.id]:(settings.list_ids||[]).filter(id=>id!==r.id)})}/>
+            <span><strong>{r.name||"Client suppression list"} · v{r.version}</strong><br/><small>{r.rows.toLocaleString()} records · uploaded file {r.file||"—"}</small></span></label>;
+        })}
+        {!config.references.some(r=>r.type==="CLIENT_SUPPRESSION"&&r.partner_id===partnerId)&&<p>No published client lists for this partner. Upload and approve one in Suppression Lists.</p>}
+      </fieldset>
+    </>}
     {campaigns && <><h4>Campaign settings</h4>{config.campaigns.length?config.campaigns.map(c=><details key={c.id} open><summary>{c.name} · {c.product}</summary><Values values={{"Campaign code":c.campaign_code,"Offer code":c.offer_code,"Target states":c.states?.length?c.states:"All states","Mail quantity":c.cap,"Control group":c.control_pct+"%","Drop date":c.drop_date,"Run schedule":c.schedule||"Manual"}}/></details>):<p>No campaigns configured for this partner.</p>}</>}
-    {["NCOA","STATE_FILTER"].includes(step) && Object.keys(config.client_instructions).length>0 && <details open><summary>Published client instructions</summary><Values values={config.client_instructions}/></details>}
+    {step==="NCOA" && Object.keys(config.client_instructions).length>0 && <details open><summary>Published client instructions</summary><Values values={config.client_instructions}/></details>}
     {step==="OUTPUT" && <Values values={config.outputs}/>}
     {step==="TOLERANCE" && <>{!rules.length && <p>No thresholds configured for this ruleset. Create and publish them under Business Rules → Threshold rules.</p>}{rules.length>0 && <details open><summary>Tolerance gates · {settings.ruleset_id?rule?.display_name:"effective baseline"}</summary>{rules.map((t,i)=><p key={i}>{t.step} / {t.scope} · {t.metric} · warn {t.warn}% / stop {t.stop}%</p>)}</details>}</>}
   </section>;

@@ -43,7 +43,7 @@ from app.services.match_key import generate_match_key
 from app.services.ncoa import process_ncoa_records
 from app.services.notifications import notify_run_event
 from app.services.storage import storage_client
-from app.services.suppression import build_match_key, suppress_run
+from app.services.suppression import suppress_client_records, suppress_run
 from app.services.pipelines import stage_settings
 from app.services.pipeline_stages import DEFAULT_STEPS, ordered_steps
 from app.services.tolerance import evaluate_run_tolerances
@@ -170,10 +170,12 @@ def _record_dict(record: ProspectRecord) -> dict:
         "first_name": record.first_name,
         "last_name": record.last_name,
         "address_1": record.address_1,
+        "address_std": record.address_1,
         "address_2": record.address_2,
         "city": record.city,
         "state": record.state,
         "zip": record.zip_code,
+        "zip5": (record.zip_code or "").split("-", 1)[0],
         "dob": record.dob,
         "last_mailed_date": record.last_mailed_date,
     }
@@ -254,8 +256,7 @@ def _run_selection(db, run: Run, campaign: Campaign, ruleset: RulesetVersion, *,
     preferred_states = {str(value).upper() for value in config.get("preferred_states", [])}
     state_boost = float(config.get("state_boost", 0))
     age_bands = config.get("age_bands", [])
-    partner_boosts = config.get("partner_boosts", {})
-    partner_boost = float(partner_boosts.get(str(run.partner_id), partner_boosts.get(str(run.partner_id), 0)))
+    attribute_boosts = config.get("attribute_boosts", {})
     try:
         scoring_date = date.fromisoformat((campaign.drop_date or "")[:10])
     except ValueError:
@@ -272,12 +273,23 @@ def _run_selection(db, run: Run, campaign: Campaign, ruleset: RulesetVersion, *,
             (scoring_date.month, scoring_date.day) < (birth_date.month, birth_date.day)
         )
 
+    def stable_record_key(record: ProspectRecord) -> str:
+        if record.match_key:
+            return str(record.match_key).strip().upper()
+        return "|".join(" ".join(str(value or "").upper().split()) for value in (
+            record.first_name, record.last_name, record.address_1, record.address_2,
+            record.city, record.state, (record.zip_code or "").split("-", 1)[0][:5], record.dob,
+        ))
+
+    def stable_hash(purpose: str, record: ProspectRecord) -> str:
+        material = f"{purpose}:{campaign.id}:{stable_record_key(record)}"
+        return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
     def control_group(record: ProspectRecord) -> bool:
         percentage = max(0.0, min(100.0, float(campaign.control_group_pct or 0)))
         if percentage <= 0:
             return False
-        stable_key = record.match_key or record.id
-        bucket = int(hashlib.sha256(stable_key.encode("utf-8")).hexdigest()[:8], 16) % 10_000
+        bucket = int(stable_hash("control", record)[:8], 16) % 10_000
         return bucket < round(percentage * 100)
 
     for record in records:
@@ -287,9 +299,27 @@ def _run_selection(db, run: Run, campaign: Campaign, ruleset: RulesetVersion, *,
         if state in preferred_states:
             score += state_boost
             segments.append(f"STATE_{state}")
-        score += partner_boost
-        if partner_boost:
-            segments.append(f"PARTNER_{run.partner_id}")
+        values = {
+            "state": state,
+            "city": " ".join(str(record.city or "").upper().split()),
+            "zip": str(record.zip_code or "").split("-", 1)[0].strip()[:5],
+        }
+        if isinstance(attribute_boosts, dict):
+            for selector, points in attribute_boosts.items():
+                if not isinstance(selector, str) or "=" not in selector:
+                    continue
+                field, target = (part.strip() for part in selector.split("=", 1))
+                field = field.lower()
+                if field not in values or not target:
+                    continue
+                current = values[field]
+                compare_target = target.upper() if field != "zip" else target
+                if current == compare_target:
+                    try:
+                        score += float(points)
+                    except (TypeError, ValueError):
+                        continue
+                    segments.append(f"ATTRIBUTE_{field.upper()}")
         age = age_for(record)
         for band in age_bands:
             minimum = band.get("min_age")
@@ -300,7 +330,7 @@ def _run_selection(db, run: Run, campaign: Campaign, ruleset: RulesetVersion, *,
                 break
         record.propensity_score = score
         record._selection_segments = segments
-    ranked = sorted(records, key=lambda item: (item.propensity_score or 0, item.id), reverse=True)
+    ranked = sorted(records, key=lambda item: (-(item.propensity_score or 0), stable_hash("rank", item)))
     mailed_count = control_count = over_cap_count = 0
     for index, record in enumerate(ranked):
         record.decile = min((index * 10 // max(len(ranked), 1)) + 1, 10)
@@ -771,6 +801,17 @@ def execute_pipeline(run_id: str) -> dict:
             )
             db.commit()
 
+        def execute_client_suppression():
+            started = time.monotonic()
+            summary = suppress_client_records(db, run_id=run.id, partner_id=run.partner_id)
+            _checkpoint(db, run, "CLIENT_SUPPRESSION", counts={
+                "in_count": summary.in_count,
+                "passed_count": summary.passed_count,
+                "changed_count": 0,
+                "rejected_count": summary.suppressed_count,
+            }, started=started)
+            db.commit()
+
         def execute_tolerance():
             started = time.monotonic()
             survivors = db.query(ProspectRecord.id).filter_by(run_id=run.id, status="PASSED").count()
@@ -799,6 +840,8 @@ def execute_pipeline(run_id: str) -> dict:
         widgets = stage_settings(db, version)
 
         seed_config = widgets.get("SEED_BUILD")
+        if not seed_config or not seed_config.get("seed_id"):
+            seed_config = None
         seed_file = db.get(SeedAddressFile, seed_config["seed_id"]) if seed_config else None
         population = None
         if "UNIVERSE" in steps:
@@ -811,15 +854,14 @@ def execute_pipeline(run_id: str) -> dict:
                 run_id=run.id, step_name="MEMBER_INPUT")}
             records = _passed_records(db, run.id)
             max_member_records = widgets.get("UNIVERSE", {}).get("max_member_records", 1000)
-            campaign_product = (run.product_code or "").strip().upper()
+            match_config = widget_rules("MATCH_KEY").match_key_config_json or {}
             survivors = {}
             memberships = {}
             merged = 0
-            existing_target_product = 0
             over_member_limit = 0
             added_member_records = 0
             for record in records:
-                key = build_match_key(_record_dict(record))
+                key = generate_match_key(_record_dict(record), match_config).match_key
                 origin = inputs.get(record.id)
                 if origin:
                     memberships.setdefault(key, []).append(origin)
@@ -837,17 +879,12 @@ def execute_pipeline(run_id: str) -> dict:
             for record in records:
                 if record.status != "PASSED":
                     continue
-                matches = memberships.get(build_match_key(_record_dict(record)), [])
+                matches = memberships.get(generate_match_key(_record_dict(record), match_config).match_key, [])
                 products = sorted({str(member.get("product", "")).strip().upper() for member in matches if member.get("product")})
                 audience_type = "EXISTING_CUSTOMER" if products else "PROSPECT"
                 is_member_only_record = inputs.get(record.id) is not None
                 reason = None
-                if campaign_product and campaign_product in products:
-                    reason = "ALREADY_OWNS_CAMPAIGN_PRODUCT"
-                    record.status = "SUPPRESSED"
-                    record.final_step = "UNIVERSE"
-                    existing_target_product += 1
-                elif is_member_only_record and products:
+                if is_member_only_record and products:
                     if added_member_records >= max_member_records:
                         reason = "UNIVERSE_MEMBER_LIMIT"
                         record.status = "OVER_CAP"
@@ -865,36 +902,42 @@ def execute_pipeline(run_id: str) -> dict:
                     "member_added_from_population": bool(is_member_only_record and not reason),
                 }, status=record.status, reason=reason)
             _checkpoint(db, run, "UNIVERSE", counts={"in_count": len(records),
-                        "passed_count": len(records) - merged - existing_target_product - over_member_limit,
+                        "passed_count": len(records) - merged - over_member_limit,
                         "changed_count": added_member_records,
-                        "rejected_count": merged + existing_target_product + over_member_limit}, started=started)
+                        "rejected_count": merged + over_member_limit}, started=started)
             db.commit()
 
         def widget_rules(step):
-            widget = widgets.get(step)
-            if widget and widget.get("ruleset_id"):
-                return db.get(RulesetVersion, widget["ruleset_id"])
+            widget = widgets.get(step, {})
+            selected_ruleset_id = widget.get("ruleset_id")
+            if step == "MATCH_KEY":
+                selected_ruleset_id = widgets.get("MEMBER_MATCH", {}).get("ruleset_id") or selected_ruleset_id
+            if selected_ruleset_id:
+                return db.get(RulesetVersion, selected_ruleset_id)
             return ruleset
 
         def execute_state_filter():
             started = time.monotonic()
-            settings = widgets.get("STATE_FILTER", {})
-            if flags.get("state_mode") == "disabled":
-                settings = {"states": []}
-            elif flags.get("state_mode") in ("include", "exclude"):
-                settings = {"states": flags["states"], "mode": flags["state_mode"]}
-            states = set(settings.get("states", run.campaign_target_states_json or []))
+            states = {
+                str(value).strip().upper()
+                for value in (run.campaign_target_states_json or campaign.target_states_json or [])
+                if str(value).strip()
+            }
             records = _passed_records(db, run.id)
             rejected = 0
             for record in records:
-                included = (record.state or "").strip().upper() in states
-                if states and included != (settings.get("mode", "include") == "include"):
+                state = (record.state or "").strip().upper()
+                if states and state not in states:
                     record.status = "SUPPRESSED"
                     record.reason_code = "STATE_FILTER_EXCLUDED"
                     record.reason_codes_json = [record.reason_code]
                     record.final_step = "STATE_FILTER"
                     rejected += 1
-                _lineage(db, record, "STATE_FILTER", {}, {"pipeline_version_id": version.id, "state": record.state},
+                _lineage(db, record, "STATE_FILTER", {}, {
+                    "pipeline_version_id": version.id,
+                    "state": state,
+                    "campaign_target_states": sorted(states),
+                },
                          status=record.status, reason=record.reason_code)
             _checkpoint(db, run, "STATE_FILTER", counts={"in_count": len(records), "passed_count": len(records)-rejected,
                         "changed_count": 0, "rejected_count": rejected}, started=started)
@@ -903,30 +946,44 @@ def execute_pipeline(run_id: str) -> dict:
         def execute_member_match():
             started = time.monotonic()
             widget = widgets.get("MEMBER_MATCH")
-            action = widget.get("action", version.member_action) if widget else version.member_action
             sources = binding.member_sources
             if not sources and not population:
                 raise ValueError("Member Match requires a published policyholder list.")
             assembled = {line.record_id: line.after_snapshot_json.get("members", []) for line in
                          db.query(RecordLineage).filter_by(run_id=run.id, step_name="UNIVERSE")} if population else {}
+            match_config = widget_rules("MATCH_KEY").match_key_config_json or {}
             holdings = {}
-            members = db.query(Policyholder.match_key, Policyholder.reference_version_id).filter(
+            matched_policyholders = set()
+            members = db.query(Policyholder).filter(
                 Policyholder.reference_version_id.in_([int(key) for key in sources]),
                 (Policyholder.partner_id == run.partner_id) | Policyholder.partner_id.is_(None),
             )
-            for key, source_id in members:
-                holdings.setdefault(key, set()).add(sources[str(source_id)])
+            for member in members:
+                member_values = {
+                    "first_name": member.first_name,
+                    "last_name": member.last_name,
+                    "address_1": member.address_std,
+                    "address_std": member.address_std,
+                    "zip": member.zip5,
+                    "zip5": member.zip5,
+                }
+                key = generate_match_key(member_values, match_config).match_key
+                matched_policyholders.add(key)
+                product = (sources.get(str(member.reference_version_id)) or "").strip().upper()
+                if product:
+                    holdings.setdefault(key, set()).add(product)
             records = _passed_records(db, run.id)
             rejected = 0
             for record in records:
-                products = holdings.get(build_match_key(_record_dict(record)), set())
+                match_key = record.match_key or generate_match_key(_record_dict(record), match_config).match_key
+                products = holdings.get(match_key, set())
                 matched = assembled.get(record.id, [])
                 products = products.union(m["product"] for m in matched)
+                is_member = bool(products or matched or match_key in matched_policyholders)
                 reason = None
-                if products and action == "exclude_members":
-                    reason = "EXISTING_MEMBER"
-                elif action == "exclude_product_owners" and run.product_code in products:
-                    reason = "ALREADY_OWNS_PRODUCT"
+                target_product = (run.product_code or "").strip().upper()
+                if target_product and target_product in {str(product).strip().upper() for product in products}:
+                    reason = "ALREADY_OWNS_CAMPAIGN_PRODUCT"
                 if reason:
                     rejected += 1
                     record.status = "SUPPRESSED"
@@ -934,11 +991,39 @@ def execute_pipeline(run_id: str) -> dict:
                     record.reason_code = reason
                     record.reason_codes_json = [reason]
                 _lineage(db, record, "MEMBER_MATCH", {}, {
-                    "stream": "MEMBER" if products else "PROSPECT",
+                    "stream": "MEMBER" if is_member else "PROSPECT",
                     "member_ids": sorted({m["member_id"] for m in matched}),
                     "known_products": sorted(product for product in products if product),
                 }, status=record.status, reason=reason)
             _checkpoint(db, run, "MEMBER_MATCH", counts={
+                "in_count": len(records), "passed_count": len(records) - rejected,
+                "changed_count": 0, "rejected_count": rejected,
+            }, started=started)
+            db.commit()
+
+        def execute_prospect_split():
+            started = time.monotonic()
+            membership = {
+                line.record_id: line.after_snapshot_json
+                for line in db.query(RecordLineage).filter_by(run_id=run.id, step_name="MEMBER_MATCH")
+            }
+            records = _passed_records(db, run.id)
+            rejected = 0
+            for record in records:
+                member_match = membership.get(record.id, {})
+                reason = None
+                if member_match.get("stream") == "MEMBER":
+                    reason = "EXISTING_MEMBER_EXCLUDED"
+                    record.status = "SUPPRESSED"
+                    record.final_step = "PROSPECT_SPLIT"
+                    record.reason_code = reason
+                    record.reason_codes_json = [*(record.reason_codes_json or []), reason]
+                    rejected += 1
+                _lineage(db, record, "PROSPECT_SPLIT", {}, {
+                    "stream": "EXCLUDED_MEMBER" if reason else member_match.get("stream", "PROSPECT"),
+                    "member_only_output": False,
+                }, status=record.status, reason=reason)
+            _checkpoint(db, run, "PROSPECT_SPLIT", counts={
                 "in_count": len(records), "passed_count": len(records) - rejected,
                 "changed_count": 0, "rejected_count": rejected,
             }, started=started)
@@ -1002,6 +1087,10 @@ def execute_pipeline(run_id: str) -> dict:
 
         def execute_seed_build():
             started = time.monotonic()
+            if not seed_config:
+                _checkpoint(db, run, "SEED_BUILD", counts={"in_count": 0, "passed_count": 0}, started=started)
+                db.commit()
+                return
             seeds = db.query(ProspectRecord).join(RecordLineage, RecordLineage.record_id == ProspectRecord.id).filter(
                 ProspectRecord.run_id == run.id, ProspectRecord.status == "PASSED",
                 RecordLineage.step_name == "SEED_INPUT").order_by(ProspectRecord.raw_row_num).all()
@@ -1047,11 +1136,13 @@ def execute_pipeline(run_id: str) -> dict:
             "MATCH_KEY": execute_match_key,
             "DEDUPLICATION": execute_deduplication,
             "SUPPRESSION": execute_suppression,
+            "CLIENT_SUPPRESSION": execute_client_suppression,
             "TOLERANCE": execute_tolerance,
             "SELECTION": execute_selection,
             "OUTPUT": execute_output,
             "UNIVERSE": execute_universe,
             "MEMBER_MATCH": execute_member_match,
+            "PROSPECT_SPLIT": execute_prospect_split,
             "STATE_FILTER": execute_state_filter,
         }
         for step in steps:

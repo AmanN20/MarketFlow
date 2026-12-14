@@ -68,6 +68,11 @@ main:has(.pd){max-width:1680px!important;}
 .pd-values>div:last-child{border:0;}
 .pd-values dt{font-size:11px;color:#53645b;}
 .pd-values dd{margin:2px 0;font-size:13px;}
+.pd-state-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(112px,1fr));gap:6px;margin-top:8px;}
+.pd-state-code,.pd-state-campaign{display:grid;gap:2px;border:1px solid #d5ddd6;border-radius:5px;background:#f7faf7;padding:6px 8px;}
+.pd-state-code strong{font-size:12px;color:#214d39;}
+.pd-state-code small{font-size:10px;}
+.pd-state-campaign{margin:4px 0;overflow-wrap:anywhere;}
 .pd-inspector summary{cursor:pointer;font-weight:600;margin-bottom:6px;}
 .pd-inspector details{min-width:0;}
 .pd-source-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:14px;margin-top:12px;}

@@ -15,6 +15,8 @@ from app.services.audit import log_audit
 from app.services.rulesets import published_ruleset_for
 from app.services.pipeline_stages import DEFAULT_STEPS, PIPELINE_STAGES, validate_plan
 from app.services.pipelines import latest, stage_settings
+from app.services.reference_scope import client_suppression_owner
+from app.services.state_codes import STATE_NAME_TO_CODE
 
 router = APIRouter(prefix="/api/v1/pipelines", tags=["Pipelines"])
 
@@ -35,6 +37,12 @@ def state(db, partner_id):
     partner = db.get(Partner, partner_id)
     campaigns = db.query(Campaign).filter_by(partner_id=partner_id).order_by(Campaign.id).all()
     products = {c.product_code for c in campaigns}
+    suppression_types = {"DECEASED", "DO_NOT_MAIL", "PRIOR_RESPONDERS", "POLICYHOLDERS"}
+    visible_references = [r for r in refs if (
+        (r.ref_type == "CLIENT_SUPPRESSION" and client_suppression_owner(db, r) == partner_id)
+        or (r.ref_type in suppression_types and (r.product_code is None or r.product_code in products))
+        or r.ref_type not in suppression_types | {"CLIENT_SUPPRESSION"}
+    )]
     csi = db.query(ClientInstructions).filter_by(partner_id=partner_id,status="PUBLISHED").order_by(ClientInstructions.id.desc()).first()
     return {"stages": [{"name": name, "operations": ops} for name, ops in PIPELINE_STAGES.items()],
             "required_steps": DEFAULT_STEPS, "stage_settings": stage_settings(db, current), "library": [serialize_widget(w) for w in catalog(db, partner_id)],
@@ -49,6 +57,7 @@ def state(db, partner_id):
                     "unit_abbreviations": hygiene.DEFAULT_UNIT_ABBREVIATIONS, "unit_designators": hygiene.DEFAULT_UNIT_DESIGNATORS,
                     "combined_address_fields": hygiene.DEFAULT_COMBINED_ADDRESS_FIELDS},
                 "outputs": {"Mail CSV": MAIL_OUTPUT_FIELDS, "Rejects CSV": REJECT_OUTPUT_FIELDS},
+                "valid_states": [{"name": name.title(), "code": code} for name, code in STATE_NAME_TO_CODE.items()],
                 "landing": partner.landing_prefix, "delivery_schedule": partner.delivery_schedule_cron,
                 "layouts": [{"id": x.id, "display_name": x.display_name, "version": x.version, "format": x.file_format, "mapping": x.column_map_json, "intake": policy_for(db,x), "active": x.is_active}
                             for x in db.query(PartnerLayout).filter_by(partner_id=partner_id).order_by(PartnerLayout.version.desc())],
@@ -67,8 +76,8 @@ def state(db, partner_id):
                              "HYGIENE": r.hygiene_rules_json, "MATCH_KEY": r.match_key_config_json,
                              "DEDUPLICATION": r.match_key_config_json, "SELECTION": r.scoring_config_json} for r in db.query(RulesetVersion).filter(RulesetVersion.status == "PUBLISHED", (RulesetVersion.partner_id == partner_id) | RulesetVersion.partner_id.is_(None)).order_by(RulesetVersion.version_number.desc())],
                 "ruleset": rules.version_number if rules else None,
-                "references": [{"id": r.id, "type": r.ref_type, "product": r.product_code, "rows": r.record_count, "file": r.original_file_name, "name": r.dataset_name,
-                                "version": r.version_number} for r in refs],
+                "references": [{"id": r.id, "type": r.ref_type, "product": r.product_code, "partner_id": client_suppression_owner(db, r) if r.ref_type == "CLIENT_SUPPRESSION" else r.partner_id, "rows": r.record_count, "file": r.original_file_name, "name": r.dataset_name,
+                                "version": r.version_number} for r in visible_references],
             }, "id": current.id if current else None, "published_id": published.id if published else None,
             "status": current.status if current else "DEFAULT", "steps": current.steps if current else DEFAULT_STEPS,
             "member_action": current.member_action if current else "classify"}
@@ -95,6 +104,8 @@ def pipeline_history(partner_id: int, user: User = Depends(require_roles("ADMIN"
 def validate_stage(db, partner_id, step, settings, *, draft=False):
     files = {"UNIVERSE": (MemberPopulation, "population_id"), "SEED_BUILD": (SeedAddressFile, "seed_id")}
     if step in files:
+        if step == "SEED_BUILD" and not settings:
+            return
         if draft and not settings:
             return
         if draft and step == "UNIVERSE" and settings.get("population_id") is None:
@@ -148,6 +159,25 @@ def validate_stage(db, partner_id, step, settings, *, draft=False):
         if set(settings) != {"layout_id"} or type(lid) is not int or not db.query(PartnerLayout.id).filter_by(
             id=lid, partner_id=partner_id).first():
             raise ValueError("Select an approved layout for this partner.")
+    elif step == "SUPPRESSION":
+        validate_settings(db, step, settings)
+        selected_ids = settings.get("list_ids", [])
+        products = {code for (code,) in db.query(Campaign.product_code).filter_by(partner_id=partner_id).all()}
+        selected = db.query(ReferenceVersion).filter(ReferenceVersion.id.in_(selected_ids)).all() if selected_ids else []
+        if any(ref.product_code is not None and ref.product_code not in products for ref in selected):
+            raise ValueError("Select suppression lists available to this partner's campaigns.")
+    elif step == "CLIENT_SUPPRESSION":
+        validate_settings(db, step, settings)
+        selected_ids = settings.get("list_ids", [])
+        if selected_ids:
+            selected_refs = db.query(ReferenceVersion).filter(
+                ReferenceVersion.id.in_(selected_ids),
+                ReferenceVersion.ref_type == "CLIENT_SUPPRESSION",
+                ReferenceVersion.status == "PUBLISHED",
+                ReferenceVersion.is_active.is_(True),
+            ).all()
+            if len(selected_refs) != len(set(selected_ids)) or any(client_suppression_owner(db, ref) != partner_id for ref in selected_refs):
+                raise ValueError("Select only published client suppression lists for this partner.")
     elif step == "FILE_STANDARDISATION" and settings:
         raise ValueError("File standardisation automatically uses the layout pinned to the run at intake.")
     else:
