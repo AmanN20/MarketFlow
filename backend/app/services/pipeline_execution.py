@@ -44,7 +44,7 @@ from app.services.ncoa import process_ncoa_records
 from app.services.notifications import notify_run_event
 from app.services.storage import storage_client
 from app.services.suppression import suppress_client_records, suppress_run
-from app.services.pipelines import stage_settings
+from app.services.pipelines import skipped_steps, stage_settings
 from app.services.pipeline_stages import DEFAULT_STEPS, ordered_steps
 from app.services.tolerance import evaluate_run_tolerances
 from app.services.phase_rules import triggered_rules
@@ -395,20 +395,7 @@ def _write_outputs(db, run: Run, *, spoken_keys=False, media_link=False, seed_co
         .order_by(ProspectRecord.raw_row_num)
         .all()
     )
-    def mailing_fields(record: ProspectRecord) -> dict:
-        return {
-            "first_name": record.first_name,
-            "last_name": record.last_name,
-            "address_1": " ".join(part for part in (record.address_1, record.address_2) if part),
-            "city": record.city,
-            "state": record.state,
-            "zip": record.zip_code,
-            "dob": record.dob,
-            "last_mailed_date": record.last_mailed_date,
-            "key_code": record.key_code,
-        }
-
-    mail_rows = [mailing_fields(record) for record in records if record.status == "MAILED"]
+    mail_rows = [_mailing_fields(record) for record in records if record.status == "MAILED"]
     reject_rows = []
     for record in records:
         if record.status == "MAILED":
@@ -420,7 +407,7 @@ def _write_outputs(db, run: Run, *, spoken_keys=False, media_link=False, seed_co
                 "OVER_CAP": "SELECTION_OVER_CAP",
             }.get(record.status, f"{record.final_step}_REJECTED")
         reject_rows.append({
-            **mailing_fields(record),
+            **_mailing_fields(record),
             "rejected_step": record.final_step,
             "reason_code": reason_code,
             "reason_codes": ";".join(reason_codes or [reason_code]),
@@ -434,8 +421,13 @@ def _write_outputs(db, run: Run, *, spoken_keys=False, media_link=False, seed_co
     if spoken_keys:
         keys = {line.record_id: line.after_snapshot_json["spoken_key"] for line in db.query(RecordLineage)
                 .filter_by(run_id=run.id, step_name="SPOKEN_KEY")}
-        mail_rows = [{**mailing_fields(record), "spoken_key": keys[record.id]} for record in records if record.status == "MAILED"]
+        mail_rows = [{**_mailing_fields(record), "spoken_key": keys[record.id]} for record in records if record.status == "MAILED"]
+        reject_rows = [{**row, "spoken_key": keys[record.id]} for row, record in zip(
+            reject_rows, (record for record in records if record.status != "MAILED"))]
         mail_fields += ("spoken_key",)
+        reject_fields = REJECT_OUTPUT_FIELDS + ("spoken_key",)
+    else:
+        reject_fields = REJECT_OUTPUT_FIELDS
     if media_link:
         media = {line.record_id: line.after_snapshot_json for line in db.query(RecordLineage)
                  .filter_by(run_id=run.id, step_name="MEDIA_LINK")}
@@ -445,9 +437,7 @@ def _write_outputs(db, run: Run, *, spoken_keys=False, media_link=False, seed_co
             row.update(media[record.id])
         media_fields = tuple(dict.fromkeys(key for values in media.values() for key in values))
         mail_fields += media_fields
-        reject_fields = REJECT_OUTPUT_FIELDS + media_fields
-    else:
-        reject_fields = REJECT_OUTPUT_FIELDS
+        reject_fields += media_fields
     if seed_config:
         seed_ids = {line.record_id for line in db.query(RecordLineage.record_id).filter_by(
             run_id=run.id, step_name="SEED_BUILD", status="PASSED")}
@@ -471,6 +461,20 @@ def _write_outputs(db, run: Run, *, spoken_keys=False, media_link=False, seed_co
         "passed_count": len(mail_rows),
         "changed_count": 0,
         "rejected_count": len(reject_rows),
+    }
+
+
+def _mailing_fields(record: ProspectRecord) -> dict:
+    return {
+        "first_name": record.first_name,
+        "last_name": record.last_name,
+        "address_1": " ".join(part for part in (record.address_1, record.address_2) if part),
+        "city": record.city,
+        "state": record.state,
+        "zip": record.zip_code,
+        "dob": record.dob,
+        "last_mailed_date": record.last_mailed_date,
+        "key_code": record.key_code,
     }
 
 
@@ -768,7 +772,7 @@ def execute_pipeline(run_id: str) -> dict:
         def execute_deduplication():
             started = time.monotonic()
             summary = deduplicate_run(
-                db, run_id=run.id, match_key_config=widget_rules("DEDUPLICATION").match_key_config_json or {}
+                db, run_id=run.id, match_key_config=widget_rules("MEMBER_MATCH").match_key_config_json or {}
             )
             _checkpoint(
                 db,
@@ -825,6 +829,74 @@ def execute_pipeline(run_id: str) -> dict:
             _checkpoint(db, run, "SELECTION", counts=counts, started=started)
             db.commit()
 
+        def execute_fulfilment_qc():
+            started = time.monotonic()
+            settings = widgets.get("FULFILMENT_QC", {})
+            expected = settings.get("expected_quantity")
+            tolerance = settings.get("count_tolerance", 0)
+            required_fields = settings.get("required_fields", [
+                "first_name", "last_name", "address_1", "city", "state", "zip", "key_code", "spoken_key",
+            ])
+            records = db.query(ProspectRecord).filter_by(run_id=run.id).order_by(ProspectRecord.raw_row_num).all()
+            mail_records = [record for record in records if record.status == "MAILED"]
+            issues = []
+            if expected is not None and abs(len(mail_records) - expected) > tolerance:
+                issues.append(f"Expected {expected} mail records ±{tolerance}; found {len(mail_records)}.")
+            if len(mail_records) > campaign.max_mail_quantity:
+                issues.append(f"Mail record count {len(mail_records)} exceeds campaign limit {campaign.max_mail_quantity}.")
+
+            key_lines = db.query(RecordLineage).filter_by(run_id=run.id, step_name="SPOKEN_KEY").all()
+            spoken_keys = {line.record_id: (line.after_snapshot_json or {}).get("spoken_key") for line in key_lines}
+            media_lines = db.query(RecordLineage).filter_by(run_id=run.id, step_name="MEDIA_LINK").all() if "MEDIA_LINK" in steps else []
+            media = {line.record_id: line.after_snapshot_json or {} for line in media_lines}
+            media_fields = tuple(dict.fromkeys(field for values in media.values() for field in values))
+            output_fields = list(MAIL_OUTPUT_FIELDS)
+            if "SPOKEN_KEY" in steps:
+                output_fields.append("spoken_key")
+            output_fields.extend(media_fields)
+            output_field_set = set(output_fields)
+            if len(output_fields) != len(output_field_set):
+                issues.append("The output file has duplicate column names.")
+            absent_required = sorted(set(required_fields) - output_field_set)
+            if absent_required:
+                issues.append("Mandatory fields are missing from the output structure: " + ", ".join(absent_required) + ".")
+
+            blank_counts = {field: 0 for field in required_fields}
+            malformed_rows = 0
+            for record in mail_records:
+                row = _mailing_fields(record)
+                if "SPOKEN_KEY" in steps:
+                    row["spoken_key"] = spoken_keys.get(record.id)
+                row.update(media.get(record.id, {}))
+                if set(row) != output_field_set:
+                    malformed_rows += 1
+                for field in required_fields:
+                    value = row.get(field)
+                    if value is None or not str(value).strip():
+                        blank_counts[field] += 1
+            for field, count in blank_counts.items():
+                if count:
+                    issues.append(f"{count} mail record(s) have a blank mandatory field: {field}.")
+            if malformed_rows:
+                issues.append(f"{malformed_rows} mail record(s) do not match the expected output structure.")
+
+            counts = {
+                "in_count": len(mail_records),
+                "passed_count": len(mail_records) if not issues else 0,
+                "changed_count": 0,
+                "rejected_count": len(issues),
+            }
+            if issues:
+                run.status = "NEEDS_REVIEW"
+                run.failure_reason = "Fulfilment QC failed: " + " ".join(issues)
+            report = {"run_id": run.id, "step_name": "FULFILMENT_QC", "counts": counts,
+                      "issues": issues, "completed_at": datetime.now(timezone.utc).isoformat()}
+            artifact_uri = storage_client.put_bytes(
+                f"runs/{run.id}/checkpoints/fulfilment_qc.json", json.dumps(report).encode()
+            )
+            _checkpoint(db, run, "FULFILMENT_QC", counts=counts, started=started, artifact_uri=artifact_uri)
+            db.commit()
+
         def execute_output():
             started = time.monotonic()
             counts = _write_outputs(db, run, spoken_keys="SPOKEN_KEY" in steps, media_link="MEDIA_LINK" in steps, seed_config=seed_config)
@@ -835,11 +907,12 @@ def execute_pipeline(run_id: str) -> dict:
         flags = db.get(ClientInstructions, instructions.instructions_id).flags if instructions else {}
         binding = db.get(RunPipeline, run.id)
         version = db.get(PipelineVersion, binding.version_id) if binding else None
-        steps = ordered_steps(version.steps) if version else DEFAULT_STEPS
+        skip = set(skipped_steps(db, version)) if version else set()
+        steps = ordered_steps(step for step in version.steps if step not in skip) if version else DEFAULT_STEPS
 
         widgets = stage_settings(db, version)
 
-        seed_config = widgets.get("SEED_BUILD")
+        seed_config = None if "SEED_BUILD" in skip else widgets.get("SEED_BUILD")
         if not seed_config or not seed_config.get("seed_id"):
             seed_config = None
         seed_file = db.get(SeedAddressFile, seed_config["seed_id"]) if seed_config else None
@@ -854,7 +927,7 @@ def execute_pipeline(run_id: str) -> dict:
                 run_id=run.id, step_name="MEMBER_INPUT")}
             records = _passed_records(db, run.id)
             max_member_records = widgets.get("UNIVERSE", {}).get("max_member_records", 1000)
-            match_config = widget_rules("MATCH_KEY").match_key_config_json or {}
+            match_config = widget_rules("MEMBER_MATCH").match_key_config_json or {}
             survivors = {}
             memberships = {}
             merged = 0
@@ -910,10 +983,20 @@ def execute_pipeline(run_id: str) -> dict:
         def widget_rules(step):
             widget = widgets.get(step, {})
             selected_ruleset_id = widget.get("ruleset_id")
-            if step == "MATCH_KEY":
-                selected_ruleset_id = widgets.get("MEMBER_MATCH", {}).get("ruleset_id") or selected_ruleset_id
+            if step in {"MATCH_KEY", "DEDUPLICATION", "MEMBER_MATCH"}:
+                selected_ruleset_id = (widgets.get("MEMBER_MATCH", {}).get("ruleset_id")
+                                       or widgets.get("MATCH_KEY", {}).get("ruleset_id")
+                                       or selected_ruleset_id)
             if selected_ruleset_id:
                 return db.get(RulesetVersion, selected_ruleset_id)
+            if step in {"MATCH_KEY", "DEDUPLICATION", "MEMBER_MATCH"}:
+                matching_ruleset = db.query(RulesetVersion).filter(
+                    RulesetVersion.status == "PUBLISHED",
+                    RulesetVersion.section_key == "MATCHING",
+                    (RulesetVersion.partner_id == run.partner_id) | RulesetVersion.partner_id.is_(None),
+                ).order_by(RulesetVersion.partner_id.is_(None), RulesetVersion.version_number.desc()).first()
+                if matching_ruleset:
+                    return matching_ruleset
             return ruleset
 
         def execute_state_filter():
@@ -951,7 +1034,7 @@ def execute_pipeline(run_id: str) -> dict:
                 raise ValueError("Member Match requires a published policyholder list.")
             assembled = {line.record_id: line.after_snapshot_json.get("members", []) for line in
                          db.query(RecordLineage).filter_by(run_id=run.id, step_name="UNIVERSE")} if population else {}
-            match_config = widget_rules("MATCH_KEY").match_key_config_json or {}
+            match_config = widget_rules("MEMBER_MATCH").match_key_config_json or {}
             holdings = {}
             matched_policyholders = set()
             members = db.query(Policyholder).filter(
@@ -975,7 +1058,9 @@ def execute_pipeline(run_id: str) -> dict:
             records = _passed_records(db, run.id)
             rejected = 0
             for record in records:
+                before_key = record.match_key
                 match_key = record.match_key or generate_match_key(_record_dict(record), match_config).match_key
+                record.match_key = match_key
                 products = holdings.get(match_key, set())
                 matched = assembled.get(record.id, [])
                 products = products.union(m["product"] for m in matched)
@@ -990,8 +1075,9 @@ def execute_pipeline(run_id: str) -> dict:
                     record.final_step = "MEMBER_MATCH"
                     record.reason_code = reason
                     record.reason_codes_json = [reason]
-                _lineage(db, record, "MEMBER_MATCH", {}, {
+                _lineage(db, record, "MEMBER_MATCH", {"match_key": before_key}, {
                     "stream": "MEMBER" if is_member else "PROSPECT",
+                    "match_key": match_key,
                     "member_ids": sorted({m["member_id"] for m in matched}),
                     "known_products": sorted(product for product in products if product),
                 }, status=record.status, reason=reason)
@@ -1113,13 +1199,14 @@ def execute_pipeline(run_id: str) -> dict:
         def execute_spoken_key():
             started = time.monotonic()
             settings = widgets.get("SPOKEN_KEY", {})
-            selected = db.query(ProspectRecord).filter_by(run_id=run.id, status="MAILED").all()
-            for record in selected:
+            records = db.query(ProspectRecord).filter_by(run_id=run.id).all()
+            for record in records:
                 identifier = record.id.replace("-", "").upper()
                 key = settings.get("prefix", "") + identifier + settings.get("suffix", "")
-                _lineage(db, record, "SPOKEN_KEY", {}, {"spoken_key": key})
-            _checkpoint(db, run, "SPOKEN_KEY", counts={"in_count": len(selected), "passed_count": len(selected),
-                        "changed_count": len(selected)}, started=started)
+                _lineage(db, record, "SPOKEN_KEY", {}, {"spoken_key": key}, status=record.status,
+                         reason=record.reason_code)
+            _checkpoint(db, run, "SPOKEN_KEY", counts={"in_count": len(records), "passed_count": len(records),
+                        "changed_count": len(records)}, started=started)
             db.commit()
 
         handlers = {
@@ -1139,6 +1226,7 @@ def execute_pipeline(run_id: str) -> dict:
             "CLIENT_SUPPRESSION": execute_client_suppression,
             "TOLERANCE": execute_tolerance,
             "SELECTION": execute_selection,
+            "FULFILMENT_QC": execute_fulfilment_qc,
             "OUTPUT": execute_output,
             "UNIVERSE": execute_universe,
             "MEMBER_MATCH": execute_member_match,

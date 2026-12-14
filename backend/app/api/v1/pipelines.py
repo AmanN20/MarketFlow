@@ -13,18 +13,32 @@ from app.services import hygiene
 from app.services.pipeline_execution import MAIL_OUTPUT_FIELDS, REJECT_OUTPUT_FIELDS
 from app.services.audit import log_audit
 from app.services.rulesets import published_ruleset_for
-from app.services.pipeline_stages import DEFAULT_STEPS, PIPELINE_STAGES, validate_plan
-from app.services.pipelines import latest, stage_settings
+from app.services.pipeline_stages import DEFAULT_STEPS, REQUIRED_STEPS, PIPELINE_STAGES, validate_plan
+from app.services.pipelines import latest, skipped_steps, stage_settings
 from app.services.reference_scope import client_suppression_owner
 from app.services.state_codes import STATE_NAME_TO_CODE
 
 router = APIRouter(prefix="/api/v1/pipelines", tags=["Pipelines"])
 
 
+def editor_settings(db, version):
+    """Hide the retired standalone match-key stage while carrying its rules into Member Match."""
+    settings = stage_settings(db, version)
+    legacy = settings.pop("MATCH_KEY", None)
+    if legacy and legacy.get("ruleset_id") and not settings.get("MEMBER_MATCH", {}).get("ruleset_id"):
+        settings.setdefault("MEMBER_MATCH", {})["ruleset_id"] = legacy["ruleset_id"]
+    return settings
+
+
+def editor_steps(steps):
+    return [step for step in steps if step != "MATCH_KEY"]
+
+
 class Plan(BaseModel):
     base_id: int | None = None
-    steps: list[str] = Field(max_length=20)
+    steps: list[str] = Field(min_length=2, max_length=32)
     member_action: str = "classify"
+    skipped_steps: list[str] = Field(default_factory=list)
     stage_settings: dict[str, dict] | None = None
     widgets: dict[str, int] = Field(default_factory=dict)
 
@@ -41,12 +55,13 @@ def state(db, partner_id):
     visible_references = [r for r in refs if (
         (r.ref_type == "CLIENT_SUPPRESSION" and client_suppression_owner(db, r) == partner_id)
         or (r.ref_type in suppression_types and (r.product_code is None or r.product_code in products))
-        or r.ref_type not in suppression_types | {"CLIENT_SUPPRESSION"}
+        or (r.ref_type in {"CASS", "NCOA"} and r.partner_id in {None, partner_id})
+        or r.ref_type not in suppression_types | {"CLIENT_SUPPRESSION", "CASS", "NCOA"}
     )]
     csi = db.query(ClientInstructions).filter_by(partner_id=partner_id,status="PUBLISHED").order_by(ClientInstructions.id.desc()).first()
     return {"stages": [{"name": name, "operations": ops} for name, ops in PIPELINE_STAGES.items()],
-            "required_steps": DEFAULT_STEPS, "stage_settings": stage_settings(db, current), "library": [serialize_widget(w) for w in catalog(db, partner_id)],
-            "widgets": {step: w.id for step, w in bound_widgets(db, current.id).items()} if current else {},
+            "required_steps": REQUIRED_STEPS, "stage_settings": editor_settings(db, current), "skipped_steps": [s for s in skipped_steps(db, current) if s != "MATCH_KEY"], "library": [serialize_widget(w) for w in catalog(db, partner_id) if w.step != "MATCH_KEY"],
+            "widgets": {step: w.id for step, w in bound_widgets(db, current.id).items() if step != "MATCH_KEY"} if current else {},
             "configuration": {
                 "client_instructions": {"version": csi.id, **csi.flags} if csi else {},
                 "seed_files": [{"id": x.id, "filename": x.filename, "rows": x.record_count} for x in db.query(SeedAddressFile.id, SeedAddressFile.filename, SeedAddressFile.record_count).filter_by(partner_id=partner_id, status="PUBLISHED").order_by(SeedAddressFile.id.desc())],
@@ -56,7 +71,7 @@ def state(db, partner_id):
                     "directionals": hygiene.DEFAULT_DIRECTIONALS, "street_abbreviations": hygiene.DEFAULT_STREET_ABBREVIATIONS,
                     "unit_abbreviations": hygiene.DEFAULT_UNIT_ABBREVIATIONS, "unit_designators": hygiene.DEFAULT_UNIT_DESIGNATORS,
                     "combined_address_fields": hygiene.DEFAULT_COMBINED_ADDRESS_FIELDS},
-                "outputs": {"Mail CSV": MAIL_OUTPUT_FIELDS, "Rejects CSV": REJECT_OUTPUT_FIELDS},
+                "outputs": {"Mail CSV": MAIL_OUTPUT_FIELDS + ("spoken_key",), "Rejects CSV": REJECT_OUTPUT_FIELDS + ("spoken_key",)},
                 "valid_states": [{"name": name.title(), "code": code} for name, code in STATE_NAME_TO_CODE.items()],
                 "landing": partner.landing_prefix, "delivery_schedule": partner.delivery_schedule_cron,
                 "layouts": [{"id": x.id, "display_name": x.display_name, "version": x.version, "format": x.file_format, "mapping": x.column_map_json, "intake": policy_for(db,x), "active": x.is_active}
@@ -79,12 +94,12 @@ def state(db, partner_id):
                 "references": [{"id": r.id, "type": r.ref_type, "product": r.product_code, "partner_id": client_suppression_owner(db, r) if r.ref_type == "CLIENT_SUPPRESSION" else r.partner_id, "rows": r.record_count, "file": r.original_file_name, "name": r.dataset_name,
                                 "version": r.version_number} for r in visible_references],
             }, "id": current.id if current else None, "published_id": published.id if published else None,
-            "status": current.status if current else "DEFAULT", "steps": current.steps if current else DEFAULT_STEPS,
+            "status": current.status if current else "DEFAULT", "steps": editor_steps(current.steps) if current else DEFAULT_STEPS,
             "member_action": current.member_action if current else "classify"}
 
 
 @router.get("/{partner_id}")
-def read_pipeline(partner_id: int, user: User = Depends(require_roles("ADMIN")), db: Session = Depends(get_db)):
+def read_pipeline(partner_id: int, user: User = Depends(require_roles("ADMIN", "DATA_OPS")), db: Session = Depends(get_db)):
     enforce_partner_scope(user, partner_id)
     if not db.get(Partner, partner_id):
         raise HTTPException(404, "Partner not found")
@@ -92,16 +107,25 @@ def read_pipeline(partner_id: int, user: User = Depends(require_roles("ADMIN")),
 
 
 @router.get("/{partner_id}/versions")
-def pipeline_history(partner_id: int, user: User = Depends(require_roles("ADMIN")), db: Session = Depends(get_db)):
+def pipeline_history(partner_id: int, user: User = Depends(require_roles("ADMIN", "DATA_OPS")), db: Session = Depends(get_db)):
     enforce_partner_scope(user, partner_id)
     if not db.get(Partner, partner_id):
         raise HTTPException(404, "Partner not found")
     versions = db.query(PipelineVersion).filter_by(partner_id=partner_id).order_by(PipelineVersion.id.desc()).all()
-    return [{"id": v.id, "status": v.status, "steps": v.steps, "member_action": v.member_action,
-             "stage_settings": stage_settings(db, v)} for v in versions]
+    return [{"id": v.id, "status": v.status, "steps": editor_steps(v.steps), "member_action": v.member_action,
+             "stage_settings": editor_settings(db, v), "skipped_steps": [s for s in skipped_steps(db, v) if s != "MATCH_KEY"]} for v in versions]
 
 
 def validate_stage(db, partner_id, step, settings, *, draft=False):
+    for key in ("ruleset_id", "threshold_ruleset_id"):
+        if key in settings:
+            ruleset = db.get(RulesetVersion, settings[key]) if type(settings[key]) is int else None
+            if ruleset and ruleset.partner_id not in (None, partner_id):
+                raise ValueError("Select a ruleset published for this partner or a global ruleset.")
+    if step in {"CASS", "NCOA"} and settings.get("reference_id") is not None:
+        reference = db.get(ReferenceVersion, settings["reference_id"]) if type(settings["reference_id"]) is int else None
+        if not reference or reference.ref_type != step or reference.status != "PUBLISHED" or not reference.is_active or reference.partner_id not in (None, partner_id):
+            raise ValueError("Select an active postal reference published globally or for this partner.")
     files = {"UNIVERSE": (MemberPopulation, "population_id"), "SEED_BUILD": (SeedAddressFile, "seed_id")}
     if step in files:
         if step == "SEED_BUILD" and not settings:
@@ -186,16 +210,18 @@ def validate_stage(db, partner_id, step, settings, *, draft=False):
 
 @router.post("/{partner_id}/{action}")
 def write_pipeline(partner_id: int, action: Literal["draft", "validate", "publish"], plan: Plan,
-                   user: User = Depends(require_roles("ADMIN")), db: Session = Depends(get_db)):
+                   user: User = Depends(require_roles("ADMIN", "DATA_OPS")), db: Session = Depends(get_db)):
     enforce_partner_scope(user, partner_id)
     if not db.query(Partner).filter_by(id=partner_id).with_for_update().first():
         raise HTTPException(404, "Partner not found")
     current = latest(db, partner_id)
     if (current.id if current else None) != plan.base_id:
         raise HTTPException(409, "Another admin saved this pipeline. Reload before editing.")
+    if "MATCH_KEY" in plan.steps or (plan.stage_settings and "MATCH_KEY" in plan.stage_settings):
+        raise HTTPException(422, "Match-key generation is part of Member Match and cannot be added as a separate stage.")
     if action != "draft":
         try:
-            validate_plan(plan.steps, plan.member_action)
+            validate_plan(plan.steps, plan.member_action, plan.skipped_steps)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
     try:
@@ -203,7 +229,8 @@ def write_pipeline(partner_id: int, action: Literal["draft", "validate", "publis
             if set(plan.stage_settings) - set(plan.steps):
                 raise ValueError("Configuration refers to an absent stage.")
             for step in plan.steps:
-                validate_stage(db, partner_id, step, plan.stage_settings.get(step, {}), draft=action == "draft")
+                if step not in plan.skipped_steps:
+                    validate_stage(db, partner_id, step, plan.stage_settings.get(step, {}), draft=action == "draft")
             if set(plan.steps) - set(TEMPLATES) or len(set(plan.steps)) != len(plan.steps):
                 raise ValueError("Use each supported execution stage at most once.")
             widgets = {}
@@ -217,7 +244,8 @@ def write_pipeline(partner_id: int, action: Literal["draft", "validate", "publis
         else:
             widgets = resolve_widgets(db, partner_id, plan.steps, plan.widgets, validate=False)
             for step, release in widgets.items():
-                validate_stage(db, partner_id, step, release.settings, draft=action == "draft")
+                if step not in plan.skipped_steps:
+                    validate_stage(db, partner_id, step, release.settings, draft=action == "draft")
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     if action == "validate":
@@ -226,8 +254,9 @@ def write_pipeline(partner_id: int, action: Literal["draft", "validate", "publis
     version = PipelineVersion(partner_id=partner_id, steps=plan.steps, member_action=plan.member_action, status=status)
     db.add(version)
     db.flush()
-    if plan.stage_settings is not None:
-        db.add(PipelineConfiguration(pipeline_id=version.id, stages=plan.stage_settings))
+    saved_settings = dict(plan.stage_settings or {})
+    saved_settings["__skipped_steps__"] = plan.skipped_steps
+    db.add(PipelineConfiguration(pipeline_id=version.id, stages=saved_settings))
     db.add_all([PipelineWidget(pipeline_id=version.id, step=step, widget_id=w.id) for step, w in widgets.items()])
     db.flush()
     log_audit(db, user_id=user.id, action=f"PIPELINE_{status}", entity_type="PIPELINE_VERSION",
@@ -244,11 +273,11 @@ class WidgetInput(BaseModel):
 
 @router.post("/{partner_id}/widgets/{action}")
 def save_widget(partner_id: int, action: Literal["draft", "publish"], data: WidgetInput,
-                user: User = Depends(require_roles("ADMIN")), db: Session = Depends(get_db)):
+                user: User = Depends(require_roles("ADMIN", "DATA_OPS")), db: Session = Depends(get_db)):
     enforce_partner_scope(user, partner_id)
     if not db.query(Partner).filter_by(id=partner_id).with_for_update().first():
         raise HTTPException(404, "Partner not found")
-    if data.step not in TEMPLATES or not data.name.strip():
+    if data.step not in TEMPLATES or data.step == "MATCH_KEY" or not data.name.strip():
         raise HTTPException(422, "Choose a supported implementation and a widget name.")
     if action == "publish":
         try:

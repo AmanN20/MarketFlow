@@ -39,7 +39,7 @@ def parse_population(data, fields=FIELDS):
 
 
 @router.get("/{kind}/{partner_id}")
-def list_sources(kind: FileKind, partner_id: int, user: User = Depends(require_roles("ADMIN")), db: Session = Depends(get_db)):
+def list_sources(kind: FileKind, partner_id: int, user: User = Depends(require_roles("ADMIN", "DATA_OPS")), db: Session = Depends(get_db)):
     enforce_partner_scope(user, partner_id)
     model = MODELS[kind]
     columns = (model.id, model.filename, model.status, model.record_count)
@@ -47,7 +47,7 @@ def list_sources(kind: FileKind, partner_id: int, user: User = Depends(require_r
 
 
 @router.post("/{kind}/{partner_id}")
-async def upload(kind: FileKind, partner_id: int, file: UploadFile, user: User = Depends(require_roles("ADMIN")), db: Session = Depends(get_db)):
+async def upload(kind: FileKind, partner_id: int, file: UploadFile, user: User = Depends(require_roles("ADMIN", "DATA_OPS")), db: Session = Depends(get_db)):
     enforce_partner_scope(user, partner_id)
     if not db.get(Partner, partner_id):
         raise HTTPException(404, "Partner not found")
@@ -74,7 +74,7 @@ async def upload(kind: FileKind, partner_id: int, file: UploadFile, user: User =
 
 
 @router.post("/{kind}/{partner_id}/{source_id}/publish")
-def publish(kind: FileKind, partner_id: int, source_id: int, user: User = Depends(require_roles("ADMIN")), db: Session = Depends(get_db)):
+def publish(kind: FileKind, partner_id: int, source_id: int, user: User = Depends(require_roles("ADMIN", "DATA_OPS")), db: Session = Depends(get_db)):
     enforce_partner_scope(user, partner_id)
     source = db.query(MODELS[kind]).filter_by(id=source_id, partner_id=partner_id).with_for_update().first()
     if not source:

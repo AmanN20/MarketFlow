@@ -90,7 +90,7 @@ def get_accessible_partner_ids(user: User) -> list[int] | None:
     ids = user.partner_ids
     if ids:
         return ids
-    if user.role in ("ADMIN", "DATA_OPS", "CAMPAIGN_CREATOR"):
+    if user.role in ("ADMIN", "CAMPAIGN_CREATOR"):
         return None
     return []
 

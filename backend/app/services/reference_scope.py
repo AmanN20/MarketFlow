@@ -62,29 +62,36 @@ def pinned_keys_for(ref_type: str, product_code: str | None, pinned: Mapping[str
     return keys + [key for key in pinned if key.startswith(global_prefix) or (product_prefix and key.startswith(product_prefix))]
 
 
-def pinned_reference_versions(db: Session, product_code: str) -> dict[str, int]:
+def pinned_reference_versions(db: Session, product_code: str, partner_id: int | None = None) -> dict[str, int]:
     """Pin global versions plus versions explicitly scoped to this product."""
     product_code = product_code.strip().upper()
     versions = db.query(ReferenceVersion).filter(
         ReferenceVersion.status == "PUBLISHED",
         ReferenceVersion.is_active.is_(True),
     ).order_by(ReferenceVersion.version_number).all()
-    return {
-        reference_key(version.ref_type, version.product_code, version.dataset_name): version.id
-        for version in versions
-        if (version.ref_type not in PRODUCT_SCOPED_TYPES or version.ref_type in NEW_RUN_SUPPRESSION_TYPES)
-        and (version.ref_type not in GLOBAL_SAFEGUARD_TYPES or version.product_code is None)
-        and (version.product_code is None or version.product_code == product_code)
-    }
+    selected: dict[str, ReferenceVersion] = {}
+    for version in versions:
+        if (version.ref_type in {"CASS", "NCOA"} and version.partner_id not in {None, partner_id}):
+            continue
+        if not ((version.ref_type not in PRODUCT_SCOPED_TYPES or version.ref_type in NEW_RUN_SUPPRESSION_TYPES)
+            and (version.ref_type not in GLOBAL_SAFEGUARD_TYPES or version.product_code is None)
+            and (version.product_code is None or version.product_code == product_code)):
+            continue
+        key = reference_key(version.ref_type, version.product_code, version.dataset_name)
+        current = selected.get(key)
+        # Prefer partner postal data over a global default, then the newest version.
+        if current is None or (version.partner_id is not None and current.partner_id is None) or (version.partner_id == current.partner_id and version.version_number > current.version_number):
+            selected[key] = version
+    return {key: version.id for key, version in selected.items()}
 
 
-def selected_reference_versions(db: Session, product_code: str, selected_suppression_ids: set[int]) -> dict[str, int]:
+def selected_reference_versions(db: Session, product_code: str, selected_suppression_ids: set[int], partner_id: int | None = None) -> dict[str, int]:
     """Pin explicitly chosen lists plus mandatory global safeguards and postal data.
 
     Callers validate each selected ID before invoking this function. Global
     deceased and do-not-mail lists remain effective even if not selected.
     """
-    available = pinned_reference_versions(db, product_code)
+    available = pinned_reference_versions(db, product_code, partner_id)
     versions = db.query(ReferenceVersion).filter(ReferenceVersion.id.in_(available.values())).all()
     mandatory_ids = {
         version.id for version in versions

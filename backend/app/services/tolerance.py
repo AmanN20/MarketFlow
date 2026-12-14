@@ -8,7 +8,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.db.models import ApprovalRequest, PipelineVersion, Run, RunPipeline, RunStepMetric, ToleranceRule
-from app.services.pipelines import stage_settings
+from app.services.pipelines import skipped_steps, stage_settings
 
 
 @dataclass(frozen=True)
@@ -44,6 +44,8 @@ def tolerance_rule_for(db: Session, run: Run, metric: RunStepMetric) -> Toleranc
     step_name = metric.step_name.strip().upper()
     binding = db.get(RunPipeline, run.id)
     pipeline = db.get(PipelineVersion, binding.version_id) if binding else None
+    if pipeline and ("TOLERANCE" not in pipeline.steps or "TOLERANCE" in skipped_steps(db, pipeline)):
+        return None
     pipeline_settings = stage_settings(db, pipeline) if pipeline else {}
     tolerance_settings = pipeline_settings.get("TOLERANCE", {})
     validation_settings = pipeline_settings.get("VALIDATION", {})

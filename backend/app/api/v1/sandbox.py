@@ -279,7 +279,7 @@ def _result(run: Run, ruleset: RulesetVersion | None, references: list[Reference
 
 
 @router.get("/runs")
-def list_sandbox_runs(user: User = Depends(require_roles("ANALYST", "ADMIN")), db: Session = Depends(get_db)) -> list[dict]:
+def list_sandbox_runs(user: User = Depends(require_roles("ANALYST", "ADMIN", "DATA_OPS")), db: Session = Depends(get_db)) -> list[dict]:
     query = db.query(Run).order_by(Run.created_at.desc())
     allowed = get_accessible_partner_ids(user)
     if allowed is not None:
@@ -288,7 +288,7 @@ def list_sandbox_runs(user: User = Depends(require_roles("ANALYST", "ADMIN")), d
 
 
 @router.get("/runs/{run_id}")
-def get_sandbox_run(run_id: str, user: User = Depends(require_roles("ANALYST", "ADMIN")), db: Session = Depends(get_db)) -> dict:
+def get_sandbox_run(run_id: str, user: User = Depends(require_roles("ANALYST", "ADMIN", "DATA_OPS")), db: Session = Depends(get_db)) -> dict:
     run = _scope_run(db, user, run_id)
     ruleset = db.query(RulesetVersion).filter(RulesetVersion.id == run.ruleset_version_id).first()
     references = []
@@ -306,7 +306,7 @@ def get_sandbox_run(run_id: str, user: User = Depends(require_roles("ANALYST", "
 
 
 @router.post("/simulate", status_code=status.HTTP_201_CREATED)
-def simulate_sandbox(payload: SandboxSimulationRequest, user: User = Depends(require_roles("ANALYST", "ADMIN")), db: Session = Depends(get_db)) -> dict:
+def simulate_sandbox(payload: SandboxSimulationRequest, user: User = Depends(require_roles("ANALYST", "ADMIN", "DATA_OPS")), db: Session = Depends(get_db)) -> dict:
     run = _scope_run(db, user, payload.run_id)
     try:
         frame = _read_input(run.raw_file_uri, run.raw_file_name)

@@ -4,10 +4,10 @@ import RulesetFields, { type RuleSectionKey } from "./RulesetFields";
 import ThresholdRulesFields, { type ThresholdRule } from "./ThresholdRulesFields";
 
 type ReferenceType = "CASS" | "NCOA" | "POLICYHOLDERS" | "DECEASED" | "INACTIVE_BANK_CUSTOMERS" | "DO_NOT_MAIL" | "PRIOR_RESPONDERS";
-interface ReferenceVersion { id: number; ref_type: ReferenceType | "SUPPRESSION"; version_number: number; original_file_name: string | null; checksum_sha256: string; record_count: number; status: string; validation_errors: string[]; effective_from: string | null; published_at: string | null; }
+interface ReferenceVersion { id: number; ref_type: ReferenceType | "SUPPRESSION"; partner_id?: number | null; version_number: number; original_file_name: string | null; checksum_sha256: string; record_count: number; status: string; validation_errors: string[]; effective_from: string | null; published_at: string | null; }
 interface Ruleset { id: number; version_number: number; partner_id: number | null; partner_name: string | null; display_name: string; section_key?: "ALL" | RuleSectionKey; status: string; is_active: boolean; effective_from: string | null; effective_to: string | null; published_at: string | null; validation_rules: Record<string, unknown>; hygiene_rules: Record<string, unknown>; match_key_config: Record<string, unknown>; scoring_config: Record<string, unknown>; tolerance_rules?: ThresholdRule[]; }
 interface Partner { id: number; name: string; code: string; }
-interface Props { section?: "rules" | "postal"; onAuditEvent?: () => void; }
+interface Props { section?: "rules" | "postal"; onAuditEvent?: () => void; partnerScopedReferences?: boolean; }
 interface RuleForm { validation: Record<string, unknown>; hygiene: Record<string, unknown>; matchKey: Record<string, unknown>; scoring: Record<string, unknown>; toleranceRules: ThresholdRule[]; effectiveFrom: string; effectiveTo: string; }
 
 function localDateTimeInput(value?: string | null): string {
@@ -57,7 +57,7 @@ function thresholdsFor(item: Ruleset, partnerId: string): ThresholdRule[] {
   return [...effective.values()];
 }
 
-export default function ConfigurationManagementPanel({section = "rules"}: Props) {
+export default function ConfigurationManagementPanel({section = "rules", partnerScopedReferences = false}: Props) {
   const [references, setReferences] = useState<ReferenceVersion[]>([]);
   const [rulesets, setRulesets] = useState<Ruleset[]>([]);
   const [partners, setPartners] = useState<Partner[]>([]);
@@ -85,6 +85,7 @@ export default function ConfigurationManagementPanel({section = "rules"}: Props)
     if (!file) return;
     setError(""); setMessage("");
     const body = new FormData(); body.append("file", file);
+    if (partnerScopedReferences) { if (!partnerId) { setError("Choose a partner before uploading postal reference data."); event.target.value = ""; return; } body.append("partner_id", partnerId); }
     const response = await fetch(`/api/v1/reference-data/${type}/upload`, { method: "POST", headers: headers(), body });
     if (!response.ok) setError(await response.text()); else { const result: ReferenceVersion = await response.json(); setMessage(`${type} version ${result.version_number} uploaded with status ${result.status}.`); await refresh(); }
     event.target.value = "";
@@ -148,6 +149,7 @@ export default function ConfigurationManagementPanel({section = "rules"}: Props)
   }
 
   return <div data-config-panel="true" style={{ display: "grid", gap: 20 }}>
+    {partnerScopedReferences && section === "postal" && <label style={{ ...labelStyle, maxWidth: 360 }}>Partner<select value={partnerId} onChange={(e) => setPartnerId(e.target.value)} style={inputStyle}><option value="">Choose partner</option>{partners.map((partner) => <option key={partner.id} value={partner.id}>{partner.name} ({partner.code})</option>)}</select></label>}
     {error && <div style={errorStyle}>{error}</div>}{message && <div style={messageStyle}>{message}</div>}
     {section === "postal" && <section style={panelStyle}><div style={sectionHeader}><div><h2 style={h2Style}>Postal reference data</h2><p style={descriptionStyle}>Upload a CASS or NCOA file, review its validation result, then publish it for use in a pipeline.</p></div><FileUp size={20} color="#162623" /></div><div style={referenceGrid}>{REFERENCE_TYPES.filter(r=>r.type==="CASS"||r.type==="NCOA").map((item) => <div key={item.type} style={referenceCard}><strong>{item.label}</strong><p style={descriptionStyle}>{item.description}</p><label style={uploadButton}><Upload size={14} /> Upload<input type="file" accept=".csv,.parquet,.xlsx" onChange={(event) => void upload(item.type, event)} style={{ display: "none" }} /></label></div>)}</div><h3 style={h3Style}>Version history</h3><table style={tableStyle}><thead><tr style={headerRow}><th style={thStyle}>Type</th><th style={thStyle}>Version</th><th style={thStyle}>File</th><th style={thStyle}>Rows</th><th style={thStyle}>Status</th><th style={thStyle}>Action</th></tr></thead><tbody>{displayReferences.map((item) => <tr key={item.id} style={bodyRow}><td style={tdStyle}>{item.ref_type}</td><td style={tdStyle}>v{item.version_number}</td><td style={tdStyle}>{item.original_file_name || "—"}</td><td style={tdStyle}>{item.record_count.toLocaleString()}</td><td style={tdStyle}><Status status={item.status} />{item.validation_errors.length > 0 && <div style={smallError}>{item.validation_errors.join(" ")}</div>}</td><td style={tdStyle}>{item.status === "VALIDATED" && <button type="button" onClick={() => void publishReference(item.id)} style={smallButton}>Publish</button>}</td></tr>)}{displayReferences.length === 0 && <tr><td colSpan={6} style={emptyCell}>No reference versions yet.</td></tr>}</tbody></table></section>}
     {section === "rules" && <section style={panelStyle}>

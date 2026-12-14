@@ -87,10 +87,10 @@ def _create_run(
     storage_uri = storage_client.put_bytes(
         f"raw/{partner.id}/{campaign.id}/automated_{checksum[:16]}_{_safe_name(file_name)}", data
     )
-    available = pinned_reference_versions(db, campaign.product_code)
+    available = pinned_reference_versions(db, campaign.product_code, partner.id)
     if not rejection_reason and {key.split(":", 1)[0] for key in available} & GLOBAL_SAFEGUARD_TYPES != GLOBAL_SAFEGUARD_TYPES:
         raise ValueError("Approved global deceased and do-not-mail datasets are required for automated intake")
-    reference_version_ids = selected_reference_versions(db, campaign.product_code, set())
+    reference_version_ids = selected_reference_versions(db, campaign.product_code, set(), partner.id)
     run = Run(
         partner_id=partner.id,
         campaign_id=campaign.id,

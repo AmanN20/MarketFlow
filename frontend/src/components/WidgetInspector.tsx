@@ -1,7 +1,7 @@
 import {useState} from "react";
 import {Filter, SlidersHorizontal} from "lucide-react";
 
-export type Settings = {seed_id?:number;quantity?:number;interval?:number;cap_mode?:string;media_id?:number;campaign_id?:number;campaign_ids?:number[];max_member_records?:number;prefix?:string;suffix?:string;population_id?:number;layout_id?:number; list_ids?:number[];ruleset_id?:number;threshold_ruleset_id?:number;mode?:string; states?:string[]; action?:string; reference_id?:number};
+export type Settings = {seed_id?:number;quantity?:number;interval?:number;cap_mode?:string;media_id?:number;campaign_id?:number;campaign_ids?:number[];max_member_records?:number;prefix?:string;suffix?:string;population_id?:number;layout_id?:number; list_ids?:number[];ruleset_id?:number;threshold_ruleset_id?:number;mode?:string; states?:string[]; action?:string; reference_id?:number;expected_quantity?:number;count_tolerance?:number;required_fields?:string[]};
 export type Widget = {id:number; step:string; name:string; category:string; status:string; version:number; partner_id:number|null; settings:Settings};
 type Reference = {id:number; type:string; name:string|null; file:string|null; rows:number; version:number; product:string|null; partner_id?:number|null};
 type Threshold = {partner_id:number|null;step_name:string;metric_name:string;warn_threshold_pct:number;stop_threshold_pct:number};
@@ -38,8 +38,9 @@ export default function WidgetInspector({widget,config,settings,onChange,descrip
   const [seedUploadBusy,setSeedUploadBusy]=useState(false);
   const [seedUploadMessage,setSeedUploadMessage]=useState("");
   const step=widget.step;
-  const ruleStep=["HYGIENE","VALIDATION","MEMBER_MATCH","DEDUPLICATION","SELECTION","TOLERANCE"].includes(step);
-  const neededSection=step==="TOLERANCE"?"TOLERANCE":(["VALIDATION","POST_AUDIT"].includes(step)?"VALIDATION":step==="HYGIENE"?"HYGIENE":["MATCH_KEY","MEMBER_MATCH","DEDUPLICATION"].includes(step)?"MATCHING":"SCORING");
+  const ruleStep=["HYGIENE","VALIDATION","SELECTION","TOLERANCE"].includes(step);
+  const neededSection=step==="TOLERANCE"?"TOLERANCE":(["VALIDATION","POST_AUDIT"].includes(step)?"VALIDATION":step==="HYGIENE"?"HYGIENE":"SCORING");
+  const matchingRuleset=config.rulesets.find(r=>(r.section_key==="MATCHING"||r.section_key==="ALL")&&(r.partner_id==null||r.partner_id===partnerId));
   const availableRulesets=config.rulesets.filter(r=>(r.section_key||"ALL")==="ALL"||r.section_key===neededSection)
     .filter(r=>r.partner_id==null||r.partner_id===partnerId);
   const availableThresholdRulesets=config.rulesets.filter(r=>(r.section_key||"ALL")==="ALL"||r.section_key==="TOLERANCE")
@@ -54,10 +55,11 @@ export default function WidgetInspector({widget,config,settings,onChange,descrip
   const rules=step==="TOLERANCE"?(rule?.section_key==="TOLERANCE"?(rule.tolerance_rules||[]).filter(t=>t.partner_id===partnerId||t.partner_id===null).map(t=>({step:t.step_name,metric:t.metric_name,warn:t.warn_threshold_pct,stop:t.stop_threshold_pct,scope:t.partner_id===null?"Global":"Partner"})):config.tolerances):config.tolerances.filter(t=>t.step.toUpperCase()===step);
   const campaigns=step==="SELECTION";
   const targetCampaigns=config.campaigns.filter(c=>selectedCampaignId==null||c.id===selectedCampaignId);
-  const source=step==="UNIVERSE"?"Member populations":step==="MEDIA_LINK"?"Campaigns & media links":step==="SEED_BUILD"?"SD file records":step==="SPOKEN_KEY"?"Pipeline configuration":step==="INTAKE"||step==="FILE_STANDARDISATION"?"Layouts & File Uploads":step==="HYGIENE"||step==="CASS"?"Address hygiene":step==="NCOA"||step==="POST_AUDIT"?"Post-hygiene audit":step==="SUPPRESSION"?"Global drops":step==="CLIENT_SUPPRESSION"?"Partner opt-outs & JIT lists":step==="STATE_FILTER"?"Campaign target states":step==="DEDUPLICATION"?"Matching rules":step==="OUTPUT"?"Run Monitoring & Downloads":"Rules & Reference Data";
+  const source=step==="UNIVERSE"?"Member populations":step==="MEDIA_LINK"?"Campaigns & media links":step==="SEED_BUILD"?"SD file records":step==="SPOKEN_KEY"?"Pipeline configuration":step==="FULFILMENT_QC"?"Output quality checks":step==="INTAKE"||step==="FILE_STANDARDISATION"?"Layouts & File Uploads":step==="HYGIENE"||step==="CASS"?"Address hygiene":step==="NCOA"||step==="POST_AUDIT"?"Post-hygiene audit":step==="SUPPRESSION"?"Global drops":step==="CLIENT_SUPPRESSION"?"Partner opt-outs & JIT lists":step==="STATE_FILTER"?"Campaign target states":step==="DEDUPLICATION"?"Matching rules":step==="OUTPUT"?"Run Monitoring & Downloads":"Rules & Reference Data";
   return <section className="pd-inspector">
     <header><span className="pd-symbol">{step==="STATE_FILTER"?<Filter/>:<SlidersHorizontal/>}</span><div><h3>{widget.name}</h3><small>{source}</small></div></header>
     <p>{description}</p>
+    {step==="MEMBER_MATCH" && <><h4>Published matching rules</h4><p>{matchingRuleset?`${matchingRuleset.display_name||`Matching v${matchingRuleset.version}`} · configured in Business Rules`:"No matching rules have been published in Business Rules yet."}</p><p>This stage uses the published rules to compare incoming records with member holdings. The same rules are used for deduplication.</p></>}
     {step==="SEED_BUILD" && <>
       <p>Upload and publish an SD CSV here. Its records enter at the start of the run and pass through the same validation, address, member, state, and suppression checks as other records.</p>
       <label>Upload SD CSV<input type="file" accept=".csv,text/csv" disabled={seedUploadBusy||!partnerId} onChange={event=>{setSeedUploadFile(event.target.files?.[0]||null);setSeedUploadMessage("")}}/></label>
@@ -99,8 +101,23 @@ export default function WidgetInspector({widget,config,settings,onChange,descrip
       }):<p>No campaigns are configured for this partner.</p>}</fieldset>
       {config.campaigns.length>0 && settings.campaign_id===undefined && settings.campaign_ids?.length!==1 && <p role="alert">Choose one campaign for this pipeline.</p>}
     </>}
-    {step==="SPOKEN_KEY" && <>{(["prefix","suffix"] as const).map(field=><label key={field}>Tracking key {field}<input maxLength={16} value={settings[field]||""} onChange={e=>onChange({...settings,[field]:e.target.value.toUpperCase()})}/></label>)}
-      <p>Each selected mailpiece gets a unique text identifier in the spoken_key column.</p></>}
+    {step==="SPOKEN_KEY" && <>{(["prefix","suffix"] as const).map(field=><label key={field}>Spoken key {field}<input maxLength={16} value={settings[field]||""} onChange={e=>onChange({...settings,[field]:e.target.value.toUpperCase()})}/></label>)}
+      <p>A unique spoken_key is attached to every processed record and included in both the mailing and rejects CSV files.</p></>}
+    {step==="FULFILMENT_QC" && <>
+      <p>QC runs after selection and spoken-key generation. Any failed check pauses the run for review before the output files are delivered.</p>
+      <label>Expected mail quantity (optional)<input type="number" min="0" step="1" value={settings.expected_quantity??""} onChange={e=>onChange({...settings,expected_quantity:e.target.value===""?undefined:Number(e.target.value)})}/></label>
+      <label>Allowed count difference<input type="number" min="0" step="1" value={settings.count_tolerance??0} onChange={e=>onChange({...settings,count_tolerance:Number(e.target.value)})}/></label>
+      <p>Leave expected quantity blank when the campaign quantity is a maximum rather than a target.</p>
+      <fieldset><legend>Mandatory mail output fields</legend>
+        {["first_name","last_name","address_1","city","state","zip","key_code","spoken_key","dob","last_mailed_date"].map(field=>{
+          const required=settings.required_fields??["first_name","last_name","address_1","city","state","zip","key_code","spoken_key"];
+          const fixed=["key_code","spoken_key"].includes(field);
+          return <label key={field} className="pd-list-option"><input type="checkbox" checked={required.includes(field)} disabled={fixed} onChange={e=>onChange({...settings,required_fields:e.target.checked?[...required,field]:required.filter(value=>value!==field)})}/>
+            <span>{field.replace(/_/g," ")}{fixed?" · always required":""}</span></label>;
+        })}
+      </fieldset>
+      <p>QC also checks the output column structure and confirms the mailing count does not exceed the campaign limit.</p>
+    </>}
     {step==="UNIVERSE" && <>
       <label>Published member holdings file<select value={settings.population_id||""} onChange={e=>onChange({...settings,population_id:Number(e.target.value)||undefined,max_member_records:settings.max_member_records??1000})}>
         <option value="">Select a member file</option>{config.member_populations.map(s=><option key={s.id} value={s.id}>{s.filename} / v{s.id} / {s.rows} rows</option>)}</select></label>
@@ -138,7 +155,7 @@ export default function WidgetInspector({widget,config,settings,onChange,descrip
       {step==="CASS" && <p>The CASS lookup uses the cleaned address, city, state, and ZIP5. Matching reference rows provide deliverability status and ZIP+4; address corrections are applied when supplied by the reference.</p>}
       {step==="NCOA" && <p>When the person and previous address match an NCOA mover record, their address, city, state, and ZIP+4 are updated to the new address. The post-hygiene audit then evaluates the updated record.</p>}
     </>}
-    {step==="DEDUPLICATION" && <p>Duplicate keys are generated from the matching configuration selected above. One record survives for each key; duplicates in the same file and previously mailed campaign records are removed.</p>}
+    {step==="DEDUPLICATION" && <p>Duplicate keys use the same published matching rules as Member Match. One record survives for each key; duplicates in the same file and previously mailed campaign records are removed.</p>}
     {step==="STATE_FILTER" && <>
       <h4>Campaign target states</h4>
       <p>The run keeps records from the selected campaign’s target states. A campaign with no state targets allows all valid states.</p>

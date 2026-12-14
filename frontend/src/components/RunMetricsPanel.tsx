@@ -4,7 +4,7 @@ import { Download, RefreshCw } from "lucide-react";
 interface Run { pipeline_version_id?: number; run_id: string; run_number: number; partner_id: number; partner_name: string | null; partner_code: string | null; campaign_id: number; campaign_name: string | null; product_code: string | null; raw_file_name: string; received_date: string; status: string; current_step: string; created_at: string | null; }
 interface Metric { step_name: string; metric_name: string; in_count: number; passed_count: number; changed_count: number; rejected_count: number; tolerance_status: string; rate_pct: number; stop_threshold_pct: number | null; reason_breakdown: Record<string, number>; }
 interface RecordResult { record_id: string; input_row: number; status: string; final_step: string; reason_code: string | null; reason_codes: string[]; reason_details?: string[]; values: Record<string, string | null>; }
-interface RunReport { run_id: string; stages: {name:string;operations:string[]}[]; status: string; raw_in: number; final_mail_count: number; reject_count: number; pending_count: number; output_ready: boolean; reconciliation: { expected_reject_count: number | null; reconciled: boolean | null }; rejects_by_step_and_reason: Record<string, Record<string, number>>; }
+interface RunReport { run_id: string; stages: {name:string;operations:string[];skipped?:boolean}[]; status: string; raw_in: number; final_mail_count: number; reject_count: number; pending_count: number; output_ready: boolean; reconciliation: { expected_reject_count: number | null; reconciled: boolean | null }; rejects_by_step_and_reason: Record<string, Record<string, number>>; }
 interface RunApproval { id: number; run_id: string; status: string; payload: { requested_decision?: string }; comment: string | null; }
 
 export default function RunMetricsPanel({ initialRunId = "" }: { initialRunId?: string }) {
@@ -148,13 +148,13 @@ function PipelineWaterfall({ run, stages }: { run: Run; stages: RunReport["stage
     <div style={waterfallHeader}><strong>Pipeline progress — click a stage for record details</strong><span style={statusStyle(run.status === "NEEDS_REVIEW" || run.status === "FAILED" ? "STOP" : "OK")}>{run.status}</span></div>
     <div style={progressTrack}><div style={{ ...progressFill, width: `${progress}%`, background: run.status === "FAILED" || run.status === "NEEDS_REVIEW" ? "#D97706" : "#236B55" }} /></div>
     <div style={stageGrid}>{stages.map((stage, index) => {
-      const done = terminal || index < currentIndex;
-      const current = !terminal && index === currentIndex;
+      const done = terminal || index < currentIndex || Boolean(stage.skipped);
+      const current = !terminal && !stage.skipped && index === currentIndex;
       const failed = run.status === "FAILED" && current;
       const affected = records.filter((record) => stage.operations.includes(record.final_step));
       const isExpanded = expanded === stage.name;
       return <div key={stage.name} style={stageItem}>
-        <button type="button" onClick={() => setExpanded(isExpanded ? null : stage.name)} style={stageButton}><div style={stageDot(done, current, failed)}>{done ? "✓" : index + 1}</div><span style={{ ...stageLabel, fontWeight: current ? 700 : 500 }}>{stage.name}</span><small style={stageCount}>{affected.length ? `${affected.length} record${affected.length === 1 ? "" : "s"}` : ""}</small></button>
+        <button type="button" onClick={() => setExpanded(isExpanded ? null : stage.name)} style={stageButton}><div style={stageDot(done, current, failed)}>{stage.skipped ? "–" : done ? "✓" : index + 1}</div><span style={{ ...stageLabel, fontWeight: current ? 700 : 500 }}>{stage.name}{stage.skipped ? " · skipped" : ""}</span><small style={stageCount}>{affected.length ? `${affected.length} record${affected.length === 1 ? "" : "s"}` : ""}</small></button>
         {isExpanded && <div style={stageDetails}>{affected.length ? affected.slice(0, 100).map((record) => <div key={record.record_id} style={recordRow}><strong>Row {record.input_row}</strong><span>{record.status}</span><span>{record.reason_code || "No rejection reason"}</span></div>) : <span style={noRecords}>No records stopped at this stage.</span>}</div>}
       </div>;
     })}</div>

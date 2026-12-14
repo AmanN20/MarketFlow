@@ -21,7 +21,7 @@ from app.core.security import enforce_partner_scope, get_accessible_partner_ids,
 from app.db.models import ApprovalRequest, Campaign, Partner, PartnerLayout, PipelineVersion, ProspectRecord, RecordLineage, ReferenceVersion, RulesetVersion, Run, RunStepMetric, User
 from app.db.session import get_db
 from app.services.pipeline_stages import DEFAULT_STEPS, PIPELINE_STAGES
-from app.services.pipelines import latest, pin_pipeline, stage_settings
+from app.services.pipelines import latest, pin_pipeline, skipped_steps, stage_settings
 from app.services.audit import log_audit
 from app.services.deduplication import deduplicate_run
 from app.services.suppression import suppress_run
@@ -410,7 +410,7 @@ async def upload_partner_file(
 
     safe_name = re.sub(r"[^A-Za-z0-9_.-]", "_", original_name)
     run_id = str(uuid4())
-    reference_version_ids = pinned_reference_versions(db, selected_product)
+    reference_version_ids = pinned_reference_versions(db, selected_product, partner_id)
     available_global = {key.split(":", 1)[0] for key in reference_version_ids if key.split(":", 1)[0] in GLOBAL_SAFEGUARD_TYPES}
     if available_global != GLOBAL_SAFEGUARD_TYPES:
         raise HTTPException(status_code=409, detail="Approved global deceased and do-not-mail datasets are required before creating a run")
@@ -429,7 +429,7 @@ async def upload_partner_file(
         ).all()
         if not selected_ids.issubset({version.id for version in selectable}):
             raise HTTPException(status_code=400, detail="Only approved optional lists for this campaign product may be selected")
-    reference_version_ids = selected_reference_versions(db, selected_product, selected_ids)
+    reference_version_ids = selected_reference_versions(db, selected_product, selected_ids, partner_id)
 
     storage_uri = storage_client.put_bytes(f"raw/{partner_id}/{campaign_id}/{run_id}_{safe_name}", data)
     checksum = storage_client.sha256_bytes(data)
@@ -842,13 +842,14 @@ def get_run_report(
     raw_in = intake.in_count if intake else len(records)
     output_ready = run.status == "COMPLETED"
     binding = run.pipeline_binding
-    steps = db.get(PipelineVersion, binding.version_id).steps if binding else DEFAULT_STEPS
+    pipeline = db.get(PipelineVersion, binding.version_id) if binding else None
+    steps = pipeline.steps if pipeline else DEFAULT_STEPS
     if not binding and run.status == "COMPLETED" and all(m.step_name != "TOLERANCE" for m in metrics):
         steps = [m.step_name for m in metrics]
-    # Older published plans retain their original execution sequence.
-    stages = [{"name": name, "operations": [op for op in ops if op in steps]}
-              for name, ops in PIPELINE_STAGES.items()] if "TOLERANCE" in steps else [
-                  {"name": step.replace("_", " ").title(), "operations": [step]} for step in steps]
+    stage_names = {operation: name for name, operations in PIPELINE_STAGES.items() for operation in operations}
+    skipped = set(skipped_steps(db, pipeline)) if pipeline else set()
+    stages = [{"name": f"{stage_names.get(step, 'Pipeline')} · {step.replace('_', ' ')}", "operations": [step], "skipped": step in skipped}
+              for step in steps]
     return {
         "stages": stages,
         "run_id": run.id,

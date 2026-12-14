@@ -29,14 +29,14 @@ def settings(db, partner_id):
 
 
 @router.get("/{partner_id}")
-def read(partner_id: int, user: User = Depends(require_roles("ADMIN")), db: Session = Depends(get_db)):
+def read(partner_id: int, user: User = Depends(require_roles("ADMIN", "DATA_OPS")), db: Session = Depends(get_db)):
     enforce_partner_scope(user, partner_id)
     return settings(db, partner_id)
 
 
 @router.post("/{partner_id}/{action}")
 def save(partner_id: int, action: Literal["draft", "publish"], data: Instructions,
-         user: User = Depends(require_roles("ADMIN")), db: Session = Depends(get_db)):
+         user: User = Depends(require_roles("ADMIN", "DATA_OPS")), db: Session = Depends(get_db)):
     enforce_partner_scope(user, partner_id)
     if not db.query(Partner.id).filter_by(id=partner_id).with_for_update().first():
         raise HTTPException(404, "Partner not found")

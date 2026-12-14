@@ -25,7 +25,8 @@ TEMPLATES = {
     "TOLERANCE": ("Error-rate tolerance checks", "Rules & hygiene"),
     "SELECTION": ("Widget 15 - Selection", "Selection & build"),
     "SEED_BUILD": ("Widget 14 - SD file build", "SD file build"),
-    "SPOKEN_KEY": ("Spoken key", "Selection & build"),
+    "SPOKEN_KEY": ("Widget 16 - Spoken key", "Selection & build"),
+    "FULFILMENT_QC": ("Widget 17 - Fulfilment QC", "Output"),
     "OUTPUT": ("Mail & rejects", "Output"),
 }
 
@@ -47,7 +48,7 @@ def catalog(db, partner_id):
 
 
 def serialize_widget(w):
-    renamed_default_steps = {"INTAKE", "FILE_STANDARDISATION", "VALIDATION", "HYGIENE", "CASS", "NCOA", "SUPPRESSION", "STATE_FILTER", "DEDUPLICATION", "SEED_BUILD", "SELECTION"}
+    renamed_default_steps = {"INTAKE", "FILE_STANDARDISATION", "VALIDATION", "HYGIENE", "CASS", "NCOA", "SUPPRESSION", "STATE_FILTER", "DEDUPLICATION", "SEED_BUILD", "SELECTION", "SPOKEN_KEY"}
     return {"id": w.id, "step": w.step, "name": TEMPLATES[w.step][0] if w.step in renamed_default_steps and w.partner_id is None else w.name, "category": TEMPLATES[w.step][1] if w.step in {"HYGIENE", "CASS", "NCOA"} and w.partner_id is None else w.category,
             "version": w.version, "status": w.status, "settings": w.settings, "partner_id": w.partner_id}
 
@@ -74,6 +75,21 @@ def validate_settings(db, step, settings):
         for value in settings.values():
             if not isinstance(value, str) or len(value) > 16 or not all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-" for c in value):
                 raise ValueError("Tracking key affixes accept up to 16 uppercase letters, digits or hyphens.")
+    if step == "FULFILMENT_QC":
+        qc_fields = {"first_name", "last_name", "address_1", "city", "state", "zip", "dob",
+                     "last_mailed_date", "key_code", "spoken_key"}
+        allowed[step] = {"expected_quantity", "count_tolerance", "required_fields"}
+        expected = settings.get("expected_quantity")
+        tolerance = settings.get("count_tolerance", 0)
+        required = settings.get("required_fields", ["first_name", "last_name", "address_1", "city", "state", "zip", "key_code", "spoken_key"])
+        if expected is not None and (type(expected) is not int or expected < 0):
+            raise ValueError("Expected mail quantity must be a whole number of zero or more.")
+        if type(tolerance) is not int or tolerance < 0:
+            raise ValueError("Count tolerance must be a whole number of zero or more.")
+        if not isinstance(required, list) or any(not isinstance(field, str) or field not in qc_fields for field in required) or len(required) != len(set(required)):
+            raise ValueError("Choose valid, non-duplicate mandatory output fields.")
+        if not {"key_code", "spoken_key"}.issubset(required):
+            raise ValueError("Key code and spoken key must remain mandatory QC fields.")
     if "ruleset_id" in settings:
         rid = settings["ruleset_id"]
         rule = db.get(RulesetVersion, rid) if type(rid) is int else None

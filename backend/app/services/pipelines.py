@@ -16,8 +16,17 @@ def stage_settings(db, version):
         return {}
     configuration = db.get(PipelineConfiguration, version.id)
     if configuration:
-        return configuration.stages
+        return {step: settings for step, settings in (configuration.stages or {}).items() if step != "__skipped_steps__"}
     return {step: w.settings for step, w in bound_widgets(db, version.id).items()}
+
+
+def skipped_steps(db: Session, version):
+    if not version:
+        return []
+    configuration = db.get(PipelineConfiguration, version.id)
+    if not configuration or not isinstance(configuration.stages, dict):
+        return []
+    return [step for step in configuration.stages.get("__skipped_steps__", []) if step in version.steps]
 
 
 def pin_pipeline(db: Session, run, version):
@@ -26,17 +35,18 @@ def pin_pipeline(db: Session, run, version):
         db.add(RunInstructions(run_id=run.id, instructions_id=instructions.id))
     if version:
         widgets = stage_settings(db, version)
+        skipped = set(skipped_steps(db, version))
         pinned = dict(run.reference_version_ids or {})
         for step in ("CASS", "NCOA"):
-            if step in widgets and widgets[step].get("reference_id"):
+            if step not in skipped and step in version.steps and step in widgets and widgets[step].get("reference_id"):
                 pinned[step] = widgets[step]["reference_id"]
         suppression = widgets.get("SUPPRESSION")
-        if suppression and suppression.get("list_ids"):
+        if "SUPPRESSION" not in skipped and suppression and suppression.get("list_ids"):
             for ref in db.query(ReferenceVersion).filter(ReferenceVersion.id.in_(suppression["list_ids"])):
                 if ref.product_code is None or ref.product_code == run.product_code:
                     pinned[reference_key(ref.ref_type, ref.product_code, ref.dataset_name)] = ref.id
         client_suppression = widgets.get("CLIENT_SUPPRESSION")
-        if client_suppression and client_suppression.get("list_ids"):
+        if "CLIENT_SUPPRESSION" not in skipped and client_suppression and client_suppression.get("list_ids"):
             for ref in db.query(ReferenceVersion).filter(
                 ReferenceVersion.id.in_(client_suppression["list_ids"]),
                 ReferenceVersion.ref_type == "CLIENT_SUPPRESSION",
@@ -53,7 +63,7 @@ def pin_pipeline(db: Session, run, version):
                 pinned[reference_key(ref.ref_type, None, ref.dataset_name)] = ref.id
         run.reference_version_ids = pinned
         sources = {}
-        if "MEMBER_MATCH" in version.steps:
+        if "MEMBER_MATCH" in version.steps and "MEMBER_MATCH" not in skipped:
             refs = db.query(ReferenceVersion).filter_by(ref_type="POLICYHOLDERS", is_active=True, status="PUBLISHED")
             selected = widgets.get("MEMBER_MATCH")
             if selected and selected.get("reference_id"):

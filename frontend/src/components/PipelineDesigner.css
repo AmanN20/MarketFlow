@@ -38,6 +38,12 @@ main:has(.pd){max-width:1680px!important;}
 .pd .react-flow__node.pd-node-active{background:#ddf0e4;border:2px solid #3c7758;}
 .pd-stage-label{display:grid;justify-items:center;gap:5px;width:100%;min-width:0;box-sizing:border-box;padding:10px 5px;cursor:pointer;font-size:13px;text-align:center;}
 .pd-stage-label strong,.pd-stage-label small{display:block;width:100%;min-width:0;white-space:normal;overflow-wrap:anywhere;line-height:1.3;}
+.pd .react-flow__node.pd-widget-card{width:210px;}
+.pd .react-flow__node.pd-widget-skipped{background:#f0f1ec;color:#6b746d;border-style:dashed;}
+.pd-widget-actions{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px;width:100%;margin-top:2px;}
+.pd-widget-actions button{display:flex;align-items:center;justify-content:center;gap:2px;min-width:0;padding:4px 1px;border:1px solid #cbd8ce;border-radius:4px;background:#f8faf7;color:#284c39;font-size:9px;}
+.pd-widget-actions button:hover{background:#dcebe0;}
+.pd .react-flow__node.pd-widget-skipped .pd-widget-actions button{background:#fff;border-color:#d4d8d2;color:#526057;}
 .pd-canvas .react-flow__minimap{width:90px;height:65px;}
 .pd-canvas .react-flow__controls button{border-radius:0;padding:4px;}
 .pd-right{display:flex;flex-direction:column;gap:18px;}
