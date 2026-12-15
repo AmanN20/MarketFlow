@@ -1,0 +1,62 @@
+name: marketflow-aws-pilot
+x-app: &app
+  image: ${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/marketflow-pilot/backend:${IMAGE_TAG:?Set IMAGE_TAG}
+  restart: unless-stopped
+  environment:
+    DATABASE_URL: postgresql+psycopg://marketflow:${PILOT_DB_PASSWORD:?Set PILOT_DB_PASSWORD}@postgres:5432/marketflow
+    REDIS_URL: redis://redis:6379/0
+    ENVIRONMENT: pilot
+    STORAGE_BACKEND: s3
+    S3_BUCKET_NAME: ${S3_BUCKET_NAME:?Set S3_BUCKET_NAME}
+    AWS_REGION: ${AWS_REGION:?Set AWS_REGION}
+    JWT_SECRET_KEY: ${PILOT_JWT_SECRET:?Set PILOT_JWT_SECRET}
+    PII_ENCRYPTION_KEY: ${PILOT_PII_KEY:?Set PILOT_PII_KEY}
+    RETENTION_DAYS: ${RETENTION_DAYS:-7}
+  depends_on:
+    postgres: { condition: service_healthy }
+    redis: { condition: service_healthy }
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: marketflow
+      POSTGRES_USER: marketflow
+      POSTGRES_PASSWORD: ${PILOT_DB_PASSWORD:?Set PILOT_DB_PASSWORD}
+    volumes: [db:/var/lib/postgresql/data]
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U marketflow]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    volumes: [queue:/data]
+    command: [redis-server, --appendonly, "yes"]
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+  backend:
+    <<: *app
+    healthcheck:
+      test: [CMD, python, -c, "import json,urllib.request; assert json.load(urllib.request.urlopen('http://localhost:8000/health'))['status']=='healthy'"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+  worker:
+    <<: *app
+    command: [celery, -A, app.worker.celery_app, worker, --loglevel=info, --concurrency=1]
+  scheduler:
+    <<: *app
+    command: [celery, -A, app.worker.celery_app, beat, --loglevel=info]
+  web:
+    image: ${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/marketflow-pilot/frontend:${IMAGE_TAG:?Set IMAGE_TAG}
+    restart: unless-stopped
+    depends_on: { backend: { condition: service_healthy } }
+    ports: ["127.0.0.1:5180:8080"]
+volumes:
+  db:
+  queue:

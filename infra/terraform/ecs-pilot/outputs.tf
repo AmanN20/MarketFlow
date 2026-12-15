@@ -1,0 +1,10 @@
+output "region" { value = var.aws_region }
+output "ecs_cluster" { value = aws_ecs_cluster.app.name }
+output "alb_dns_name" { value = aws_lb.app.dns_name }
+output "cloudfront_url" { value = "https://${aws_cloudfront_distribution.web.domain_name}" }
+output "cloudfront_distribution_id" { value = aws_cloudfront_distribution.web.id }
+output "web_bucket" { value = aws_s3_bucket.web.bucket }
+output "data_bucket" { value = var.data_bucket }
+output "rds_endpoint" { value = aws_db_instance.app.address }
+output "ecs_services" { value = [aws_ecs_service.api.name, aws_ecs_service.worker.name, aws_ecs_service.scheduler.name] }
+output "github_actions_role_arn" { value = aws_iam_role.github_actions.arn }

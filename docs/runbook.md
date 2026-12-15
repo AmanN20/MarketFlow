@@ -53,3 +53,9 @@ In-app notifications are persisted for authorized users. If `NOTIFICATION_WEBHOO
 2. Deploy the API, worker, and scheduler from the same image revision.
 3. Verify `/health`, one worker task, and scheduler registration after rollout.
 4. If a deployment is unhealthy, roll back the image revision, preserve the database, and retry failed runs only after the worker is healthy.
+
+### AWS ECS Fargate pilot
+
+The deployed pilot follows `docs/architecture.md`: CloudFront/S3 serves the UI, and ECS runs the API, worker, and scheduler against private RDS PostgreSQL and Redis. Use the exact AWS checks and rollback notes in [aws-pilot-deployment.md](aws-pilot-deployment.md). CloudWatch log groups are `/ecs/marketflow-pilot/api`, `/ecs/marketflow-pilot/worker`, and `/ecs/marketflow-pilot/scheduler`.
+
+The Fargate RDS database was initialized fresh. The EC2 Compose database is retained and has not been migrated. Keep the EC2 pilot until its required configuration and run data are exported or deliberately recreated in Fargate.

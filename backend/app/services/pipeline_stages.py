@@ -37,8 +37,8 @@ def ordered_steps(steps):
     return list(steps)
 
 
-def validate_plan(steps, member_action, skipped_steps=()):
-    allowed = {operation for operations in PIPELINE_STAGES.values() for operation in operations}
+def validate_plan(steps, member_action, skipped_steps=(), custom_steps=()):
+    allowed = {operation for operations in PIPELINE_STAGES.values() for operation in operations} | set(custom_steps)
     if not isinstance(steps, (list, tuple)) or not steps or any(step not in allowed for step in steps):
         raise ValueError("The pipeline must contain supported widgets.")
     if len(set(steps)) != len(steps):

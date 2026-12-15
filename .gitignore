@@ -27,6 +27,8 @@ data/generated/
 *.tfstate
 *.tfstate.*
 *.tfvars
+*.tfplan
+**/tfplan*
 
 # IDE / OS
 .DS_Store

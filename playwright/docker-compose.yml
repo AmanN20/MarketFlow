@@ -1,0 +1,107 @@
+services:
+  database:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: marketflow_pw
+      POSTGRES_PASSWORD: marketflow_pw_only_local
+      POSTGRES_DB: marketflow_pw
+    ports:
+      - "25432:5432"
+    volumes:
+      - playwright_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U marketflow_pw -d marketflow_pw"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "26379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  backend:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+    environment:
+      ENVIRONMENT: test
+      APP_NAME: MarketFlow Playwright
+      DATABASE_URL: postgresql+psycopg://marketflow_pw:marketflow_pw_only_local@database:5432/marketflow_pw
+      REDIS_URL: redis://redis:6379/0
+      JWT_SECRET_KEY: playwright-only-secret-change-me
+      JWT_ALGORITHM: HS256
+      JWT_EXPIRE_MINUTES: 480
+      PII_ENCRYPTION_KEY: playwright-only-pii-key-change-me
+      STORAGE_BACKEND: local
+      LOCAL_STORAGE_PATH: /app/storage
+      RETENTION_DAYS: 90
+      SLOW_RUN_THRESHOLD_MINUTES: 30
+    ports:
+      - "28000:8000"
+    volumes:
+      - ../backend:/app
+      - ./.storage:/app/storage
+      - ./support:/playwright/support:ro
+    depends_on:
+      database:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  worker:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    command: celery -A app.worker.celery_app worker --loglevel=warning --concurrency=1
+    environment:
+      ENVIRONMENT: test
+      APP_NAME: MarketFlow Playwright
+      DATABASE_URL: postgresql+psycopg://marketflow_pw:marketflow_pw_only_local@database:5432/marketflow_pw
+      REDIS_URL: redis://redis:6379/0
+      JWT_SECRET_KEY: playwright-only-secret-change-me
+      JWT_ALGORITHM: HS256
+      JWT_EXPIRE_MINUTES: 480
+      PII_ENCRYPTION_KEY: playwright-only-pii-key-change-me
+      STORAGE_BACKEND: local
+      LOCAL_STORAGE_PATH: /app/storage
+      RETENTION_DAYS: 90
+      SLOW_RUN_THRESHOLD_MINUTES: 30
+    volumes:
+      - ../backend:/app
+      - ./.storage:/app/storage
+    depends_on:
+      backend:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  frontend:
+    build:
+      context: ../frontend
+      dockerfile: Dockerfile
+    environment:
+      VITE_API_TARGET: http://backend:8000
+    ports:
+      - "25173:5173"
+    volumes:
+      - ../frontend:/app
+      - playwright_node_modules:/app/node_modules
+    depends_on:
+      backend:
+        condition: service_healthy
+
+volumes:
+  playwright_pgdata:
+  playwright_node_modules:

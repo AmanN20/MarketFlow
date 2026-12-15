@@ -18,7 +18,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.core.security import enforce_partner_scope, get_accessible_partner_ids, mask_pii_record, require_roles
-from app.db.models import ApprovalRequest, Campaign, Partner, PartnerLayout, PipelineVersion, ProspectRecord, RecordLineage, ReferenceVersion, RulesetVersion, Run, RunStepMetric, User
+from app.db.models import ApprovalRequest, Campaign, CustomWidgetDefinition, Partner, PartnerLayout, PipelineVersion, PipelineWidget, ProspectRecord, RecordLineage, ReferenceVersion, RulesetVersion, Run, RunStepMetric, User, WidgetRelease
 from app.db.session import get_db
 from app.services.pipeline_stages import DEFAULT_STEPS, PIPELINE_STAGES
 from app.services.pipelines import latest, pin_pipeline, skipped_steps, stage_settings
@@ -908,6 +908,13 @@ def get_run_report(
     if not binding and run.status == "COMPLETED" and all(m.step_name != "TOLERANCE" for m in metrics):
         steps = [m.step_name for m in metrics]
     stage_names = {operation: name for name, operations in PIPELINE_STAGES.items() for operation in operations}
+    if pipeline:
+        custom_stage_rows = db.query(WidgetRelease.step, CustomWidgetDefinition.stage_key).join(
+            PipelineWidget, PipelineWidget.widget_id == WidgetRelease.id
+        ).join(CustomWidgetDefinition, CustomWidgetDefinition.widget_release_id == WidgetRelease.id).filter(
+            PipelineWidget.pipeline_id == pipeline.id
+        ).all()
+        stage_names.update({step: stage for step, stage in custom_stage_rows})
     skipped = set(skipped_steps(db, pipeline)) if pipeline else set()
     stages = []
     for step in steps:

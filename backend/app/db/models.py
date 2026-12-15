@@ -291,6 +291,24 @@ class WidgetRelease(Base):
     settings: Mapped[dict] = mapped_column(JSON)
 
 
+class CustomWidgetDefinition(Base):
+    """Executable definition attached to a versioned WidgetRelease."""
+    __tablename__ = "custom_widget_definitions"
+
+    widget_release_id: Mapped[int] = mapped_column(ForeignKey("widget_releases.id", ondelete="CASCADE"), primary_key=True)
+    widget_key: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    stage_key: Mapped[str] = mapped_column(String(40), nullable=False)
+    execution_mode: Mapped[str] = mapped_column(String(16), nullable=False)
+    source_code: Mapped[str] = mapped_column(Text, nullable=False)
+    description: Mapped[str] = mapped_column(String(500), default="")
+    input_description: Mapped[str] = mapped_column(String(240), default="Candidate records")
+    output_description: Mapped[str] = mapped_column(String(240), default="Updated records")
+    data_owner: Mapped[str] = mapped_column(String(120), default="MarketFlow")
+    settings_schema_json: Mapped[list] = mapped_column(JSON, default=list)
+    created_by: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class PipelineWidget(Base):
     __tablename__ = "pipeline_widgets"
 

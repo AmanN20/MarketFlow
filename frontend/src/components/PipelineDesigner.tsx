@@ -145,7 +145,7 @@ function Editor({partner, onRunCreated,onConfigure}: {onConfigure:(tab:string)=>
   }
   if (!plan) return <p role="status">{message || "Loading pipeline…"}</p>;
   const library = plan.library;
-  const bound = (step:string) => library.find(w=>w.id===plan.widgets[step]) ?? library.find(w=>w.step===step && w.partner_id===null)!;
+  const bound = (step:string) => library.find(w=>w.id===plan.widgets[step]) ?? library.find(w=>w.id===inspected&&w.step===step) ?? library.find(w=>w.step===step&&w.partner_id===partner.id) ?? library.find(w=>w.step===step && w.partner_id===null)!;
   const hasMediaLink=plan.steps.includes("MEDIA_LINK")&&!plan.skipped_steps.includes("MEDIA_LINK");
   const selectedMediaCampaignId=hasMediaLink?mediaCampaignSelection(plan.stage_settings.MEDIA_LINK)?.[0]:undefined;
   const pipelineCampaignId=selectedMediaCampaignId??plan.stage_settings.STATE_FILTER?.campaign_id;
@@ -202,6 +202,8 @@ function Editor({partner, onRunCreated,onConfigure}: {onConfigure:(tab:string)=>
   function stageSummary(step:string) {
     const config=plan!.configuration;
     const settings=plan!.stage_settings[step]||{};
+    const customWidget=library.find(widget=>widget.step===step&&widget.custom&&widget.id===plan!.widgets[step]);
+    if(customWidget)return `${customWidget.widget_key} · v${customWidget.version}`;
     if(step==="SEED_BUILD") return settings.seed_id?(settings.quantity||1)+" SD records":"Choose a published SD file";
     if(step==="MEDIA_LINK") return "Campaign codes from the run selection";
     if(step==="SPOKEN_KEY") return "Unique ID on every record";
@@ -250,7 +252,7 @@ function Editor({partner, onRunCreated,onConfigure}: {onConfigure:(tab:string)=>
     const Icon = icons[currentWidget.category] || Layers;
     const isSkipped = plan.skipped_steps.includes(step);
     const isRequired = plan.required_steps.includes(step);
-    const positionLocked = step === "INTAKE" || step === "OUTPUT";
+    const positionLocked = step === "INTAKE" || step === "OUTPUT" || Boolean(currentWidget.custom);
     const activeDependents = plan.steps.filter(other => widgetDependencies[other]?.includes(step) && !plan.skipped_steps.includes(other));
     const locked = isRequired || activeDependents.length > 0;
     const stop = (event: MouseEvent) => event.stopPropagation();
@@ -260,14 +262,32 @@ function Editor({partner, onRunCreated,onConfigure}: {onConfigure:(tab:string)=>
       className:"pd-node pd-widget-card"+(step===selected?" pd-node-active":"")+(isSkipped?" pd-widget-skipped":""),
       data:{label:<div className="pd-stage-label"><Icon size={18}/><strong>{index+1}. {currentWidget.name}</strong><small>{isSkipped?"Skipped · will not run":stageSummary(step)}</small>
         <div className="pd-widget-actions">
-          <button type="button" className="nodrag nopan" title="Move earlier" aria-label={`Move ${currentWidget.name} earlier`} disabled={busy||positionLocked||index<=1} onClick={event=>{stop(event);moveWidget(step,-1);}}><ArrowUp size={11}/><span>Up</span></button>
-          <button type="button" className="nodrag nopan" title="Move later" aria-label={`Move ${currentWidget.name} later`} disabled={busy||positionLocked||visualIndex>=visualSteps.length-2} onClick={event=>{stop(event);moveWidget(step,1);}}><ArrowDown size={11}/><span>Down</span></button>
+          <button type="button" className="nodrag nopan" title={currentWidget.custom?"Custom widgets stay in their configured stage":"Move earlier"} aria-label={`Move ${currentWidget.name} earlier`} disabled={busy||positionLocked||index<=1} onClick={event=>{stop(event);moveWidget(step,-1);}}><ArrowUp size={11}/><span>Up</span></button>
+          <button type="button" className="nodrag nopan" title={currentWidget.custom?"Custom widgets stay in their configured stage":"Move later"} aria-label={`Move ${currentWidget.name} later`} disabled={busy||positionLocked||visualIndex>=visualSteps.length-2} onClick={event=>{stop(event);moveWidget(step,1);}}><ArrowDown size={11}/><span>Down</span></button>
           <button type="button" className="nodrag nopan" title={locked?isRequired?"This widget is required":"Disable or remove dependent widgets first":isSkipped?"Enable widget":"Skip widget"} aria-label={`${isSkipped?"Enable":"Skip"} ${currentWidget.name}`} disabled={busy||locked} onClick={event=>{stop(event);toggleSkipped(step);}}>{isSkipped?<Play size={11}/>:<Pause size={11}/>}<span>{isSkipped?"Resume":"Skip"}</span></button>
           <button type="button" className="nodrag nopan" title={locked?isRequired?"This widget is required":"Disable or remove dependent widgets first":"Delete widget from pipeline"} aria-label={`Delete ${currentWidget.name} from pipeline`} disabled={busy||locked} onClick={event=>{stop(event);removeWidget(step);}}><Trash2 size={11}/><span>Delete</span></button>
         </div></div>}
     };
   });
   const edges: Edge[] = nodes.slice(1).map((node,i)=>({id:"edge-"+i,source:nodes[i].id,target:node.id,type:"smoothstep",markerEnd:{type:MarkerType.ArrowClosed}}));
+  const renderPlan = plan;
+  function renderStageOperation(step:string,operationIndex:number) {
+    const operation=bound(step);
+    const operationIncluded=renderPlan.steps.includes(step);
+    return <section className="pd-operation" key={step}>
+      <h4>{operationIndex+1}. {operation.name}</h4>
+      <WidgetInspector widget={operation} config={renderPlan.configuration} description={operation.custom?(operation.description||"Custom processing stage configured in the Widget Registry."):sources[step]} partnerId={partner.id} intakeLayoutId={renderPlan.stage_settings.INTAKE?.layout_id} selectedCampaignId={selectedMediaCampaignId} qcCampaignId={pipelineCampaignId} hasMediaLink={hasMediaLink} onRefresh={()=>void refreshPipelineConfiguration()}
+        settings={renderPlan.stage_settings[step]||(operation.custom?operation.settings:{})} onChange={settings=>{
+          const steps=renderPlan.steps.includes(step)?[...renderPlan.steps]:insertAtStagePosition(renderPlan.steps,[step],renderPlan.stages);
+          const widgets={...renderPlan.widgets};if(operation.custom)widgets[step]=operation.id;else delete widgets[step];
+          const stage_settings={...renderPlan.stage_settings,[step]:settings};
+          if(step==="MEDIA_LINK"&&typeof settings.campaign_id==="number"&&steps.includes("STATE_FILTER"))stage_settings.STATE_FILTER={...(stage_settings.STATE_FILTER||{}),campaign_id:settings.campaign_id};
+          if(step==="STATE_FILTER"&&typeof settings.campaign_id==="number"&&steps.includes("MEDIA_LINK"))stage_settings.MEDIA_LINK={...(stage_settings.MEDIA_LINK||{}),campaign_id:settings.campaign_id,campaign_ids:undefined};
+          update({steps,widgets,stage_settings});
+        }}/>
+      {!operationIncluded&&<button onClick={()=>operation.custom?useWidget(operation):update({steps:insertAtStagePosition(renderPlan.steps,[step],renderPlan.stages)})}>Add operation to pipeline</button>}
+    </section>;
+  }
 
   return <>
     <div className="pd-bar"><span className="pd-status">{dirty?"Edited draft":plan.status==="DEFAULT"?"Standard pipeline":plan.status.toLowerCase()+" · v"+plan.id}</span>
@@ -296,30 +316,15 @@ function Editor({partner, onRunCreated,onConfigure}: {onConfigure:(tab:string)=>
       </div>
       <aside className="pd-right">
         <h3>{visualIndex+1}. {widget.name}</h3>
-        {stage.name==="Address hygiene" ? <WidgetInspector widget={bound("HYGIENE")} config={plan.configuration} description={sources.HYGIENE} partnerId={partner.id} intakeLayoutId={plan.stage_settings.INTAKE?.layout_id} cassSettings={plan.stage_settings.CASS||{}} onCassChange={cass=>updateAddressHygiene(plan.stage_settings.HYGIENE||{},cass)} onRefresh={()=>void refreshPipelineConfiguration()}
-          settings={plan.stage_settings.HYGIENE||{}} onChange={hygiene=>updateAddressHygiene(hygiene,plan.stage_settings.CASS||{})}/>
-        : stage.operations.length>1 ? stage.operations.map((step, operationIndex) => {
-          const operation = bound(step);
-          const operationIncluded = plan.steps.includes(step);
-          return <section className="pd-operation" key={step}>
-            <h4>{operationIndex + 1}. {operation.name}</h4>
-            <WidgetInspector widget={operation} config={plan.configuration} description={sources[step]} partnerId={partner.id} intakeLayoutId={plan.stage_settings.INTAKE?.layout_id} selectedCampaignId={selectedMediaCampaignId} qcCampaignId={pipelineCampaignId} hasMediaLink={hasMediaLink} onRefresh={()=>void refreshPipelineConfiguration()}
-              settings={plan.stage_settings[step] || {}} onChange={settings => {
-                const steps = plan.steps.includes(step) ? [...plan.steps] : insertAtStagePosition(plan.steps,[step],plan.stages);
-                const widgets = {...plan.widgets};
-                delete widgets[step];
-                const stage_settings={...plan.stage_settings,[step]:settings};
-                if(step==="MEDIA_LINK"&&typeof settings.campaign_id==="number"&&steps.includes("STATE_FILTER")) stage_settings.STATE_FILTER={...(stage_settings.STATE_FILTER||{}),campaign_id:settings.campaign_id};
-                if(step==="STATE_FILTER"&&typeof settings.campaign_id==="number"&&steps.includes("MEDIA_LINK")) stage_settings.MEDIA_LINK={...(stage_settings.MEDIA_LINK||{}),campaign_id:settings.campaign_id,campaign_ids:undefined};
-                update({steps, widgets, stage_settings});
-              }} />
-            {!operationIncluded && <button onClick={() => update({steps:insertAtStagePosition(plan.steps,[step],plan.stages)})}>Add operation to pipeline</button>}
-          </section>;
-        }) : <WidgetInspector widget={widget} config={plan.configuration} description={sources[widget.step]} partnerId={partner.id} intakeLayoutId={plan.stage_settings.INTAKE?.layout_id} selectedCampaignId={selectedMediaCampaignId} qcCampaignId={pipelineCampaignId} hasMediaLink={hasMediaLink} onRefresh={()=>void refreshPipelineConfiguration()}
-          settings={(!included && widget.partner_id ? widget.settings : plan.stage_settings[widget.step]) || (widget.step==="MEMBER_MATCH"?{action:plan.member_action}:{})}
+        {stage.name==="Address hygiene" ? <>
+          <WidgetInspector widget={bound("HYGIENE")} config={plan.configuration} description={sources.HYGIENE} partnerId={partner.id} intakeLayoutId={plan.stage_settings.INTAKE?.layout_id} cassSettings={plan.stage_settings.CASS||{}} onCassChange={cass=>updateAddressHygiene(plan.stage_settings.HYGIENE||{},cass)} onRefresh={()=>void refreshPipelineConfiguration()}
+            settings={plan.stage_settings.HYGIENE||{}} onChange={hygiene=>updateAddressHygiene(hygiene,plan.stage_settings.CASS||{})}/>
+          {stage.operations.filter(step=>!(["HYGIENE","CASS"].includes(step))).map((step,index)=>renderStageOperation(step,index))}
+        </> : stage.operations.length>1 ? stage.operations.map((step,index)=>renderStageOperation(step,index)) : <WidgetInspector widget={widget} config={plan.configuration} description={widget.custom?(widget.description||"Custom processing stage configured in the Widget Registry."):sources[widget.step]} partnerId={partner.id} intakeLayoutId={plan.stage_settings.INTAKE?.layout_id} selectedCampaignId={selectedMediaCampaignId} qcCampaignId={pipelineCampaignId} hasMediaLink={hasMediaLink} onRefresh={()=>void refreshPipelineConfiguration()}
+          settings={(!included && (widget.custom||widget.partner_id) ? widget.settings : plan.stage_settings[widget.step]) || (widget.step==="MEMBER_MATCH"?{action:plan.member_action}:{})}
           onChange={settings=>{
             const steps=plan.steps.includes(widget.step)?plan.steps:insertAtStagePosition(plan.steps,[widget.step],plan.stages);
-            const widgets={...plan.widgets};delete widgets[widget.step];inspect(null);select(widget.step);
+            const widgets={...plan.widgets};if(widget.custom)widgets[widget.step]=widget.id;else delete widgets[widget.step];inspect(null);select(widget.step);
             const stage_settings={...plan.stage_settings,[widget.step]:settings};
             if(widget.step==="MEDIA_LINK"&&typeof settings.campaign_id==="number"&&steps.includes("STATE_FILTER")) stage_settings.STATE_FILTER={...(stage_settings.STATE_FILTER||{}),campaign_id:settings.campaign_id};
             if(widget.step==="STATE_FILTER"&&typeof settings.campaign_id==="number"&&steps.includes("MEDIA_LINK")) stage_settings.MEDIA_LINK={...(stage_settings.MEDIA_LINK||{}),campaign_id:settings.campaign_id,campaign_ids:undefined};
@@ -327,12 +332,12 @@ function Editor({partner, onRunCreated,onConfigure}: {onConfigure:(tab:string)=>
           }}/>
         }
         {widget.step === "INTAKE" && <div className="pd-upload"><PartnerFileUploadPanel fixedPartnerId={partner.id} allowedCampaignIds={intakeCampaignIds} layoutId={plan.stage_settings.INTAKE?.layout_id ?? plan.configuration.layouts.find(layout=>layout.active)?.id} canRun={!dirty && plan.status!=="DRAFT"} onConfigureLayout={()=>onConfigure("layout-management")} onRunCreated={onRunCreated} compact /></div>}
-        {widget.step!=="SPOKEN_KEY"&&widget.step!=="FULFILMENT_QC"&&widget.step!=="MEDIA_LINK"&&widget.step!=="STATE_FILTER"&&widget.step!=="HYGIENE"&&widget.step!=="CASS"&&widget.step!=="NCOA"&&widget.step!=="UNIVERSE" && <button className="pd-source-link" disabled={busy} onClick={async()=>{
+        {!widget.custom&&widget.step!=="SPOKEN_KEY"&&widget.step!=="FULFILMENT_QC"&&widget.step!=="MEDIA_LINK"&&widget.step!=="STATE_FILTER"&&widget.step!=="HYGIENE"&&widget.step!=="CASS"&&widget.step!=="NCOA"&&widget.step!=="UNIVERSE" && <button className="pd-source-link" disabled={busy} onClick={async()=>{
           if(dirty && !await save("draft")) return;
           const sourceTabs:Record<string,string>={SEED_BUILD:"seeds",INTAKE:"layout-management",SUPPRESSION:"suppression",CLIENT_SUPPRESSION:"suppression",MEMBER_MATCH:"suppression",OUTPUT:"run-monitoring"};
           onConfigure(sourceTabs[widget.step]||"configuration");
         }}>{dirty?"Save pipeline draft & open source":"Open configuration source"}</button>}
-        {included && <details><summary>Save as reusable stage</summary><label>Stage name<input value={presetName} maxLength={100} onChange={e=>setPresetName(e.target.value)} /></label>
+        {included && !widget.custom && <details><summary>Save as reusable stage</summary><label>Stage name<input value={presetName} maxLength={100} onChange={e=>setPresetName(e.target.value)} /></label>
           <button disabled={busy||!presetName.trim()} onClick={async()=>{
             setBusy(true);
             try {

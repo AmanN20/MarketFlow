@@ -17,6 +17,7 @@ from openpyxl import load_workbook
 
 from app.db.models import (
     ClientInstructions,
+    CustomWidgetDefinition,
     RunInstructions,
     SeedAddressFile,
     MemberPopulation,
@@ -48,6 +49,8 @@ from app.services.pipeline_stages import DEFAULT_STEPS, ordered_steps
 from app.services.tolerance import evaluate_run_tolerances
 from app.services.phase_rules import triggered_rules
 from app.services.validation import ValidationResult, persist_validation_result, validate_records
+from app.services.custom_widgets import CustomWidgetValidationError, run_widget as run_custom_widget
+from app.services.widget_library import bound_widgets
 
 
 # These are the standard mailing attributes retained by ProspectRecord.  Pipeline
@@ -1213,6 +1216,55 @@ def execute_pipeline(run_id: str) -> dict:
                         "changed_count": len(records)}, started=started)
             db.commit()
 
+        def execute_custom_widget(step: str):
+            started = time.monotonic()
+            releases = bound_widgets(db, version.id) if version else {}
+            release = releases.get(step)
+            definition = db.get(CustomWidgetDefinition, release.id) if release else None
+            if not release or not definition:
+                raise ValueError(f"Published custom widget code for {step} is unavailable.")
+            records = _passed_records(db, run.id)
+            candidates = []
+            before_rows = {}
+            for record in records:
+                before = _record_dict(record)
+                before.update(record_id=record.id, key_code=record.key_code, status=record.status)
+                before_rows[record.id] = before
+                candidates.append(before)
+            try:
+                output = run_custom_widget(definition.execution_mode, definition.source_code,
+                                           candidates, widgets.get(step, release.settings or {}))
+            except CustomWidgetValidationError as exc:
+                raise ValueError(f"Custom widget {definition.widget_key} failed: {exc}") from exc
+            changed = rejected = 0
+            for record in records:
+                before = before_rows[record.id]
+                updates = output.get(record.id)
+                if updates is None:
+                    updates = {"status": "REJECTED", "reason_code": "CUSTOM_WIDGET_FILTERED"}
+                record_updates = {key: value for key, value in updates.items() if key in {
+                    "first_name", "last_name", "address_1", "address_2", "city", "state", "zip", "zip_code", "dob", "last_mailed_date", "key_code"
+                }}
+                for field, value in record_updates.items():
+                    normalized_field = "zip_code" if field == "zip" else field
+                    current_value = getattr(record, normalized_field)
+                    if current_value != value:
+                        changed += 1
+                    setattr(record, normalized_field, None if value is None else str(value))
+                if updates.get("status") == "REJECTED":
+                    rejected += 1
+                    record.status = "REJECTED"
+                    record.final_step = step
+                    record.reason_code = updates.get("reason_code") or "CUSTOM_WIDGET_RULE"
+                    record.reason_codes_json = list(dict.fromkeys([*(record.reason_codes_json or []), record.reason_code]))
+                after = _record_dict(record)
+                after.update(key_code=record.key_code, status=record.status)
+                _lineage(db, record, step, before, after, status=record.status,
+                         reason=record.reason_code if record.status == "REJECTED" else None)
+            _checkpoint(db, run, step, counts={"in_count": len(records), "passed_count": len(records) - rejected,
+                        "changed_count": changed, "rejected_count": rejected}, started=started)
+            db.commit()
+
         handlers = {
             "SEED_BUILD": execute_seed_build,
             "FILE_STANDARDISATION": execute_file_standardisation,
@@ -1237,6 +1289,8 @@ def execute_pipeline(run_id: str) -> dict:
             "PROSPECT_SPLIT": execute_prospect_split,
             "STATE_FILTER": execute_state_filter,
         }
+        for custom_step in (step for step in steps if step.startswith("CW_")):
+            handlers[custom_step] = lambda step=custom_step: execute_custom_widget(step)
         for step in steps:
             if not _is_checkpointed(db, run.id, step):
                 handlers[step]()

@@ -19,6 +19,7 @@ import RunApprovalPanel from "../components/RunApprovalPanel";
 import RunMetricsPanel from "../components/RunMetricsPanel";
 import RulesetApprovalPanel from "../components/RulesetApprovalPanel";
 import LineageInspectorPanel from "../components/LineageInspectorPanel";
+import WidgetRegistryPanel from "../components/WidgetRegistryPanel";
 
 interface PartnerSummary {
   id: number;
@@ -32,7 +33,7 @@ interface PartnerSummary {
 const sections = {
   Configure: [
     ["partners","Partners"], ["layout-management","File layouts"], ["configuration","Business rules"],
-    ["postal","Postal references"], ["suppression","Suppression lists"], ["seeds","SD file records"],
+    ["postal","Postal references"], ["widget-registry","Widget registry"], ["suppression","Suppression lists"], ["seeds","SD file records"],
   ],
   Review: [["layout-approvals","Layout approvals"],["sandbox","Rules sandbox"],["ruleset-approvals","Ruleset approvals"],["suppression-approvals","Suppression approvals"],["run-approvals","Run decisions"]],
   Pipelines: [["pipeline","Pipeline Designer"],["pipeline-runs","Pipeline versions & runs"],["run-monitoring","Runs & downloads"],["lineage","Record lineage"]],
@@ -44,6 +45,7 @@ const destinations: Record<string,[string,string]> = {
   configuration:["sandbox","Test business rules"], sandbox:["ruleset-approvals","Review ruleset approvals"],
   "layout-approvals":["configuration","Configure business rules"], "ruleset-approvals":["postal","Configure postal references"],
   postal:["pipeline","Choose references in the pipeline designer"],
+  "widget-registry":["pipeline","Add published widgets to a pipeline"],
   suppression:["suppression-approvals","Review suppression submissions"],
   "suppression-approvals":["seeds","Configure SD file records"],
   seeds:["pipeline","Open Pipeline Designer"], "run-approvals":["run-monitoring","View run status"],
@@ -111,6 +113,8 @@ export default function AdminPage() {
             <ConfigurationManagementPanel section={tab==="postal"?"postal":"rules"} />
           ) : tab === "seeds" ? (
             <MemberPopulationPanel seeds partners={partners}/>
+          ) : tab === "widget-registry" ? (
+            <WidgetRegistryPanel partners={partners} isAdmin />
           ) : tab === "suppression" ? (
             <SuppressionManagementPanel currentUserId={user.id} currentRole="ADMIN"/>
           ) : tab === "audit" ? (

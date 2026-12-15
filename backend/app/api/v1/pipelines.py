@@ -5,7 +5,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.security import enforce_partner_scope, require_roles
-from app.db.models import ClientInstructions, SeedAddressFile, MemberPopulation, Campaign, PartnerLayout, PipelineConfiguration, ToleranceRule, Partner, PipelineVersion, PipelineWidget, ReferenceVersion, RulesetVersion, User, WidgetRelease
+from app.db.models import ClientInstructions, CustomWidgetDefinition, SeedAddressFile, MemberPopulation, Campaign, PartnerLayout, PipelineConfiguration, ToleranceRule, Partner, PipelineVersion, PipelineWidget, ReferenceVersion, RulesetVersion, User, WidgetRelease
 from app.db.session import get_db
 from app.services.widget_library import TEMPLATES, bound_widgets, catalog, resolve_widgets, serialize_widget, validate_settings
 from app.services.file_intake import policy_for
@@ -18,6 +18,7 @@ from app.services.pipelines import latest, skipped_steps, stage_settings
 from app.services.storage import storage_client
 from app.services.reference_scope import client_suppression_owner, suppression_owner_partner_id
 from app.services.state_codes import STATE_NAME_TO_CODE
+from app.services.custom_widgets import CustomWidgetValidationError, validate_settings as validate_custom_settings, validate_source as validate_custom_source
 
 router = APIRouter(prefix="/api/v1/pipelines", tags=["Pipelines"])
 
@@ -90,8 +91,27 @@ def state(db, partner_id):
     csi = db.query(ClientInstructions).filter_by(partner_id=partner_id,status="PUBLISHED").order_by(ClientInstructions.id.desc()).first()
     current_steps = designer_steps(current.steps) if current else DEFAULT_STEPS
     needs_migration = bool(current and current_steps != editor_steps(current.steps))
-    return {"stages": [{"name": name, "operations": ops} for name, ops in PIPELINE_STAGES.items()],
-            "required_steps": REQUIRED_STEPS, "stage_settings": editor_settings(db, current), "skipped_steps": [s for s in skipped_steps(db, current) if s not in {"MATCH_KEY", "POST_AUDIT", "TOLERANCE"}], "library": [serialize_widget(w) for w in catalog(db, partner_id) if w.step not in {"MATCH_KEY", "POST_AUDIT", "TOLERANCE"}],
+    custom_rows = db.query(WidgetRelease, CustomWidgetDefinition).join(
+        CustomWidgetDefinition, CustomWidgetDefinition.widget_release_id == WidgetRelease.id
+    ).filter((WidgetRelease.partner_id == partner_id) | WidgetRelease.partner_id.is_(None)).order_by(WidgetRelease.id.desc()).all()
+    custom_release_ids = {release.id for release, _ in custom_rows}
+    custom_library = [{"id": release.id, "step": release.step, "name": release.name, "category": release.category,
+        "stage_key": definition.stage_key, "widget_key": definition.widget_key, "execution_mode": definition.execution_mode,
+        "source_code": definition.source_code, "description": definition.description,
+        "input_description": definition.input_description, "output_description": definition.output_description,
+        "data_owner": definition.data_owner, "settings_schema": definition.settings_schema_json or [],
+        "settings": release.settings or {}, "version": release.version, "status": release.status,
+        "partner_id": release.partner_id, "custom": True} for release, definition in custom_rows]
+    stage_operations = {name: list(ops) for name, ops in PIPELINE_STAGES.items()}
+    shown_custom_steps = set(current_steps)
+    shown_custom_steps.update(release.step for release, _ in custom_rows if release.status == "PUBLISHED")
+    for release, definition in custom_rows:
+        if release.step in shown_custom_steps and release.step not in stage_operations[definition.stage_key]:
+            stage_operations[definition.stage_key].append(release.step)
+    standard_widgets = [serialize_widget(w) for w in catalog(db, partner_id)
+                        if w.id not in custom_release_ids and w.step not in {"MATCH_KEY", "POST_AUDIT", "TOLERANCE"}]
+    return {"stages": [{"name": name, "operations": ops} for name, ops in stage_operations.items()],
+            "required_steps": REQUIRED_STEPS, "stage_settings": editor_settings(db, current), "skipped_steps": [s for s in skipped_steps(db, current) if s not in {"MATCH_KEY", "POST_AUDIT", "TOLERANCE"}], "library": standard_widgets + custom_library,
             "widgets": {step: w.id for step, w in bound_widgets(db, current.id).items() if step not in {"MATCH_KEY", "POST_AUDIT", "TOLERANCE"}} if current else {},
             "configuration": {
                 "client_instructions": {"version": csi.id, **csi.flags} if csi else {},
@@ -263,9 +283,30 @@ def write_pipeline(partner_id: int, action: Literal["draft", "validate", "publis
         raise HTTPException(409, "Another admin saved this pipeline. Reload before editing.")
     if "MATCH_KEY" in plan.steps or (plan.stage_settings and "MATCH_KEY" in plan.stage_settings):
         raise HTTPException(422, "Match-key generation is part of Member Match and cannot be added as a separate stage.")
+    custom_releases: dict[str, tuple[WidgetRelease, CustomWidgetDefinition]] = {}
+    for step in plan.steps:
+        if step in TEMPLATES:
+            continue
+        release_id = plan.widgets.get(step)
+        release = db.get(WidgetRelease, release_id) if type(release_id) is int else None
+        definition = db.get(CustomWidgetDefinition, release_id) if type(release_id) is int else None
+        if (not release or not definition or release.step != step or release.status != "PUBLISHED"
+                or release.partner_id not in (None, partner_id)):
+            raise HTTPException(422, f"Choose a published custom widget version for {step}.")
+        custom_releases[step] = (release, definition)
+    # A custom widget belongs to the stage selected in the registry. Keep it
+    # within that stage's place in the pipeline even if a plan is submitted
+    # directly through the API instead of the designer.
+    ordered_stage_names = list(PIPELINE_STAGES)
+    stage_rank = {operation: rank for rank, operations in enumerate(PIPELINE_STAGES.values()) for operation in operations}
+    custom_rank = {step: ordered_stage_names.index(definition.stage_key)
+                   for step, (_, definition) in custom_releases.items()}
+    ranks = [custom_rank.get(step, stage_rank.get(step, -1)) for step in plan.steps]
+    if any(rank < 0 for rank in ranks) or any(left > right for left, right in zip(ranks, ranks[1:])):
+        raise HTTPException(422, "Custom widgets must stay in their configured pipeline stage order.")
     if action != "draft":
         try:
-            validate_plan(plan.steps, plan.member_action, plan.skipped_steps)
+            validate_plan(plan.steps, plan.member_action, plan.skipped_steps, custom_releases)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
     try:
@@ -274,8 +315,15 @@ def write_pipeline(partner_id: int, action: Literal["draft", "validate", "publis
                 raise ValueError("Configuration refers to an absent stage.")
             for step in plan.steps:
                 if step not in plan.skipped_steps:
-                    validate_stage(db, partner_id, step, plan.stage_settings.get(step, {}), draft=action == "draft")
-            if set(plan.steps) - set(TEMPLATES) or len(set(plan.steps)) != len(plan.steps):
+                    if step in custom_releases:
+                        release, definition = custom_releases[step]
+                        settings = plan.stage_settings.get(step, release.settings or {})
+                        validate_custom_settings(definition.settings_schema_json or [], settings)
+                        validate_custom_source(definition.execution_mode, definition.source_code,
+                                               definition.settings_schema_json or [], release.settings or {})
+                    else:
+                        validate_stage(db, partner_id, step, plan.stage_settings.get(step, {}), draft=action == "draft")
+            if set(plan.steps) - set(TEMPLATES) - set(custom_releases) or len(set(plan.steps)) != len(plan.steps):
                 raise ValueError("Use each supported execution stage at most once.")
             widgets = {}
             for step, widget_id in plan.widgets.items():
@@ -286,14 +334,21 @@ def write_pipeline(partner_id: int, action: Literal["draft", "validate", "publis
                 if step == "FULFILMENT_QC":
                     release_settings.pop("expected_quantity", None)
                     release_settings.pop("count_tolerance", None)
-                if release.partner_id and release_settings != plan.stage_settings.get(step, {}):
+                if release.partner_id and step not in custom_releases and release_settings != plan.stage_settings.get(step, {}):
                     raise ValueError("The selected stage version differs from its published settings.")
                 widgets[step] = release
         else:
-            widgets = resolve_widgets(db, partner_id, plan.steps, plan.widgets, validate=False)
+            standard_steps = [step for step in plan.steps if step not in custom_releases]
+            standard_choices = {step: widget_id for step, widget_id in plan.widgets.items() if step in standard_steps}
+            widgets = resolve_widgets(db, partner_id, standard_steps, standard_choices, validate=False)
+            widgets.update({step: release for step, (release, _) in custom_releases.items()})
             for step, release in widgets.items():
                 if step not in plan.skipped_steps:
-                    validate_stage(db, partner_id, step, release.settings, draft=action == "draft")
+                    if step in custom_releases:
+                        _, definition = custom_releases[step]
+                        validate_custom_settings(definition.settings_schema_json or [], release.settings or {})
+                    else:
+                        validate_stage(db, partner_id, step, release.settings, draft=action == "draft")
         if action != "draft" and "STATE_FILTER" in plan.steps and ("MEDIA_LINK" not in plan.steps or "MEDIA_LINK" in plan.skipped_steps):
             state_filter_settings = (plan.stage_settings or {}).get("STATE_FILTER", {}) or getattr(widgets.get("STATE_FILTER"), "settings", {})
             if not state_filter_settings.get("campaign_id"):

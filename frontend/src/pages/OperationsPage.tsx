@@ -14,6 +14,7 @@ import RulesetApprovalPanel from "../components/RulesetApprovalPanel";
 import RulesSandboxPanel from "../components/RulesSandboxPanel";
 import SuppressionApprovalPanel from "../components/SuppressionApprovalPanel";
 import SuppressionManagementPanel from "../components/SuppressionManagementPanel";
+import WidgetRegistryPanel from "../components/WidgetRegistryPanel";
 import RoleLayout from "../components/RoleLayout";
 import { PartnerOption } from "../types/auth";
 
@@ -21,7 +22,7 @@ const sections = {
   Configure: [
     ["layout-management", "File layouts"], ["configuration", "Business rules"], ["postal", "Postal references"],
     ["suppression", "Suppression lists"],
-    ["seeds", "SD file records"],
+    ["seeds", "SD file records"], ["widget-registry", "Widget registry"],
   ],
   Review: [["layout-approvals", "Layout approvals"], ["sandbox", "Rules sandbox"], ["ruleset-approvals", "Ruleset approvals"],
     ["suppression-approvals", "Suppression approvals"], ["run-approvals", "Run decisions"]],
@@ -33,6 +34,7 @@ const destinations: Record<string, [string, string]> = {
   configuration: ["sandbox", "Test business rules"], sandbox: ["ruleset-approvals", "Review ruleset approvals"],
   "layout-approvals": ["configuration", "Configure business rules"], "ruleset-approvals": ["postal", "Configure postal references"],
   postal: ["pipeline", "Choose references in the pipeline designer"],
+  "widget-registry": ["pipeline", "Add published widgets to a pipeline"],
   suppression: ["suppression-approvals", "Review suppression submissions"],
   "suppression-approvals": ["seeds", "Configure SD file records"],
   seeds: ["pipeline", "Open Pipeline Designer"], "run-approvals": ["run-monitoring", "View run status"],
@@ -101,6 +103,7 @@ export default function OperationsPage() {
         {tab === "layout-management" && <AdminLayoutManagementPanel operations />}
         {(tab === "configuration" || tab === "postal") && <ConfigurationManagementPanel section={tab === "postal" ? "postal" : "rules"} partnerScopedReferences={tab === "postal"} />}
         {tab === "seeds" && <MemberPopulationPanel seeds partners={partners} />}
+        {tab === "widget-registry" && <WidgetRegistryPanel partners={partners} isAdmin={false} />}
         {tab === "suppression" && <SuppressionManagementPanel currentUserId={user.id} currentRole="DATA_OPS" />}
         {tab === "layout-approvals" && <LayoutApprovalPanel currentRole="DATA_OPS" />}
         {tab === "sandbox" && <RulesSandboxPanel />}
