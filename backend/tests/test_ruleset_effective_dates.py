@@ -9,7 +9,7 @@ from app.db.session import Base
 from app.services.rulesets import published_ruleset_for
 
 
-def test_published_ruleset_selection_respects_start_end_and_overlap() -> None:
+def test_published_ruleset_selection_ignores_legacy_effective_dates() -> None:
     engine = create_engine("sqlite+pysqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     Base.metadata.create_all(engine)
     db = sessionmaker(bind=engine)()
@@ -29,11 +29,13 @@ def test_published_ruleset_selection_respects_start_end_and_overlap() -> None:
         db.add_all([first, scheduled])
         db.flush()
 
-        assert published_ruleset_for(db, datetime(2029, 12, 31, tzinfo=timezone.utc)) is None
-        assert published_ruleset_for(db, datetime(2030, 1, 9, tzinfo=timezone.utc)).id == first.id
+        # Effective dates were removed from business-rule configuration; old
+        # database values cannot make a published configuration disappear.
+        assert published_ruleset_for(db, datetime(2029, 12, 31, tzinfo=timezone.utc)).id == scheduled.id
+        assert published_ruleset_for(db, datetime(2030, 1, 9, tzinfo=timezone.utc)).id == scheduled.id
         assert published_ruleset_for(db, datetime(2030, 1, 10, tzinfo=timezone.utc)).id == scheduled.id
         assert published_ruleset_for(db, datetime(2030, 1, 19, tzinfo=timezone.utc)).id == scheduled.id
-        assert published_ruleset_for(db, datetime(2030, 1, 20, tzinfo=timezone.utc)).id == first.id
+        assert published_ruleset_for(db, datetime(2030, 1, 20, tzinfo=timezone.utc)).id == scheduled.id
     finally:
         db.close()
         engine.dispose()

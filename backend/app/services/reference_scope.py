@@ -108,7 +108,9 @@ def pinned_reference_versions(db: Session, product_code: str, partner_id: int | 
     for version in versions:
         if (version.ref_type in {"CASS", "NCOA"} and version.partner_id not in {None, partner_id}):
             continue
-        if version.ref_type in NEW_RUN_SUPPRESSION_TYPES and suppression_owner_partner_id(db, version) not in {None, partner_id}:
+        # Deceased and Do Not Mail are mandatory global safeguards. Filename
+        # heuristics must never accidentally scope them to a partner.
+        if version.ref_type in OPTIONAL_SUPPRESSION_TYPES and suppression_owner_partner_id(db, version) not in {None, partner_id}:
             continue
         if not ((version.ref_type not in PRODUCT_SCOPED_TYPES or version.ref_type in NEW_RUN_SUPPRESSION_TYPES)
             and (version.ref_type not in GLOBAL_SAFEGUARD_TYPES or version.product_code is None)

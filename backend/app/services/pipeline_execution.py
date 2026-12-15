@@ -916,8 +916,9 @@ def execute_pipeline(run_id: str) -> dict:
             seed_config = None
         seed_file = db.get(SeedAddressFile, seed_config["seed_id"]) if seed_config else None
         population = None
-        if "UNIVERSE" in steps:
-            population = db.query(MemberPopulation).filter_by(id=widgets["UNIVERSE"]["population_id"],
+        universe_config = widgets.get("UNIVERSE", {})
+        if "UNIVERSE" in steps and universe_config.get("population_id"):
+            population = db.query(MemberPopulation).filter_by(id=universe_config["population_id"],
                                                               partner_id=run.partner_id, status="PUBLISHED").one()
 
         def execute_universe():
@@ -1162,6 +1163,10 @@ def execute_pipeline(run_id: str) -> dict:
                 if len(legacy_campaign_ids) != 1:
                     raise ValueError("The pipeline Media link stage must select exactly one campaign.")
                 selected_media_campaign_id = legacy_campaign_ids[0]
+            # A partner without a published pipeline uses the standard default
+            # workflow. Its run-level campaign is the only available selection.
+            if selected_media_campaign_id is None and version is None:
+                selected_media_campaign_id = campaign.id
             if selected_media_campaign_id != campaign.id:
                 raise ValueError("The run campaign does not match the campaign selected in the Media link stage.")
             if not campaign.campaign_code or not campaign.offer_code:

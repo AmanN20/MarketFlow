@@ -4,7 +4,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app.db.models import ApprovalRequest, Campaign, Partner, RulesetVersion, Run, RunStepMetric, ToleranceRule, User
+from app.db.models import ApprovalRequest, Campaign, Partner, RulesetVersion, Run, RunStepMetric, ToleranceRule, User, UserPartnerAccess
 from app.db.session import Base
 from app.api.v1.configuration import RulesetPayload, create_ruleset
 from app.services.pipeline_execution import _checkpoint
@@ -156,14 +156,16 @@ def test_new_ruleset_carries_forward_historical_tolerances() -> None:
     db = sessionmaker(bind=engine)()
     try:
         maker = User(email="maker@example.test", full_name="Maker", password_hash="unused", role="DATA_OPS")
+        partner = Partner(code="RULES_TEST", name="Rules Test")
         previous = RulesetVersion(version_number=1, status="RETIRED", is_active=False, validation_rules_json={}, hygiene_rules_json={}, match_key_config_json={}, scoring_config_json={})
         latest = RulesetVersion(version_number=2, status="PUBLISHED", is_active=True, validation_rules_json={}, hygiene_rules_json={}, match_key_config_json={}, scoring_config_json={})
-        db.add_all([maker, previous, latest])
+        db.add_all([maker, partner, previous, latest])
         db.flush()
+        maker.partner_accesses.append(UserPartnerAccess(partner_id=partner.id))
         db.add(ToleranceRule(ruleset_version_id=previous.id, step_name="CASS", metric_name="reject_rate", warn_threshold_pct=5, stop_threshold_pct=8))
         db.commit()
 
-        created = create_ruleset(RulesetPayload(), maker=maker, db=db)
+        created = create_ruleset(RulesetPayload(partner_id=partner.id), maker=maker, db=db)
         copied = db.query(ToleranceRule).filter_by(ruleset_version_id=created["id"], step_name="CASS").one()
         assert copied.warn_threshold_pct == 5
         assert copied.stop_threshold_pct == 8

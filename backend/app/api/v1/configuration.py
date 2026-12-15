@@ -647,6 +647,10 @@ def _ops_can_review_suppression(db: Session, user: User, request: ApprovalReques
     if allowed_partners is None:
         return True
     payload = request.payload_json or {}
+    # Global safeguards are not owned by a single partner. Any Operations
+    # reviewer with an active partner assignment can review their publication.
+    if payload.get("ref_type") in GLOBAL_SAFEGUARD_TYPES:
+        return bool(allowed_partners)
     if payload.get("ref_type") in PARTNER_SCOPED_OPTIONAL_LISTS | {"CLIENT_SUPPRESSION"}:
         return payload.get("partner_id") in allowed_partners
     product_code = payload.get("product_code")

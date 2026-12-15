@@ -73,8 +73,9 @@ def test_landing_scan_queues_once_and_marks_same_checksum_duplicate(monkeypatch)
         )
         db.add(campaign)
         db.flush()
-        filename = f"automated-{uuid.uuid4().hex}.csv"
+        filename = "AUTOMATED_INTAKE_TEST_PARTNER_PROSPECTS_20261207.csv"
         object_key = f"{partner.landing_prefix}/{campaign.id}/{filename}"
+        monkeypatch.setattr(storage_client, "last_modified", lambda key: datetime(2026, 12, 7, 6, 0, tzinfo=timezone.utc))
         layout = (
             db.query(PartnerLayout)
             .filter(PartnerLayout.partner_id == partner.id, PartnerLayout.is_active.is_(True))

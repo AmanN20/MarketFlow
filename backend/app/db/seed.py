@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import csv
+from datetime import datetime, timezone
 from pathlib import Path
 
 import polars as pl
@@ -17,6 +18,7 @@ from app.core.security import hash_password
 from app.services.encryption import encrypt_text
 from app.services.audit import log_audit
 from app.services.campaign_codes import campaign_codes
+from app.services.storage import storage_client
 from app.db.models import (
     Campaign,
     MemberPopulation,
@@ -514,3 +516,86 @@ def seed_named_exclusion_data(db: Session) -> None:
                 db.add(PriorResponder(**common, response_date=row.get("added_date")))
     db.commit()
     logger.info("named_exclusion_data_seeded")
+
+
+def seed_synthetic_acxiom_data(db: Session) -> None:
+    """Create deterministic synthetic global suppression references for tests.
+
+    This is not called during normal application startup. Existing uploaded
+    versions are preserved; legacy database-only versions are retired while
+    their records remain available for historical run replay.
+    """
+    rows_by_type = {
+        "DECEASED": [
+            ("Jordan", "Deceased", "20 MEMORIAL ST", "43215", "2024-01-10"),
+            ("Avery", "Sample", "21 MEMORIAL ST", "43215", "2023-08-14"),
+            ("Taylor", "Fixture", "22 MEMORIAL ST", "43215", "2022-12-02"),
+            ("Casey", "Example", "23 MEMORIAL ST", "43215", "2021-04-18"),
+            ("Riley", "Record", "24 MEMORIAL ST", "43215", "2020-06-30"),
+        ],
+        "DO_NOT_MAIL": [
+            ("Morgan", "Optout", "40 OPT OUT RD", "43215", "2026-12-01"),
+            ("Jamie", "Sample", "41 OPT OUT RD", "43215", "2026-11-20"),
+            ("Drew", "Fixture", "42 OPT OUT RD", "43215", "2026-10-07"),
+            ("Reese", "Example", "43 OPT OUT RD", "43215", "2026-09-12"),
+            ("Skyler", "Record", "44 OPT OUT RD", "43215", "2026-08-03"),
+        ],
+    }
+    record_models = {"DECEASED": DeceasedRecord, "DO_NOT_MAIL": DoNotMailRecord}
+    for ref_type, rows in rows_by_type.items():
+        versions = db.query(ReferenceVersion).filter_by(ref_type=ref_type).order_by(
+            ReferenceVersion.version_number.desc(), ReferenceVersion.id.desc()
+        ).all()
+        fixture_name = f"synthetic-{ref_type.lower()}-fixture.csv"
+        if any(item.original_file_name == fixture_name for item in versions):
+            continue
+
+        active = [item for item in versions if item.status == "PUBLISHED" and item.is_active]
+        preserve_uploaded = any(not (item.storage_uri or "").startswith("database://") for item in active)
+        version_number = (versions[0].version_number if versions else 0) + 1
+        csv_content = "\n".join([
+            "first_name,last_name,address_std,zip5,date",
+            *(",".join(row) for row in rows),
+            "",
+        ]).encode("utf-8")
+        key = f"reference/global/{ref_type.lower()}/v{version_number}/records.csv"
+        storage_uri = storage_client.put_bytes(key, csv_content)
+
+        if not preserve_uploaded:
+            for old in active:
+                old.status = "RETIRED"
+                old.is_active = False
+        version = ReferenceVersion(
+            ref_type=ref_type,
+            product_code=None,
+            dataset_name="GLOBAL",
+            version_number=version_number,
+            storage_uri=storage_uri,
+            checksum_sha256=hashlib.sha256(csv_content).hexdigest(),
+            record_count=len(rows),
+            original_file_name=fixture_name,
+            status="VALIDATED" if preserve_uploaded else "PUBLISHED",
+            validation_errors_json=[],
+            published_at=None if preserve_uploaded else datetime.now(timezone.utc),
+            is_active=not preserve_uploaded,
+        )
+        db.add(version)
+        db.flush()
+        if preserve_uploaded:
+            continue
+        for first, last, address, zip5, event_date in rows:
+            match_key = "|".join((first.upper(), last.upper(), address.upper(), zip5))
+            record_fields = {
+                "reference_version_id": version.id,
+                "first_name": first,
+                "last_name": last,
+                "address_std": address,
+                "zip5": zip5,
+                "match_key": match_key,
+                "is_active": True,
+            }
+            if ref_type == "DECEASED":
+                db.add(record_models[ref_type](**record_fields, date_of_death=event_date))
+            else:
+                db.add(record_models[ref_type](**record_fields, requested_date=event_date))
+    db.commit()

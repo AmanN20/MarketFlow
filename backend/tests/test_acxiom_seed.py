@@ -11,7 +11,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app.db.models import ApprovalRequest, Campaign, DeceasedRecord, DoNotMailRecord, InactiveBankCustomer, Partner, ReferenceVersion, Run, User
+from app.db.models import ApprovalRequest, Campaign, DeceasedRecord, DoNotMailRecord, InactiveBankCustomer, Partner, ReferenceVersion, Run, User, UserPartnerAccess
 from app.db.seed import consolidate_global_suppression_sources, seed_synthetic_acxiom_data
 from app.db.session import Base
 from app.api.v1.configuration import SuppressionDecision, decide_suppression_request, publish_reference_data, upload_reference_data
@@ -132,13 +132,17 @@ def test_admin_upload_requires_operations_to_approve(monkeypatch) -> None:
     try:
         maker = User(email="maker@example.test", full_name="Maker", password_hash="unused", role="ADMIN")
         checker = User(email="checker@example.test", full_name="Checker", password_hash="unused", role="DATA_OPS")
-        db.add_all([maker, checker])
+        partner = Partner(code="CHECKER_SCOPE", name="Checker Scope")
+        db.add_all([maker, checker, partner])
+        db.flush()
+        checker.partner_accesses.append(UserPartnerAccess(partner_id=partner.id))
         db.commit()
         content = b"first_name,last_name,address_std,zip5,date_of_death\nTest,Person,1 MAIN ST,60601,2024-01-01\n"
         result = asyncio.run(upload_reference_data(
             "DECEASED",
             file=UploadFile(filename="deceased-upload.csv", file=io.BytesIO(content)),
             effective_from=None,
+            partner_id=None,
             product_code=None,
             dataset_name=None,
             current_user=maker,
@@ -208,12 +212,12 @@ def test_product_upload_uses_campaign_code_and_approval(monkeypatch) -> None:
         db.commit()
         content = b"first_name,last_name,address_std,zip5\nProduct,Match,2 MAIN ST,10002\n"
         with pytest.raises(HTTPException) as missing_product:
-            asyncio.run(upload_reference_data("DO_NOT_MAIL", file=UploadFile(filename="test.csv", file=io.BytesIO(content)), effective_from=None, product_code="OTHER", dataset_name=None, current_user=maker, db=db))
+            asyncio.run(upload_reference_data("DO_NOT_MAIL", file=UploadFile(filename="test.csv", file=io.BytesIO(content)), effective_from=None, partner_id=None, product_code="OTHER", dataset_name=None, current_user=maker, db=db))
         assert missing_product.value.status_code == 400
         with pytest.raises(HTTPException) as scoped_upload:
-            asyncio.run(upload_reference_data("DO_NOT_MAIL", file=UploadFile(filename="test.csv", file=io.BytesIO(content)), effective_from=None, product_code="life", dataset_name=None, current_user=maker, db=db))
+            asyncio.run(upload_reference_data("DO_NOT_MAIL", file=UploadFile(filename="test.csv", file=io.BytesIO(content)), effective_from=None, partner_id=None, product_code="life", dataset_name=None, current_user=maker, db=db))
         assert scoped_upload.value.status_code == 400
-        result = asyncio.run(upload_reference_data("DO_NOT_MAIL", file=UploadFile(filename="test.csv", file=io.BytesIO(content)), effective_from=None, product_code=None, dataset_name=None, current_user=maker, db=db))
+        result = asyncio.run(upload_reference_data("DO_NOT_MAIL", file=UploadFile(filename="test.csv", file=io.BytesIO(content)), effective_from=None, partner_id=None, product_code=None, dataset_name=None, current_user=maker, db=db))
         assert result["product_code"] is None and result["dataset_name"] == "GLOBAL"
         assert result["approval_status"] == "PENDING"
         assert pinned_reference_versions(db, "LIFE") == {}
@@ -240,6 +244,7 @@ def test_multiple_named_lists_are_additive_and_versioned(monkeypatch) -> None:
                 "DO_NOT_MAIL",
                 file=UploadFile(filename=f"{name.lower()}.csv", file=io.BytesIO(content)),
                 effective_from=None,
+                partner_id=None,
                 product_code=None,
                 dataset_name=name,
                 current_user=maker,

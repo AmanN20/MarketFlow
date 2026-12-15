@@ -27,28 +27,51 @@ def _login_as(client: TestClient, email: str) -> dict:
 
 
 def test_reference_upload_validation_and_publish() -> None:
-    with TestClient(app) as client:
-        login = _login(client)
-        headers = {"Authorization": f"Bearer {login['access_token']}"}
-        response = client.post(
-            "/api/v1/reference-data/CASS/upload",
-            headers=headers,
-            files={
-                "file": (
-                    "cass-test.csv",
-                    b"address_std,city_std,state,zip5,zip4,dpv_status\n123 MAIN ST,CHICAGO,IL,60601,1234,CONFIRMED\n",
-                    "text/csv",
-                )
-            },
-        )
-        assert response.status_code == 201, response.text
-        item = response.json()
-        assert item["status"] == "VALIDATED"
-        assert item["record_count"] == 1
+    from app.db.models import ReferenceVersion
 
-        published = client.post(f"/api/v1/reference-data/{item['id']}/publish", headers=headers)
-        assert published.status_code == 200, published.text
-        assert published.json()["status"] == "PUBLISHED"
+    with SessionLocal() as db:
+        previous_cass = [
+            (item.id, item.status, item.is_active)
+            for item in db.query(ReferenceVersion).filter_by(ref_type="CASS").all()
+        ]
+    uploaded_reference_id = None
+    with TestClient(app) as client:
+        try:
+            login = _login(client)
+            headers = {"Authorization": f"Bearer {login['access_token']}"}
+            response = client.post(
+                "/api/v1/reference-data/CASS/upload",
+                headers=headers,
+                files={
+                    "file": (
+                        "cass-test.csv",
+                        b"address_std,city_std,state,zip5,zip4,dpv_status\n123 MAIN ST,CHICAGO,IL,60601,1234,CONFIRMED\n",
+                        "text/csv",
+                    )
+                },
+            )
+            assert response.status_code == 201, response.text
+            item = response.json()
+            uploaded_reference_id = item["id"]
+            assert item["status"] == "VALIDATED"
+            assert item["record_count"] == 1
+
+            published = client.post(f"/api/v1/reference-data/{item['id']}/publish", headers=headers)
+            assert published.status_code == 200, published.text
+            assert published.json()["status"] == "PUBLISHED"
+        finally:
+            with SessionLocal() as db:
+                if uploaded_reference_id is not None:
+                    uploaded = db.get(ReferenceVersion, uploaded_reference_id)
+                    if uploaded:
+                        uploaded.status = "RETIRED"
+                        uploaded.is_active = False
+                for reference_id, status, is_active in previous_cass:
+                    previous = db.get(ReferenceVersion, reference_id)
+                    if previous:
+                        previous.status = status
+                        previous.is_active = is_active
+                db.commit()
 
 
 def test_ruleset_draft_publish_preserves_previous_version() -> None:
@@ -98,7 +121,7 @@ def test_ruleset_draft_accepts_json_object_text_from_older_form() -> None:
         assert response.json()["hygiene_rules"] == {}
 
 
-def test_future_published_ruleset_does_not_retire_current_ruleset() -> None:
+def test_new_published_ruleset_applies_immediately_despite_legacy_effective_date() -> None:
     from datetime import datetime, timedelta, timezone
     from app.db.session import SessionLocal
     from app.services.rulesets import published_ruleset_for
@@ -122,10 +145,11 @@ def test_future_published_ruleset_does_not_retire_current_ruleset() -> None:
         assert draft.status_code == 201, draft.text
         published = client.post(f"/api/v1/rulesets/{draft.json()['id']}/publish", headers=headers)
         assert published.status_code == 200, published.text
+        assert current_id != draft.json()["id"]
 
         db = SessionLocal()
         try:
-            assert published_ruleset_for(db).id == current_id
+            assert published_ruleset_for(db).id == draft.json()["id"]
             assert published_ruleset_for(db, starts + timedelta(seconds=1)).id == draft.json()["id"]
         finally:
             db.close()
@@ -139,6 +163,7 @@ def test_data_ops_ruleset_publish_requires_admin_checker() -> None:
             "/api/v1/rulesets",
             headers=ops_headers,
             json={
+                "partner_id": 1,
                 "validation_rules": {"min_age": 25},
                 "hygiene_rules": {},
                 "match_key_config": {"fields": ["last_name", "zip5"]},
@@ -170,6 +195,7 @@ def test_data_ops_ruleset_publish_requires_admin_checker() -> None:
 
 def test_submitted_ruleset_cannot_change_during_admin_review() -> None:
     payload = {
+        "partner_id": 1,
         "validation_rules": {"required_fields": ["first_name"]},
         "hygiene_rules": {},
         "match_key_config": {"fields": ["last_name", "zip5"]},
@@ -298,12 +324,14 @@ def test_database_source_creates_named_list_for_approval_and_run_selection() -> 
         admin_headers = {"Authorization": f"Bearer {_login(client)['access_token']}"}
         partners = client.get("/api/v1/partners", headers=admin_headers).json()
         product = next(campaign["product_code"] for partner in partners for campaign in partner["campaigns"])
+        owner = next(partner for partner in partners if any(campaign["product_code"] == product for campaign in partner["campaigns"]))
         sources = client.get("/api/v1/reference-data", headers=admin_headers).json()
         source = next(item for item in sources if item["ref_type"] == "POLICYHOLDERS" and item["status"] == "PUBLISHED" and item["product_code"] is None)
         response = client.post(
             "/api/v1/suppression-lists/from-database",
             headers=ops_headers,
-            json={"source_reference_version_id": source["id"], "dataset_name": "Axis database exclusions", "product_code": product},
+            json={"source_reference_version_id": source["id"], "dataset_name": "Axis database exclusions",
+                  "partner_id": owner["id"], "product_code": product},
         )
         assert response.status_code == 201, response.text
         item = response.json()
@@ -331,8 +359,8 @@ def test_database_source_creates_named_list_for_approval_and_run_selection() -> 
         assert approved.status_code == 200, approved.text
         db = SessionLocal()
         try:
-            assert item["id"] in pinned_reference_versions(db, product).values()
-            assert item["id"] not in pinned_reference_versions(db, "OTHER_PRODUCT").values()
+            assert item["id"] in pinned_reference_versions(db, product, owner["id"]).values()
+            assert item["id"] not in pinned_reference_versions(db, "OTHER_PRODUCT", owner["id"]).values()
             assert all(row.is_active for row in db.query(Policyholder).filter_by(reference_version_id=item["id"]).all())
         finally:
             db.close()
@@ -343,11 +371,14 @@ def test_admin_suppression_submission_is_reviewed_by_operations() -> None:
         admin_headers = {"Authorization": f"Bearer {_login(client)['access_token']}"}
         ops_login = _login_as(client, "ops@marketflow.local")
         ops_headers = {"Authorization": f"Bearer {ops_login['access_token']}"}
-        source = next(item for item in client.get("/api/v1/reference-data", headers=admin_headers).json() if item["ref_type"] == "DO_NOT_MAIL" and item["status"] == "PUBLISHED" and item["product_code"] is None)
+        source = next(item for item in client.get("/api/v1/reference-data", headers=admin_headers).json() if item["ref_type"] == "POLICYHOLDERS" and item["status"] == "PUBLISHED" and item["product_code"] is None)
+        partners = client.get("/api/v1/partners", headers=admin_headers).json()
+        owner = partners[0]
         submitted = client.post(
             "/api/v1/suppression-lists/from-database",
             headers=admin_headers,
-            json={"source_reference_version_id": source["id"], "dataset_name": "Operations review example"},
+            json={"source_reference_version_id": source["id"], "dataset_name": "Operations review example",
+                  "partner_id": owner["id"], "product_code": owner["campaigns"][0]["product_code"]},
         )
         assert submitted.status_code == 201, submitted.text
         item = submitted.json()
@@ -356,7 +387,7 @@ def test_admin_suppression_submission_is_reviewed_by_operations() -> None:
 
         db = SessionLocal()
         try:
-            partner_id = client.get("/api/v1/partners", headers=admin_headers).json()[0]["id"]
+            partner_id = partners[1]["id"]
             scoped_ops = User(email="scoped-reviewer@example.test", full_name="Scoped Reviewer", password_hash=hash_password("MarketFlow!2026"), role="DATA_OPS", partner_id=partner_id)
             second_admin = User(email="second-admin@example.test", full_name="Second Admin", password_hash=hash_password("MarketFlow!2026"), role="ADMIN")
             db.add_all([scoped_ops, second_admin])
@@ -382,7 +413,7 @@ def test_admin_suppression_submission_is_reviewed_by_operations() -> None:
             published = db.query(ReferenceVersion).filter_by(id=item["id"]).one()
             assert published.status == "PUBLISHED" and published.is_active
             assert published.published_by == db.query(User).filter_by(email="ops@marketflow.local").one().id
-            assert item["id"] in pinned_reference_versions(db, "ANY_PRODUCT").values()
+            assert item["id"] in pinned_reference_versions(db, owner["campaigns"][0]["product_code"], owner["id"]).values()
         finally:
             db.close()
 
@@ -415,28 +446,7 @@ def test_operations_can_reject_admin_suppression_submission() -> None:
             db.close()
 
 
-def test_admin_can_configure_product_state_and_cooldown_rule() -> None:
+def test_legacy_product_exclusion_configuration_is_not_exposed() -> None:
     with TestClient(app) as client:
         headers = {"Authorization": f"Bearer {_login(client)['access_token']}"}
-        response = client.post(
-            "/api/v1/suppression-rules",
-            headers=headers,
-            json={"product_code": "CONFIG_TEST_PRODUCT", "excluded_states": ["NY", "CA"], "contact_frequency_days": 45},
-        )
-        assert response.status_code == 201, response.text
-        rule = response.json()
-        assert rule["excluded_states"] == ["NY", "CA"]
-        assert rule["contact_frequency_days"] == 45
-
-        listed = client.get("/api/v1/suppression-rules", headers=headers)
-        assert listed.status_code == 200
-        assert any(item["id"] == rule["id"] for item in listed.json())
-
-        updated = client.put(
-            f"/api/v1/suppression-rules/{rule['id']}",
-            headers=headers,
-            json={"product_code": "CONFIG_TEST_PRODUCT", "excluded_states": ["TX"], "contact_frequency_days": 60},
-        )
-        assert updated.status_code == 200, updated.text
-        assert updated.json()["excluded_states"] == ["TX"]
-        assert updated.json()["contact_frequency_days"] == 60
+        assert client.get("/api/v1/suppression-rules", headers=headers).status_code == 404
