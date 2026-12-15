@@ -38,7 +38,7 @@ Do not remove `infra/terraform/pilot`; it owns the existing EC2 pilot and shared
 
 `.github/workflows/ci-deploy.yml` runs backend lint and integration tests plus a frontend build on pull requests. A push to `main` that passes verification builds and publishes an immutable backend image, rolls the three ECS services to it, builds the React app, syncs the static files to S3, invalidates CloudFront, and checks the public health endpoint.
 
-Terraform provisions GitHub OIDC and the narrowly scoped role `arn:aws:iam::223258934601:role/marketflow-pilot-github-deploy`. Its trust policy permits only `AmanN20/MarketFlow` on `main`. The workflow uses short-lived OIDC credentials; do not add AWS access keys as GitHub secrets. GitHub Actions will deploy after this workflow file and Terraform changes are committed and pushed to `main`.
+Terraform provisions GitHub OIDC and the narrowly scoped role `arn:aws:iam::223258934601:role/marketflow-pilot-github-deploy`. Its trust policy matches GitHub's immutable subject for owner `204752844`, repository `1488320583`, and branch `main`. The workflow uses short-lived OIDC credentials; do not add AWS access keys as GitHub secrets. GitHub Actions will deploy after this workflow file and Terraform changes are committed and pushed to `main`.
 
 ## Runtime checks and recovery
 

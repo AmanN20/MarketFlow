@@ -20,7 +20,7 @@ resource "aws_iam_role" "github_actions" {
       Condition = {
         StringEquals = {
           "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
-          "token.actions.githubusercontent.com:sub" = "repo:${var.github_repository}:ref:refs/heads/${var.github_branch}"
+          "token.actions.githubusercontent.com:sub" = local.github_oidc_subject
         }
       }
     }]
@@ -80,10 +80,12 @@ resource "aws_iam_role_policy" "github_deploy" {
 }
 
 locals {
-  account_id     = data.aws_caller_identity.current.account_id
-  tags           = { Application = "MarketFlow", Environment = "ecs-pilot", ManagedBy = "Terraform" }
-  backend_image  = "${data.aws_ecr_repository.backend.repository_url}:${var.image_tag}"
-  frontend_image = "${data.aws_ecr_repository.frontend.repository_url}:${var.image_tag}"
+  account_id          = data.aws_caller_identity.current.account_id
+  tags                = { Application = "MarketFlow", Environment = "ecs-pilot", ManagedBy = "Terraform" }
+  github_parts        = split("/", var.github_repository)
+  github_oidc_subject = "repo:${local.github_parts[0]}@${var.github_owner_id}/${local.github_parts[1]}@${var.github_repository_id}:ref:refs/heads/${var.github_branch}"
+  backend_image       = "${data.aws_ecr_repository.backend.repository_url}:${var.image_tag}"
+  frontend_image      = "${data.aws_ecr_repository.frontend.repository_url}:${var.image_tag}"
   common_environment = [
     { name = "ENVIRONMENT", value = "pilot" },
     { name = "STORAGE_BACKEND", value = "s3" },

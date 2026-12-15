@@ -67,6 +67,18 @@ variable "github_repository" {
   default     = "AmanN20/MarketFlow"
 }
 
+variable "github_owner_id" {
+  type        = string
+  description = "Immutable GitHub owner ID used by the OIDC trust subject."
+  default     = "204752844"
+}
+
+variable "github_repository_id" {
+  type        = string
+  description = "Immutable GitHub repository ID used by the OIDC trust subject."
+  default     = "1488320583"
+}
+
 variable "github_branch" {
   type        = string
   description = "Branch allowed to deploy to this pilot."
