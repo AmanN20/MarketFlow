@@ -18,7 +18,7 @@ from app.services.pipelines import latest, skipped_steps, stage_settings
 from app.services.storage import storage_client
 from app.services.reference_scope import client_suppression_owner, suppression_owner_partner_id
 from app.services.state_codes import STATE_NAME_TO_CODE
-from app.services.custom_widgets import CustomWidgetValidationError, validate_settings as validate_custom_settings, validate_source as validate_custom_source
+from app.services.custom_widgets import validate_settings as validate_custom_settings, validate_source as validate_custom_source
 
 router = APIRouter(prefix="/api/v1/pipelines", tags=["Pipelines"])
 

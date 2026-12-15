@@ -9,6 +9,7 @@ from app.core.security import enforce_partner_scope, get_accessible_partner_ids,
 from app.db.models import ApprovalRequest, Campaign, Partner, PartnerLayout, RulesetVersion, ToleranceRule, User
 from app.db.session import get_db
 from app.services.audit import log_audit
+from app.services.file_intake import IntakeSettings, LayoutIntakePolicy, policy_for
 from app.services.rulesets import published_ruleset_for
 
 router = APIRouter(prefix="/api/v1/partners", tags=["Partners & Layouts"])
@@ -90,9 +91,6 @@ class ToleranceInput(BaseModel):
 
 class ToleranceUpdate(BaseModel):
     rules: list[ToleranceInput] = Field(default_factory=list)
-
-
-from app.services.file_intake import IntakeSettings, LayoutIntakePolicy, policy_for
 
 
 class LayoutUpdate(BaseModel):
@@ -270,7 +268,6 @@ def _apply_layout(db: Session, partner: Partner, payload: LayoutUpdate, user: Us
     source = _get_source_layout(db, user, payload.source_layout_id)
     settings = payload.intake.model_dump() if payload.intake else policy_for(db, source)
     if settings:
-        mapping = source.column_map_json if source else payload.column_map_json
         fmt = source.file_format if source else payload.file_format.upper()
         if fmt not in ("CSV", "XLSX"):
             raise HTTPException(422, "Choose a CSV or XLSX layout.")

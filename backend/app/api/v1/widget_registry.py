@@ -1,6 +1,5 @@
 """Partner-scoped custom widget registry and safe draft/publish lifecycle."""
 import hashlib
-import re
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException

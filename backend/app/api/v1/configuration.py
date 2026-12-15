@@ -34,7 +34,6 @@ from app.db.models import (
 from app.db.session import get_db
 from app.services.audit import log_audit
 from app.services.storage import storage_client
-from app.services.rulesets import published_ruleset_for
 from app.services.reference_scope import GLOBAL_SAFEGUARD_TYPES, NEW_RUN_SUPPRESSION_TYPES, PRODUCT_SCOPED_TYPES, client_suppression_owner, suppression_owner_partner_id
 
 router = APIRouter(prefix="/api/v1", tags=["Rules & Reference Data"])

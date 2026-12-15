@@ -50,6 +50,7 @@ from app.services.tolerance import evaluate_run_tolerances
 from app.services.phase_rules import triggered_rules
 from app.services.validation import ValidationResult, persist_validation_result, validate_records
 from app.services.custom_widgets import CustomWidgetValidationError, run_widget as run_custom_widget
+from app.services.file_intake import policy_for, read_csv
 from app.services.widget_library import bound_widgets
 
 
@@ -120,9 +121,6 @@ def _is_checkpointed(db, run_id: str, step: str) -> bool:
         .first()
         is not None
     )
-
-
-from app.services.file_intake import policy_for, read_csv
 
 
 def _load_raw_input(run: Run, layout: PartnerLayout, policy=None) -> list[dict]:
@@ -1045,7 +1043,6 @@ def execute_pipeline(run_id: str) -> dict:
 
         def execute_member_match():
             started = time.monotonic()
-            widget = widgets.get("MEMBER_MATCH")
             sources = binding.member_sources
             if not sources and not population:
                 raise ValueError("Member Match requires a published policyholder list.")
