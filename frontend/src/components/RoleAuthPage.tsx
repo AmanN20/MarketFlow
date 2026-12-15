@@ -54,9 +54,18 @@ export default function RoleAuthPage({ portal }: RoleAuthPageProps) {
         body: JSON.stringify(body),
       });
 
-      const data = await res.json();
+      const responseText = await res.text();
+      let data: { detail?: string; access_token?: string; user?: AuthUser };
+      try {
+        data = responseText ? JSON.parse(responseText) : {};
+      } catch {
+        data = {};
+      }
       if (!res.ok) {
-        throw new Error(data.detail || "Authentication failed");
+        throw new Error(data.detail || `Sign in failed (HTTP ${res.status}). Check that the API is running, then try again.`);
+      }
+      if (!data.access_token || !data.user) {
+        throw new Error("The server returned an incomplete sign-in response. Please try again.");
       }
 
       sessionStorage.setItem("mf_token", data.access_token);
@@ -67,13 +76,6 @@ export default function RoleAuthPage({ portal }: RoleAuthPageProps) {
     } finally {
       setLoading(false);
     }
-  }
-
-  function fillDemo() {
-    setMode("login");
-    setEmail(portal.demoEmail);
-    setPassword("MarketFlow!2026");
-    setError(null);
   }
 
   return (
@@ -199,39 +201,6 @@ export default function RoleAuthPage({ portal }: RoleAuthPageProps) {
               </div>
             </div>
 
-            <div
-              style={{
-                marginTop: 28,
-                paddingTop: 16,
-                borderTop: "1px solid rgba(229, 238, 228, 0.14)",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 8,
-                fontSize: 12,
-                color: "#94A3B8",
-              }}
-            >
-              <span>
-                Test account: <code style={{ color: "#E5EEE4" }}>{portal.demoEmail}</code>
-              </span>
-              <button
-                type="button"
-                onClick={fillDemo}
-                style={{
-                  padding: "4px 10px",
-                  borderRadius: 4,
-                  border: "1px solid rgba(192, 225, 210, 0.45)",
-                  background: "transparent",
-                  color: "#C0E1D2",
-                  fontSize: 11,
-                  fontWeight: 600,
-                  cursor: "pointer",
-                }}
-              >
-                Auto-fill
-              </button>
-            </div>
           </section>
 
           {/* Right Panel: Clean Authentication Form */}
@@ -333,7 +302,7 @@ export default function RoleAuthPage({ portal }: RoleAuthPageProps) {
                   required
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  placeholder={portal.demoEmail}
+                  placeholder="name@organization.com"
                   style={inputStyle}
                 />
               </div>

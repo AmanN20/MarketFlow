@@ -63,6 +63,7 @@ def persist_validation_result(
         first_name=_text(record.get("first_name")) or None,
         last_name=_text(record.get("last_name")) or None,
         address_1=_text(record.get("address_1")) or None,
+        address_2=_text(record.get("address_2")) or None,
         city=_text(record.get("city")) or None,
         state=_text(record.get("state")) or None,
         zip_code=_text(record.get("zip")) or None,

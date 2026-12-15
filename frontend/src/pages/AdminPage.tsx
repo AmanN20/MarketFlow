@@ -1,5 +1,10 @@
 import { useEffect, useState } from "react";
-import { BarChart3, Building2, ClipboardList, FileCog, PlayCircle, Users } from "lucide-react";
+import { useSearchParams } from "react-router-dom";
+import "./AdminWorkspace.css";
+import ClientInstructionsPanel from "../components/ClientInstructionsPanel";
+import MemberPopulationPanel from "../components/MemberPopulationPanel";
+import PipelineDesigner from "../components/PipelineDesigner";
+import PipelineRunsPage from "../components/PipelineRunsPage";
 import RoleLayout from "../components/RoleLayout";
 import UserManagementPanel from "../components/UserManagementPanel";
 import AuditLogPanel from "../components/AuditLogPanel";
@@ -10,7 +15,6 @@ import LayoutApprovalPanel from "../components/LayoutApprovalPanel";
 import AdminLayoutManagementPanel from "../components/AdminLayoutManagementPanel";
 import SuppressionApprovalPanel from "../components/SuppressionApprovalPanel";
 import SuppressionManagementPanel from "../components/SuppressionManagementPanel";
-import SuppressionRulesPanel from "../components/SuppressionRulesPanel";
 import RunApprovalPanel from "../components/RunApprovalPanel";
 import RunMetricsPanel from "../components/RunMetricsPanel";
 import RulesetApprovalPanel from "../components/RulesetApprovalPanel";
@@ -23,11 +27,39 @@ interface PartnerSummary {
   contacts: Record<string, string>;
   landing_prefix: string;
   is_active: boolean;
-  layout?: { id: number; version: number; file_format: string; column_map: Record<string, string> } | null;
+  layout?: { id: number; version: number; display_name: string; file_format: string; column_map: Record<string, string> } | null;
 }
+const sections = {
+  Configure: [
+    ["partners","Partners"], ["layout-management","File layouts"], ["configuration","Business rules"],
+    ["postal","Postal references"], ["suppression","Suppression lists"], ["seeds","SD file records"],
+  ],
+  Review: [["layout-approvals","Layout approvals"],["sandbox","Rules sandbox"],["ruleset-approvals","Ruleset approvals"],["suppression-approvals","Suppression approvals"],["run-approvals","Run decisions"]],
+  Pipelines: [["pipeline","Pipeline Designer"],["pipeline-runs","Pipeline versions & runs"],["run-monitoring","Runs & downloads"],["lineage","Record lineage"]],
+  Administration: [["users","User access"],["audit","Audit log"]],
+};
+const destinations: Record<string,[string,string]> = {
+  partners:["layout-management","Configure file layouts"],
+  "layout-management":["pipeline","Use published file layout in pipeline"],
+  configuration:["sandbox","Test business rules"], sandbox:["ruleset-approvals","Review ruleset approvals"],
+  "layout-approvals":["configuration","Configure business rules"], "ruleset-approvals":["postal","Configure postal references"],
+  postal:["pipeline","Choose references in the pipeline designer"],
+  suppression:["suppression-approvals","Review suppression submissions"],
+  "suppression-approvals":["seeds","Configure SD file records"],
+  seeds:["pipeline","Open Pipeline Designer"], "run-approvals":["run-monitoring","View run status"],
+  "run-monitoring":["lineage","Inspect record history"], lineage:["run-monitoring","Return to runs"],
+};
 export default function AdminPage() {
   const [partners, setPartners] = useState<PartnerSummary[]>([]);
-  const [tab, setTab] = useState<"users" | "partners" | "configuration" | "audit" | "sandbox" | "lineage" | "layout-management" | "layout-approvals" | "suppression-approvals" | "ruleset-approvals" | "run-approvals" | "run-monitoring">("users");
+  const [params,setParams] = useSearchParams();
+  const requested=params.get("section") || "pipeline";
+  const sectionId=requested==="instructions"?"partners":requested;
+  const group=Object.entries(sections).find(([,items])=>items.some(([id])=>id===sectionId))?.[0] as keyof typeof sections | undefined;
+  const activeGroup=group || "Pipelines";
+  const tab=group ? sectionId : "pipeline";
+  function setTab(section:string) {
+    setParams(previous=>{const next=new URLSearchParams(previous); next.set("section",section); return next;});
+  }
   const [newRunId, setNewRunId] = useState("");
 
   function showNewRun(runId: string) {
@@ -57,69 +89,30 @@ export default function AdminPage() {
       accentColor="#DC9B9B"
     >
       {(user) => (
-        <div style={{ display: "grid", gap: 20 }}>
-          {/* Admin Section Tabs */}
-          <div style={{ display: "flex", gap: 8, borderBottom: "1px solid #D5DDD6", paddingBottom: 10 }}>
-            <button
-              type="button"
-              onClick={() => setTab("users")}
-              style={tabBtnStyle(tab === "users")}
-            >
-              <Users size={15} /> User Management &amp; Access Control
-            </button>
-            <button type="button" onClick={() => setTab("configuration")} style={tabBtnStyle(tab === "configuration")}>
-              <FileCog size={15} /> Rules &amp; Reference Data
-            </button>
-            <button
-              type="button"
-              onClick={() => setTab("partners")}
-              style={tabBtnStyle(tab === "partners")}
-            >
-              <Building2 size={15} /> Partners ({partners.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setTab("audit")}
-              style={tabBtnStyle(tab === "audit")}
-            >
-              <ClipboardList size={15} /> Audit Log
-            </button>
-            <button
-              type="button"
-              onClick={() => setTab("sandbox")}
-              style={tabBtnStyle(tab === "sandbox")}
-            >
-              <PlayCircle size={15} /> Rules Sandbox
-            </button>
-            <button type="button" onClick={() => setTab("lineage")} style={tabBtnStyle(tab === "lineage")}>
-              <ClipboardList size={15} /> Lineage Inspector
-            </button>
-            <button type="button" onClick={() => setTab("layout-approvals")} style={tabBtnStyle(tab === "layout-approvals")}>
-              <FileCog size={15} /> Layout Approvals
-            </button>
-            <button type="button" onClick={() => setTab("layout-management")} style={tabBtnStyle(tab === "layout-management")}>
-              <FileCog size={15} /> Layouts &amp; File Uploads
-            </button>
-            <button type="button" onClick={() => setTab("suppression-approvals")} style={tabBtnStyle(tab === "suppression-approvals")}>
-              <FileCog size={15} /> Suppression Approvals
-            </button>
-            <button type="button" onClick={() => setTab("ruleset-approvals")} style={tabBtnStyle(tab === "ruleset-approvals")}>
-              <FileCog size={15} /> Ruleset Approvals
-            </button>
-            <button type="button" onClick={() => setTab("run-approvals")} style={tabBtnStyle(tab === "run-approvals")}>
-              <ClipboardList size={15} /> Run Approvals
-            </button>
-            <button type="button" onClick={() => setTab("run-monitoring")} style={tabBtnStyle(tab === "run-monitoring")}>
-              <BarChart3 size={15} /> Run Monitoring &amp; Downloads
-            </button>
-          </div>
-
-          {tab === "users" ? (
+        <div className="admin-workspace">
+          <nav aria-label="Admin workflow" className="admin-groups">{Object.entries(sections).map(([label,items])=>
+            <button key={label} aria-current={label===activeGroup?"page":undefined} onClick={()=>setTab(items[0][0])}>{label}</button>)}</nav>
+          <nav aria-label={activeGroup+" sections"} className="admin-sections">{sections[activeGroup].map(([id,label])=>
+            <button key={id} aria-current={id===tab?"page":undefined} onClick={()=>setTab(id)}>{label}</button>)}</nav>
+          <div className="admin-panel" key={tab}>
+          {tab === "pipeline" ? (
+            <PipelineDesigner onConfigure={setTab} partners={partners} onRunCreated={showNewRun} />
+          ) : tab === "pipeline-runs" ? (
+            <PipelineRunsPage partners={partners} onRunCreated={showNewRun} />
+          ) : tab === "users" ? (
             <UserManagementPanel currentUser={user} partners={partners} />
           ) : tab === "partners" ? (
-            <PartnerManagementPanel partners={partners} onPartnersChanged={refreshPartners} />
-          ) : tab === "configuration" ? (
-            <div style={{ display: "grid", gap: 20 }}><ConfigurationManagementPanel /><SuppressionRulesPanel /></div>
+            <><PartnerManagementPanel partners={partners} onPartnersChanged={refreshPartners} />
+              <details className="partner-exceptions" key={requested} open={requested==="instructions"}>
+                <summary>Partner-specific instructions (optional)</summary>
+                <ClientInstructionsPanel partners={partners}/>
+              </details></>
+          ) : tab === "configuration" || tab === "postal" ? (
+            <ConfigurationManagementPanel section={tab==="postal"?"postal":"rules"} />
+          ) : tab === "seeds" ? (
+            <MemberPopulationPanel seeds partners={partners}/>
+          ) : tab === "suppression" ? (
+            <SuppressionManagementPanel currentUserId={user.id} currentRole="ADMIN"/>
           ) : tab === "audit" ? (
             <AuditLogPanel currentUserId={user.id} />
           ) : tab === "sandbox" ? (
@@ -129,9 +122,9 @@ export default function AdminPage() {
           ) : tab === "layout-approvals" ? (
             <LayoutApprovalPanel />
           ) : tab === "layout-management" ? (
-            <AdminLayoutManagementPanel onRunCreated={showNewRun} />
+            <AdminLayoutManagementPanel />
           ) : tab === "suppression-approvals" ? (
-            <div style={{ display: "grid", gap: 20 }}><SuppressionManagementPanel currentUserId={user.id} currentRole="ADMIN" /><SuppressionApprovalPanel currentUserId={user.id} currentRole="ADMIN" /></div>
+            <SuppressionApprovalPanel currentUserId={user.id} currentRole="ADMIN" />
           ) : tab === "ruleset-approvals" ? (
             <RulesetApprovalPanel />
           ) : tab === "run-approvals" ? (
@@ -139,24 +132,11 @@ export default function AdminPage() {
           ) : (
             <RunMetricsPanel initialRunId={newRunId} />
           )}
+          </div>
+          {destinations[tab] && <footer className="admin-next"><button onClick={()=>setTab(destinations[tab][0])}>{destinations[tab][1]}</button>
+            {destinations[tab][0]!=="pipeline" && <button onClick={()=>setTab("pipeline")}>Open Pipeline Designer</button>}</footer>}
         </div>
       )}
     </RoleLayout>
   );
-}
-
-function tabBtnStyle(active: boolean): React.CSSProperties {
-  return {
-    display: "inline-flex",
-    alignItems: "center",
-    gap: 6,
-    padding: "8px 14px",
-    borderRadius: 6,
-    border: active ? "1px solid #162623" : "1px solid #D5DDD6",
-    background: active ? "#C0E1D2" : "#FFFFFF",
-    color: "#0F172A",
-    fontSize: 13,
-    fontWeight: 600,
-    cursor: "pointer",
-  };
 }

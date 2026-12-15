@@ -1,0 +1,8 @@
+storage
+__pycache__
+**/__pycache__
+*.env
+.env*
+.pytest_cache
+.ruff_cache
+celerybeat-schedule*

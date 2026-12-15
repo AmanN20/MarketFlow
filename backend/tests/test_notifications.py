@@ -113,7 +113,7 @@ def test_notifications_identify_each_authorized_partner_by_name_and_code() -> No
     expected: dict[str, tuple[int, str, str]] = {}
     try:
         analyst = db.query(User).filter(User.email == "analyst@marketflow.local").one()
-        partners = db.query(Partner).join(Campaign, Campaign.partner_id == Partner.id).order_by(Partner.id).limit(2).all()
+        partners = db.query(Partner).filter(Partner.id.in_(db.query(Campaign.partner_id))).order_by(Partner.id).limit(2).all()
         assert len(partners) == 2
         if partners[1].id not in analyst.partner_ids:
             db.add(UserPartnerAccess(user_id=analyst.id, partner_id=partners[1].id))

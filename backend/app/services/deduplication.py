@@ -180,9 +180,8 @@ def deduplicate_run(db: Session, *, run_id: str, match_key_config: Mapping[str, 
     )
     candidates: list[DeduplicationCandidate] = []
     for record, source_run in current_records:
+        result = generate_match_key(_record_values(record), match_key_config)
         if not record.match_key:
-            result = generate_match_key(_record_values(record), match_key_config)
-            record.match_key = result.match_key
             db.add(RecordLineage(
                 record_id=record.id,
                 run_id=record.run_id,
@@ -192,6 +191,7 @@ def deduplicate_run(db: Session, *, run_id: str, match_key_config: Mapping[str, 
                 before_snapshot_json={"fields": list(result.fields)},
                 after_snapshot_json={"match_key": result.match_key},
             ))
+        record.match_key = result.match_key
         candidates.append(DeduplicationCandidate(
             record_id=record.id,
             run_id=record.run_id,
@@ -207,7 +207,8 @@ def deduplicate_run(db: Session, *, run_id: str, match_key_config: Mapping[str, 
     records_by_id = {record.id: record for record, _ in current_records}
     historical_by_key: dict[str, str] = {}
     for record, _ in historical_records:
-        historical_by_key.setdefault(record.match_key, record.id)
+        historical_key = generate_match_key(_record_values(record), match_key_config).match_key
+        historical_by_key.setdefault(historical_key, record.id)
 
     decisions: list[DeduplicationDecision] = []
     duplicate_count = 0

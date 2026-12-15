@@ -53,6 +53,7 @@ def _serialize_lineage_record(record: ProspectRecord, run: Run, partner: Partner
         "first_name": record.first_name,
         "last_name": record.last_name,
         "address_1": record.address_1,
+        "address_2": record.address_2,
         "city": record.city,
         "state": record.state,
         "zip_code": record.zip_code,

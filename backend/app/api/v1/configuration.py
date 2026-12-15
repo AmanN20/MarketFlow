@@ -5,27 +5,29 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import io
 import json
+import math
 import re
 from pathlib import PurePath
 
 import polars as pl
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile, status
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
-from app.core.security import get_accessible_partner_ids, require_roles
+from app.core.security import enforce_partner_scope, get_accessible_partner_ids, require_roles
 from app.db.models import (
     Campaign,
+    ClientSuppressionRecord,
     DeceasedRecord,
     DoNotMailRecord,
     InactiveBankCustomer,
     Policyholder,
+    Partner,
     ApprovalRequest,
     PriorResponder,
     ReferenceVersion,
     RulesetVersion,
-    SuppressionRule,
     ToleranceRule,
     User,
 )
@@ -33,9 +35,10 @@ from app.db.session import get_db
 from app.services.audit import log_audit
 from app.services.storage import storage_client
 from app.services.rulesets import published_ruleset_for
-from app.services.reference_scope import GLOBAL_SAFEGUARD_TYPES, NEW_RUN_SUPPRESSION_TYPES, PRODUCT_SCOPED_TYPES
+from app.services.reference_scope import GLOBAL_SAFEGUARD_TYPES, NEW_RUN_SUPPRESSION_TYPES, PRODUCT_SCOPED_TYPES, client_suppression_owner, suppression_owner_partner_id
 
 router = APIRouter(prefix="/api/v1", tags=["Rules & Reference Data"])
+RULESET_SECTIONS = {"ALL", "VALIDATION", "HYGIENE", "MATCHING", "SCORING", "TOLERANCE"}
 
 REFERENCE_REQUIREMENTS = {
     "CASS": {"address_std", "city_std", "state", "zip5", "zip4", "dpv_status"},
@@ -46,10 +49,12 @@ REFERENCE_REQUIREMENTS = {
     "INACTIVE_BANK_CUSTOMERS": {"customer_id", "first_name", "last_name", "address_std", "zip5", "customer_status"},
     "DO_NOT_MAIL": {"first_name", "last_name", "address_std", "zip5"},
     "PRIOR_RESPONDERS": {"first_name", "last_name", "address_std", "zip5", "response_date"},
+    "CLIENT_SUPPRESSION": {"first_name", "last_name", "address_std", "zip5"},
 }
 
-EXCLUSION_TYPES = {"POLICYHOLDERS", "DECEASED", "INACTIVE_BANK_CUSTOMERS", "DO_NOT_MAIL", "PRIOR_RESPONDERS"}
-EXCLUSION_MODELS = {"POLICYHOLDERS": Policyholder, "DECEASED": DeceasedRecord, "INACTIVE_BANK_CUSTOMERS": InactiveBankCustomer, "DO_NOT_MAIL": DoNotMailRecord, "PRIOR_RESPONDERS": PriorResponder}
+EXCLUSION_TYPES = {"POLICYHOLDERS", "DECEASED", "INACTIVE_BANK_CUSTOMERS", "DO_NOT_MAIL", "PRIOR_RESPONDERS", "CLIENT_SUPPRESSION"}
+PARTNER_SCOPED_OPTIONAL_LISTS = {"POLICYHOLDERS", "PRIOR_RESPONDERS"}
+EXCLUSION_MODELS = {"POLICYHOLDERS": Policyholder, "DECEASED": DeceasedRecord, "INACTIVE_BANK_CUSTOMERS": InactiveBankCustomer, "DO_NOT_MAIL": DoNotMailRecord, "PRIOR_RESPONDERS": PriorResponder, "CLIENT_SUPPRESSION": ClientSuppressionRecord}
 
 
 def _normalized_dataset_name(value: str) -> str:
@@ -66,11 +71,52 @@ def _validated_product_code(db: Session, value: str | None) -> str | None:
     return code
 
 
+class RulesetTolerancePayload(BaseModel):
+    step_name: str = Field(min_length=1, max_length=64)
+    metric_name: str = Field(default="reject_rate", min_length=1, max_length=64)
+    warn_threshold_pct: float = Field(ge=0, le=100)
+    stop_threshold_pct: float = Field(ge=0, le=100)
+
+    @field_validator("step_name")
+    @classmethod
+    def normalize_step(cls, value: str) -> str:
+        normalized = value.strip().upper()
+        if not normalized:
+            raise ValueError("step_name cannot be blank")
+        return normalized
+
+    @field_validator("metric_name")
+    @classmethod
+    def validate_metric(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized not in {"reject_rate", "change_rate"}:
+            raise ValueError("metric_name must be reject_rate or change_rate")
+        return normalized
+
+    @field_validator("stop_threshold_pct")
+    @classmethod
+    def stop_at_least_warn(cls, value: float, info) -> float:
+        warn = info.data.get("warn_threshold_pct")
+        if warn is not None and value < warn:
+            raise ValueError("Stop threshold must be at least the warning threshold")
+        return value
+
+
 class RulesetPayload(BaseModel):
+    @field_validator("validation_rules")
+    @classmethod
+    def check_phase_rules(cls, value):
+        from app.services.phase_rules import phase_rules
+        phase_rules.validate_python(value.get("phase_rules", []))
+        return value
+
     validation_rules: dict = Field(default_factory=dict)
     hygiene_rules: dict = Field(default_factory=dict)
     match_key_config: dict = Field(default_factory=dict)
     scoring_config: dict = Field(default_factory=dict)
+    tolerance_rules: list[RulesetTolerancePayload] = Field(default_factory=list)
+    section_key: str = "ALL"
+    partner_id: int | None = Field(default=None, gt=0)
     effective_from: datetime | None = None
     effective_to: datetime | None = None
 
@@ -85,6 +131,42 @@ class RulesetPayload(BaseModel):
         if not isinstance(value, dict):
             raise ValueError("Rules must be an object")
         return value
+
+    @field_validator("scoring_config")
+    @classmethod
+    def validate_scoring_config(cls, value: dict) -> dict:
+        boosts = value.get("attribute_boosts", {})
+        if not isinstance(boosts, dict):
+            raise ValueError("attribute_boosts must be a field=value to points mapping")
+        for selector, points in boosts.items():
+            if not isinstance(selector, str) or "=" not in selector:
+                raise ValueError("Record boosts must use field=value keys")
+            field_name, target = (part.strip() for part in selector.split("=", 1))
+            if field_name.lower() not in {"state", "city", "zip"} or not target:
+                raise ValueError("Record boosts support state, city, or zip5 values")
+            try:
+                score = float(points)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Record boost points must be numeric") from exc
+            if not math.isfinite(score):
+                raise ValueError("Record boost points must be finite")
+        return value
+
+    @field_validator("section_key")
+    @classmethod
+    def valid_section_key(cls, value: str) -> str:
+        normalized = value.strip().upper()
+        if normalized not in RULESET_SECTIONS:
+            raise ValueError("section_key must be VALIDATION, HYGIENE, MATCHING, SCORING, or TOLERANCE")
+        return normalized
+
+    @field_validator("tolerance_rules")
+    @classmethod
+    def unique_tolerance_rules(cls, values: list[RulesetTolerancePayload]) -> list[RulesetTolerancePayload]:
+        keys = [(item.step_name, item.metric_name) for item in values]
+        if len(keys) != len(set(keys)):
+            raise ValueError("Each step and metric can have only one threshold rule")
+        return values
 
 
 class SuppressionDecision(BaseModel):
@@ -104,34 +186,17 @@ class SuppressionDatabaseSourcePayload(BaseModel):
     source_reference_version_id: int = Field(gt=0)
     dataset_name: str = Field(min_length=1, max_length=120)
     product_code: str | None = None
+    partner_id: int | None = Field(default=None, gt=0)
 
 
-class SuppressionRulePayload(BaseModel):
-    product_code: str = Field(min_length=1, max_length=64)
-    excluded_states: list[str] = Field(default_factory=list)
-    contact_frequency_days: int = Field(default=30, ge=0, le=3650)
-
-    @field_validator("product_code")
-    @classmethod
-    def normalize_product_code(cls, value: str) -> str:
-        value = value.strip().upper()
-        if not value:
-            raise ValueError("product_code cannot be blank")
-        return value
-
-    @field_validator("excluded_states")
-    @classmethod
-    def normalize_states(cls, values: list[str]) -> list[str]:
-        normalized = [value.strip().upper() for value in values if value.strip()]
-        if any(len(value) != 2 for value in normalized):
-            raise ValueError("excluded_states must contain two-letter state codes")
-        return list(dict.fromkeys(normalized))
-
-
-def _serialize_ruleset(item: RulesetVersion) -> dict:
+def _serialize_ruleset(item: RulesetVersion, db: Session | None = None) -> dict:
     return {
         "id": item.id,
         "version_number": item.version_number,
+        "section_key": item.section_key or "ALL",
+        "partner_id": item.partner_id,
+        "partner_name": item.partner.name if item.partner else None,
+        "display_name": f"{item.partner.name} v{item.version_number}" if item.partner else f"Global v{item.version_number}",
         "status": item.status,
         "is_active": item.is_active,
         "effective_from": item.effective_from.isoformat() if item.effective_from else None,
@@ -143,6 +208,10 @@ def _serialize_ruleset(item: RulesetVersion) -> dict:
         "hygiene_rules": item.hygiene_rules_json,
         "match_key_config": item.match_key_config_json,
         "scoring_config": item.scoring_config_json,
+        "tolerance_rules": [
+            {"partner_id": rule.partner_id, "step_name": rule.step_name, "metric_name": rule.metric_name, "warn_threshold_pct": rule.warn_threshold_pct, "stop_threshold_pct": rule.stop_threshold_pct}
+            for rule in db.query(ToleranceRule).filter_by(ruleset_version_id=item.id).order_by(ToleranceRule.step_name, ToleranceRule.id).all()
+        ] if db else [],
     }
 
 
@@ -150,6 +219,7 @@ def _serialize_reference(item: ReferenceVersion) -> dict:
     return {
         "id": item.id,
         "ref_type": item.ref_type,
+        "partner_id": item.partner_id,
         "product_code": item.product_code,
         "dataset_name": item.dataset_name,
         "version_number": item.version_number,
@@ -213,7 +283,7 @@ def _match_key(row: dict) -> str:
     return "|".join(_normalise(row.get(field)) for field in ("first_name", "last_name", "address_std", "zip5"))
 
 
-def _persist_exclusion_rows(db: Session, ref_type: str, reference_version_id: int, data: bytes, filename: str) -> None:
+def _persist_exclusion_rows(db: Session, ref_type: str, reference_version_id: int, data: bytes, filename: str, partner_id: int | None = None) -> None:
     frame = _read_reference(data, filename)
     rows = frame.to_dicts()
     if ref_type == "SUPPRESSION":
@@ -222,7 +292,7 @@ def _persist_exclusion_rows(db: Session, ref_type: str, reference_version_id: in
         return
     for row in rows:
         if ref_type == "POLICYHOLDERS":
-            db.add(Policyholder(reference_version_id=reference_version_id, policy_number=row.get("policy_number"), partner_customer_id=row.get("partner_customer_id"), first_name=row.get("first_name"), last_name=row.get("last_name"), address_std=row.get("address_std"), zip5=str(row.get("zip5") or ""), match_key=_match_key(row), is_active=False))
+            db.add(Policyholder(reference_version_id=reference_version_id, partner_id=partner_id, policy_number=row.get("policy_number"), partner_customer_id=row.get("partner_customer_id"), first_name=row.get("first_name"), last_name=row.get("last_name"), address_std=row.get("address_std"), zip5=str(row.get("zip5") or ""), match_key=_match_key(row), is_active=False))
         elif ref_type == "DECEASED":
             db.add(DeceasedRecord(reference_version_id=reference_version_id, first_name=row.get("first_name"), last_name=row.get("last_name"), address_std=row.get("address_std"), zip5=str(row.get("zip5") or ""), date_of_death=row.get("date_of_death"), match_key=_match_key(row), is_active=False))
         elif ref_type == "INACTIVE_BANK_CUSTOMERS":
@@ -231,29 +301,53 @@ def _persist_exclusion_rows(db: Session, ref_type: str, reference_version_id: in
             db.add(DoNotMailRecord(reference_version_id=reference_version_id, first_name=row.get("first_name"), last_name=row.get("last_name"), address_std=row.get("address_std"), zip5=str(row.get("zip5") or ""), requested_date=row.get("requested_date"), match_key=_match_key(row), is_active=False))
         elif ref_type == "PRIOR_RESPONDERS":
             db.add(PriorResponder(reference_version_id=reference_version_id, first_name=row.get("first_name"), last_name=row.get("last_name"), address_std=row.get("address_std"), zip5=str(row.get("zip5") or ""), campaign_id=row.get("campaign_id"), response_date=row.get("response_date"), match_key=_match_key(row), is_active=False))
+        elif ref_type == "CLIENT_SUPPRESSION":
+            db.add(ClientSuppressionRecord(reference_version_id=reference_version_id, partner_id=partner_id, first_name=row.get("first_name"), last_name=row.get("last_name"), address_std=row.get("address_std"), zip5=str(row.get("zip5") or ""), added_date=row.get("added_date"), match_key=_match_key(row), is_active=False))
 
 
 def _set_exclusion_rows_active(db: Session, ref_type: str, reference_version_id: int, active: bool) -> None:
-    model = {"POLICYHOLDERS": Policyholder, "DECEASED": DeceasedRecord, "INACTIVE_BANK_CUSTOMERS": InactiveBankCustomer, "DO_NOT_MAIL": DoNotMailRecord, "PRIOR_RESPONDERS": PriorResponder}.get(ref_type)
+    model = EXCLUSION_MODELS.get(ref_type)
     if model:
         db.query(model).filter(model.reference_version_id == reference_version_id).update({"is_active": active}, synchronize_session=False)
 
 
 @router.get("/reference-data")
 def list_reference_versions(
-    _: User = Depends(require_roles("ADMIN", "DATA_OPS")),
+    current_user: User = Depends(require_roles("ADMIN", "DATA_OPS")),
     db: Session = Depends(get_db),
 ) -> list[dict]:
     versions = db.query(ReferenceVersion).order_by(ReferenceVersion.ref_type, ReferenceVersion.version_number.desc()).all()
-    return [_serialize_reference(item) for item in versions]
+    if current_user.role != "ADMIN":
+        allowed_partners = get_accessible_partner_ids(current_user)
+        if allowed_partners is not None:
+            scoped = []
+            for item in versions:
+                if item.ref_type in PARTNER_SCOPED_OPTIONAL_LISTS:
+                    owner = suppression_owner_partner_id(db, item)
+                    if owner is None or owner in allowed_partners:
+                        scoped.append(item)
+                elif item.ref_type not in {"CLIENT_SUPPRESSION", "CASS", "NCOA"} or item.partner_id is None or item.partner_id in allowed_partners:
+                    scoped.append(item)
+            versions = scoped
+    serialized = [_serialize_reference(item) for item in versions]
+    for item, payload in zip(versions, serialized):
+        if item.ref_type == "CLIENT_SUPPRESSION":
+            payload["partner_id"] = client_suppression_owner(db, item)
+        elif item.ref_type in PARTNER_SCOPED_OPTIONAL_LISTS:
+            payload["partner_id"] = suppression_owner_partner_id(db, item)
+    return serialized
 
 
 @router.get("/suppression-products")
 def list_suppression_products(
-    _: User = Depends(require_roles("ADMIN", "DATA_OPS")),
+    user: User = Depends(require_roles("ADMIN", "DATA_OPS")),
     db: Session = Depends(get_db),
 ) -> list[str]:
-    return sorted({code.strip().upper() for (code,) in db.query(Campaign.product_code).distinct().all() if code and code.strip()})
+    query = db.query(Campaign.product_code).distinct()
+    allowed = get_accessible_partner_ids(user)
+    if allowed is not None:
+        query = query.filter(Campaign.partner_id.in_(allowed)) if allowed else query.filter(Campaign.id == -1)
+    return sorted({code.strip().upper() for (code,) in query.all() if code and code.strip()})
 
 
 @router.post("/reference-data/{ref_type}/upload", status_code=status.HTTP_201_CREATED)
@@ -263,6 +357,7 @@ async def upload_reference_data(
     effective_from: str | None = Form(default=None),
     product_code: str | None = Form(default=None),
     dataset_name: str | None = Form(default=None),
+    partner_id: int | None = Form(default=None),
     current_user: User = Depends(require_roles("ADMIN", "DATA_OPS")),
     db: Session = Depends(get_db),
 ) -> dict:
@@ -271,14 +366,32 @@ async def upload_reference_data(
         raise HTTPException(status_code=400, detail=f"Unsupported reference type: {ref_type}")
     if ref_type == "INACTIVE_BANK_CUSTOMERS":
         raise HTTPException(status_code=400, detail="Inactive bank customer lists are no longer used for new runs")
-    if current_user.role != "ADMIN" and ref_type not in EXCLUSION_TYPES:
-        raise HTTPException(status_code=403, detail="Only Admin users can upload postal reference data")
+    if ref_type in PARTNER_SCOPED_OPTIONAL_LISTS and partner_id is None:
+        raise HTTPException(status_code=400, detail="Choose the partner that owns this optional suppression list")
+    if ref_type in {"CLIENT_SUPPRESSION", "CASS", "NCOA"} | PARTNER_SCOPED_OPTIONAL_LISTS and partner_id is not None:
+        if not partner_id or not db.query(Partner.id).filter(Partner.id == partner_id).first():
+            raise HTTPException(status_code=400, detail="Select a valid partner for this reference data")
+        allowed_partners = get_accessible_partner_ids(current_user)
+        if allowed_partners is not None and partner_id not in allowed_partners:
+            raise HTTPException(status_code=403, detail="You do not have access to this partner's suppression lists")
+        if ref_type == "CLIENT_SUPPRESSION" and product_code:
+            raise HTTPException(status_code=400, detail="Client suppression lists are scoped to a partner, not a product")
+    if current_user.role == "DATA_OPS" and ref_type in {"CASS", "NCOA"} and partner_id is None:
+        raise HTTPException(status_code=400, detail="Choose a partner to upload partner-scoped postal reference data")
+    if current_user.role == "DATA_OPS" and ref_type not in EXCLUSION_TYPES | {"CASS", "NCOA"}:
+        raise HTTPException(status_code=403, detail="This reference data is managed by Admin")
     product_code = _validated_product_code(db, product_code)
+    if ref_type in PARTNER_SCOPED_OPTIONAL_LISTS and product_code and not db.query(Campaign.id).filter(
+        Campaign.partner_id == partner_id, func.upper(func.trim(Campaign.product_code)) == product_code,
+    ).first():
+        raise HTTPException(status_code=400, detail="Product scope must belong to the selected partner")
     if ref_type in GLOBAL_SAFEGUARD_TYPES and product_code is not None:
         raise HTTPException(status_code=400, detail="Deceased and do-not-mail datasets must be global")
     if product_code:
         if ref_type not in PRODUCT_SCOPED_TYPES:
             raise HTTPException(status_code=400, detail="This reference type cannot be product-scoped")
+        if current_user.role == "DATA_OPS":
+            _scoped_product_partner(db, current_user, product_code)
     if ref_type in GLOBAL_SAFEGUARD_TYPES:
         dataset_name = "GLOBAL"
     elif ref_type in EXCLUSION_TYPES:
@@ -292,11 +405,21 @@ async def upload_reference_data(
     if not data:
         raise HTTPException(status_code=400, detail="Reference file is empty")
 
-    current = db.query(ReferenceVersion).filter(ReferenceVersion.ref_type == ref_type).order_by(ReferenceVersion.version_number.desc()).first()
+    current_query = db.query(ReferenceVersion).filter(ReferenceVersion.ref_type == ref_type)
+    if ref_type in {"CASS", "NCOA"} | PARTNER_SCOPED_OPTIONAL_LISTS:
+        current_query = current_query.filter(ReferenceVersion.partner_id == partner_id)
+    if ref_type == "CLIENT_SUPPRESSION":
+        current_query = current_query.filter(ReferenceVersion.partner_id == partner_id, ReferenceVersion.dataset_name == dataset_name)
+    elif ref_type in PARTNER_SCOPED_OPTIONAL_LISTS:
+        current_query = current_query.filter(ReferenceVersion.dataset_name == dataset_name)
+    current = current_query.order_by(ReferenceVersion.version_number.desc()).first()
     version = (current.version_number + 1) if current else 1
     record_count, errors = _validate_reference(ref_type, data, file.filename or "reference.csv")
     safe_name = re.sub(r"[^A-Za-z0-9_.-]", "_", file.filename or f"{ref_type.lower()}.csv")
-    storage_uri = storage_client.put_bytes(f"reference/{ref_type.lower()}/v{version}_{safe_name}", data)
+    object_key = f"reference/{ref_type.lower()}/v{version}_{safe_name}"
+    if ref_type == "CLIENT_SUPPRESSION":
+        object_key = f"partners/{partner_id}/{object_key}"
+    storage_uri = storage_client.put_bytes(object_key, data)
     try:
         effective = datetime.fromisoformat(effective_from) if effective_from else datetime.now(timezone.utc)
     except ValueError:
@@ -304,6 +427,7 @@ async def upload_reference_data(
 
     item = ReferenceVersion(
         ref_type=ref_type,
+        partner_id=partner_id if ref_type in {"CLIENT_SUPPRESSION", "CASS", "NCOA"} | PARTNER_SCOPED_OPTIONAL_LISTS else None,
         product_code=product_code,
         dataset_name=dataset_name,
         version_number=version,
@@ -320,14 +444,14 @@ async def upload_reference_data(
     db.add(item)
     db.flush()
     if not errors and ref_type in EXCLUSION_TYPES:
-        _persist_exclusion_rows(db, ref_type, item.id, data, file.filename or "reference.csv")
+        _persist_exclusion_rows(db, ref_type, item.id, data, file.filename or "reference.csv", partner_id)
     log_audit(db, user_id=current_user.id, action="REFERENCE_DATA_UPLOADED", entity_type="REFERENCE_VERSION", entity_id=item.id, new_value={"ref_type": ref_type, "product_code": product_code, "dataset_name": dataset_name, "version": version, "status": item.status, "record_count": record_count})
     approval_request_id: int | None = None
     if ref_type in EXCLUSION_TYPES and not errors:
         request = ApprovalRequest(
             entity_type="SUPPRESSION_LIST",
             entity_id=str(item.id),
-            payload_json={"reference_version_id": item.id, "ref_type": ref_type, "product_code": product_code, "dataset_name": dataset_name, "version": version, "maker_role": current_user.role},
+            payload_json={"reference_version_id": item.id, "ref_type": ref_type, "product_code": product_code, "partner_id": partner_id, "dataset_name": dataset_name, "version": version, "maker_role": current_user.role},
             status="PENDING",
             maker_id=current_user.id,
         )
@@ -358,7 +482,19 @@ def create_suppression_list_from_database(
     ).first()
     if source is None:
         raise HTTPException(status_code=400, detail="Select an active approved database suppression source")
+    if source.ref_type in PARTNER_SCOPED_OPTIONAL_LISTS:
+        if payload.partner_id is None:
+            raise HTTPException(status_code=400, detail="Choose the partner that owns this optional suppression list")
+        if not db.query(Partner.id).filter_by(id=payload.partner_id).first():
+            raise HTTPException(status_code=400, detail="Select a valid partner for this suppression list")
+        enforce_partner_scope(current_user, payload.partner_id)
     product_code = _validated_product_code(db, payload.product_code)
+    if source.ref_type in PARTNER_SCOPED_OPTIONAL_LISTS and product_code and not db.query(Campaign.id).filter(
+        Campaign.partner_id == payload.partner_id, func.upper(func.trim(Campaign.product_code)) == product_code,
+    ).first():
+        raise HTTPException(status_code=400, detail="Product scope must belong to the selected partner")
+    if product_code and current_user.role == "DATA_OPS":
+        _scoped_product_partner(db, current_user, product_code)
     if source.ref_type in GLOBAL_SAFEGUARD_TYPES and product_code is not None:
         raise HTTPException(status_code=400, detail="Deceased and do-not-mail datasets must be global")
     if source.product_code is not None and source.product_code != product_code:
@@ -369,9 +505,12 @@ def create_suppression_list_from_database(
         raise HTTPException(status_code=400, detail="Source list has no active database rows")
 
     latest = db.query(ReferenceVersion).filter(ReferenceVersion.ref_type == source.ref_type).order_by(ReferenceVersion.version_number.desc()).first()
+    if source.ref_type in PARTNER_SCOPED_OPTIONAL_LISTS:
+        latest = db.query(ReferenceVersion).filter_by(ref_type=source.ref_type, partner_id=payload.partner_id, dataset_name=dataset_name).order_by(ReferenceVersion.version_number.desc()).first()
     version_number = latest.version_number + 1 if latest else 1
     item = ReferenceVersion(
         ref_type=source.ref_type,
+        partner_id=payload.partner_id if source.ref_type in PARTNER_SCOPED_OPTIONAL_LISTS else None,
         product_code=product_code,
         dataset_name=dataset_name,
         version_number=version_number,
@@ -409,7 +548,7 @@ def create_suppression_list_from_database(
     request = ApprovalRequest(
         entity_type="SUPPRESSION_LIST",
         entity_id=str(item.id),
-        payload_json={"reference_version_id": item.id, "source_reference_version_id": source.id, "ref_type": item.ref_type, "product_code": product_code, "dataset_name": dataset_name, "version": version_number, "maker_role": current_user.role},
+        payload_json={"reference_version_id": item.id, "source_reference_version_id": source.id, "ref_type": item.ref_type, "partner_id": item.partner_id, "product_code": product_code, "dataset_name": dataset_name, "version": version_number, "maker_role": current_user.role},
         status="PENDING",
         maker_id=current_user.id,
     )
@@ -431,6 +570,10 @@ def _publish_reference_version(db: Session, item: ReferenceVersion, publisher: U
     previous_query = db.query(ReferenceVersion).filter(ReferenceVersion.ref_type == item.ref_type, ReferenceVersion.status == "PUBLISHED")
     if item.ref_type not in GLOBAL_SAFEGUARD_TYPES:
         previous_query = previous_query.filter(ReferenceVersion.product_code == item.product_code, ReferenceVersion.dataset_name == item.dataset_name)
+    if item.ref_type in {"CLIENT_SUPPRESSION", "CASS", "NCOA"} | PARTNER_SCOPED_OPTIONAL_LISTS:
+        previous_query = previous_query.filter(ReferenceVersion.partner_id == item.partner_id)
+    if item.ref_type in PARTNER_SCOPED_OPTIONAL_LISTS:
+        previous_query = previous_query.filter(ReferenceVersion.dataset_name == item.dataset_name)
     previous = previous_query.all()
     for version in previous:
         version.status = "RETIRED"
@@ -447,12 +590,16 @@ def _publish_reference_version(db: Session, item: ReferenceVersion, publisher: U
 @router.post("/reference-data/{reference_id}/publish")
 def publish_reference_data(
     reference_id: int,
-    admin: User = Depends(require_roles("ADMIN")),
+    admin: User = Depends(require_roles("ADMIN", "DATA_OPS")),
     db: Session = Depends(get_db),
 ) -> dict:
     item = db.query(ReferenceVersion).filter(ReferenceVersion.id == reference_id).first()
     if not item:
         raise HTTPException(status_code=404, detail="Reference version not found")
+    if admin.role == "DATA_OPS":
+        enforce_partner_scope(admin, item.partner_id)
+        if item.ref_type not in {"CASS", "NCOA"} or item.partner_id is None:
+            raise HTTPException(status_code=403, detail="Data Operations can publish only partner-scoped postal reference data")
     if item.ref_type in GLOBAL_SAFEGUARD_TYPES:
         raise HTTPException(status_code=409, detail="Global deceased and do-not-mail updates require maker-checker approval")
     if item.ref_type in EXCLUSION_TYPES and item.uploaded_by is not None:
@@ -500,7 +647,10 @@ def _ops_can_review_suppression(db: Session, user: User, request: ApprovalReques
     allowed_partners = get_accessible_partner_ids(user)
     if allowed_partners is None:
         return True
-    product_code = (request.payload_json or {}).get("product_code")
+    payload = request.payload_json or {}
+    if payload.get("ref_type") in PARTNER_SCOPED_OPTIONAL_LISTS | {"CLIENT_SUPPRESSION"}:
+        return payload.get("partner_id") in allowed_partners
+    product_code = payload.get("product_code")
     if not product_code:
         return False
     partner_ids = {partner_id for (partner_id,) in db.query(Campaign.partner_id).filter(func.upper(func.trim(Campaign.product_code)) == product_code).distinct().all()}
@@ -546,142 +696,33 @@ def decide_suppression_request(
     return {"id": request.id, "status": request.status, "checker_id": request.checker_id, "comment": request.comment}
 
 
-def _active_ruleset(db: Session) -> RulesetVersion | None:
-    return published_ruleset_for(db)
-
-
-def _clone_ruleset(
-    db: Session,
-    source: RulesetVersion,
-    admin: User,
-    *,
-    replace_product_code: str | None = None,
-    replacement: SuppressionRulePayload | None = None,
-) -> RulesetVersion:
-    latest = db.query(RulesetVersion).order_by(RulesetVersion.version_number.desc()).first()
-    ruleset = RulesetVersion(
-        version_number=(latest.version_number + 1) if latest else 1,
-        effective_from=datetime.now(timezone.utc),
-        validation_rules_json=dict(source.validation_rules_json or {}),
-        hygiene_rules_json=dict(source.hygiene_rules_json or {}),
-        match_key_config_json=dict(source.match_key_config_json or {}),
-        scoring_config_json=dict(source.scoring_config_json or {}),
-        status="PUBLISHED",
-        is_active=True,
-        created_by=admin.id,
-        approved_by=admin.id,
-        published_at=datetime.now(timezone.utc),
-    )
-    db.add(ruleset)
-    db.flush()
-    for old_rule in db.query(SuppressionRule).filter(SuppressionRule.ruleset_version_id == source.id).all():
-        if replace_product_code == old_rule.product_code and replacement is not None:
-            continue
-        db.add(SuppressionRule(
-            ruleset_version_id=ruleset.id,
-            product_code=old_rule.product_code,
-            excluded_states_json=list(old_rule.excluded_states_json or []),
-            contact_frequency_days=old_rule.contact_frequency_days,
-        ))
-    if replacement is not None:
-        _add_suppression_rule(db, ruleset, replacement)
-    elif replace_product_code is None:
-        pass
-    for tolerance in db.query(ToleranceRule).filter(ToleranceRule.ruleset_version_id == source.id).all():
-        db.add(ToleranceRule(
-            ruleset_version_id=ruleset.id,
-            partner_id=tolerance.partner_id,
-            step_name=tolerance.step_name,
-            metric_name=tolerance.metric_name,
-            warn_threshold_pct=tolerance.warn_threshold_pct,
-            stop_threshold_pct=tolerance.stop_threshold_pct,
-        ))
-    db.flush()
-    return ruleset
-
-
-def _add_suppression_rule(db: Session, ruleset: RulesetVersion, payload: SuppressionRulePayload) -> SuppressionRule:
-    rule = SuppressionRule(
-        ruleset_version_id=ruleset.id,
-        product_code=payload.product_code,
-        excluded_states_json=payload.excluded_states,
-        contact_frequency_days=payload.contact_frequency_days,
-    )
-    db.add(rule)
-    return rule
-
-
-@router.get("/suppression-rules")
-def list_suppression_rules(
-    _: User = Depends(require_roles("ADMIN", "DATA_OPS", "ANALYST", "READ_ONLY")),
-    db: Session = Depends(get_db),
-) -> list[dict]:
-    rules = db.query(SuppressionRule).order_by(SuppressionRule.product_code, SuppressionRule.id).all()
-    return [
-        {
-            "id": rule.id,
-            "ruleset_version_id": rule.ruleset_version_id,
-            "product_code": rule.product_code,
-            "excluded_states": rule.excluded_states_json or [],
-            "contact_frequency_days": rule.contact_frequency_days,
-        }
-        for rule in rules
-    ]
-
-
-@router.post("/suppression-rules", status_code=status.HTTP_201_CREATED)
-def create_suppression_rule(
-    payload: SuppressionRulePayload,
-    admin: User = Depends(require_roles("ADMIN")),
-    db: Session = Depends(get_db),
-) -> dict:
-    source = _active_ruleset(db)
-    if not source:
-        raise HTTPException(status_code=409, detail="No published ruleset is available")
-    if db.query(SuppressionRule).filter(SuppressionRule.ruleset_version_id == source.id, SuppressionRule.product_code == payload.product_code).first():
-        raise HTTPException(status_code=409, detail="A suppression rule already exists for this product and ruleset")
-    ruleset = _clone_ruleset(db, source, admin)
-    rule = _add_suppression_rule(db, ruleset, payload)
-    db.flush()
-    log_audit(db, user_id=admin.id, action="SUPPRESSION_RULE_CREATED", entity_type="SUPPRESSION_RULE", entity_id=rule.id, new_value={"ruleset_version_id": ruleset.id, "product_code": rule.product_code, "excluded_states": rule.excluded_states_json, "contact_frequency_days": rule.contact_frequency_days})
-    db.commit()
-    return {"id": rule.id, "ruleset_version_id": rule.ruleset_version_id, "product_code": rule.product_code, "excluded_states": rule.excluded_states_json, "contact_frequency_days": rule.contact_frequency_days}
-
-
-@router.put("/suppression-rules/{rule_id}")
-def update_suppression_rule(
-    rule_id: int,
-    payload: SuppressionRulePayload,
-    admin: User = Depends(require_roles("ADMIN")),
-    db: Session = Depends(get_db),
-) -> dict:
-    requested_rule = db.query(SuppressionRule).filter(SuppressionRule.id == rule_id).first()
-    if not requested_rule:
-        raise HTTPException(status_code=404, detail="Suppression rule not found")
-    source = _active_ruleset(db)
-    if not source:
-        raise HTTPException(status_code=409, detail="No published ruleset is available")
-    current_rule = db.query(SuppressionRule).filter(SuppressionRule.ruleset_version_id == source.id, SuppressionRule.product_code == requested_rule.product_code).first()
-    if not current_rule:
-        raise HTTPException(status_code=404, detail="Active suppression rule not found")
-    old_value = {"ruleset_version_id": source.id, "product_code": current_rule.product_code, "excluded_states": current_rule.excluded_states_json or [], "contact_frequency_days": current_rule.contact_frequency_days}
-    duplicate = db.query(SuppressionRule).filter(SuppressionRule.ruleset_version_id == source.id, SuppressionRule.product_code == payload.product_code, SuppressionRule.id != current_rule.id).first()
-    if duplicate:
-        raise HTTPException(status_code=409, detail="A suppression rule already exists for this product and ruleset")
-    ruleset = _clone_ruleset(db, source, admin, replace_product_code=current_rule.product_code, replacement=payload)
-    rule = db.query(SuppressionRule).filter(SuppressionRule.ruleset_version_id == ruleset.id, SuppressionRule.product_code == payload.product_code).first()
-    db.flush()
-    log_audit(db, user_id=admin.id, action="SUPPRESSION_RULE_UPDATED", entity_type="SUPPRESSION_RULE", entity_id=rule.id, old_value=old_value, new_value={"ruleset_version_id": ruleset.id, "product_code": rule.product_code, "excluded_states": rule.excluded_states_json, "contact_frequency_days": rule.contact_frequency_days})
-    db.commit()
-    return {"id": rule.id, "ruleset_version_id": rule.ruleset_version_id, "product_code": rule.product_code, "excluded_states": rule.excluded_states_json, "contact_frequency_days": rule.contact_frequency_days}
+def _scoped_product_partner(db: Session, user: User, product_code: str) -> int | None:
+    if user.role != "DATA_OPS":
+        return None
+    allowed = get_accessible_partner_ids(user) or []
+    partner_ids = [row[0] for row in db.query(Campaign.partner_id).filter(func.upper(func.trim(Campaign.product_code)) == product_code.upper()).distinct().all()]
+    partner_id = next((value for value in partner_ids if value in allowed), None)
+    if partner_id is None:
+        raise HTTPException(status_code=403, detail="This product is outside your assigned partner scope")
+    return partner_id
 
 
 @router.get("/rulesets")
 def list_rulesets(
-    _: User = Depends(require_roles("ADMIN", "DATA_OPS")),
+    user: User = Depends(require_roles("ADMIN", "DATA_OPS")),
     db: Session = Depends(get_db),
+    section_key: str | None = None,
 ) -> list[dict]:
-    return [_serialize_ruleset(item) for item in db.query(RulesetVersion).order_by(RulesetVersion.version_number.desc()).all()]
+    query = db.query(RulesetVersion)
+    allowed = get_accessible_partner_ids(user)
+    if allowed is not None:
+        query = query.filter((RulesetVersion.partner_id.is_(None)) | (RulesetVersion.partner_id.in_(allowed)))
+    if section_key:
+        normalized = section_key.strip().upper()
+        if normalized not in RULESET_SECTIONS - {"ALL"}:
+            raise HTTPException(status_code=400, detail="Unknown ruleset section")
+        query = query.filter(RulesetVersion.section_key.in_((normalized, "ALL")))
+    return [_serialize_ruleset(item, db) for item in query.order_by(RulesetVersion.version_number.desc()).all()]
 
 
 @router.post("/rulesets", status_code=status.HTTP_201_CREATED)
@@ -690,11 +731,22 @@ def create_ruleset(
     maker: User = Depends(require_roles("ADMIN", "DATA_OPS")),
     db: Session = Depends(get_db),
 ) -> dict:
+    if maker.role == "DATA_OPS" and payload.partner_id is None:
+        raise HTTPException(status_code=400, detail="Choose one of your assigned partners for this ruleset")
     latest = db.query(RulesetVersion).order_by(RulesetVersion.version_number.desc()).first()
+    if payload.partner_id is not None:
+        partner = db.query(Partner).filter(Partner.id == payload.partner_id).first()
+        if not partner:
+            raise HTTPException(status_code=404, detail="Partner not found")
+        allowed = get_accessible_partner_ids(maker)
+        if allowed is not None and payload.partner_id not in allowed:
+            raise HTTPException(status_code=403, detail="Access denied for this partner's rulesets")
     item = RulesetVersion(
         version_number=(latest.version_number + 1) if latest else 1,
-        effective_from=payload.effective_from or datetime.now(timezone.utc),
-        effective_to=payload.effective_to,
+        partner_id=payload.partner_id,
+        section_key=payload.section_key,
+        effective_from=datetime.now(timezone.utc),
+        effective_to=None,
         validation_rules_json=payload.validation_rules,
         hygiene_rules_json=payload.hygiene_rules,
         match_key_config_json=payload.match_key_config,
@@ -705,36 +757,46 @@ def create_ruleset(
     )
     db.add(item)
     db.flush()
-    # Carry forward the last configured threshold for each partner/station.
-    # Older published versions may lack rows, so recover the most recent
-    # configured value without modifying any historical ruleset.
-    prior_rules = (
-        db.query(ToleranceRule)
-        .join(RulesetVersion, ToleranceRule.ruleset_version_id == RulesetVersion.id)
-        .filter(
-            RulesetVersion.version_number < item.version_number,
-            RulesetVersion.status.in_(("PUBLISHED", "RETIRED")),
+    if payload.section_key == "TOLERANCE":
+        for threshold in payload.tolerance_rules:
+            db.add(ToleranceRule(
+                ruleset_version_id=item.id, partner_id=payload.partner_id,
+                step_name=threshold.step_name, metric_name=threshold.metric_name,
+                warn_threshold_pct=threshold.warn_threshold_pct, stop_threshold_pct=threshold.stop_threshold_pct,
+            ))
+    elif payload.section_key == "ALL":
+        # Carry legacy thresholds forward on combined rulesets for compatibility.
+        # Older published versions may lack rows, so recover the most recent
+        # configured value without modifying any historical ruleset.
+        prior_rules = (
+            db.query(ToleranceRule)
+            .join(RulesetVersion, ToleranceRule.ruleset_version_id == RulesetVersion.id)
+            .filter(
+                RulesetVersion.version_number < item.version_number,
+                RulesetVersion.status.in_(("PUBLISHED", "RETIRED")),
+                RulesetVersion.section_key == "ALL",
+                or_(RulesetVersion.partner_id == payload.partner_id, RulesetVersion.partner_id.is_(None)),
+            )
+            .order_by(RulesetVersion.version_number.desc(), ToleranceRule.id.desc())
+            .all()
         )
-        .order_by(RulesetVersion.version_number.desc(), ToleranceRule.id.desc())
-        .all()
-    )
-    copied: set[tuple[int | None, str, str]] = set()
-    for rule in prior_rules:
-        key = (rule.partner_id, rule.step_name, rule.metric_name)
-        if key in copied:
-            continue
-        copied.add(key)
-        db.add(ToleranceRule(
-            ruleset_version_id=item.id,
-            partner_id=rule.partner_id,
-            step_name=rule.step_name,
-            metric_name=rule.metric_name,
-            warn_threshold_pct=rule.warn_threshold_pct,
-            stop_threshold_pct=rule.stop_threshold_pct,
-        ))
+        copied: set[tuple[int | None, str, str]] = set()
+        for rule in prior_rules:
+            key = (rule.partner_id, rule.step_name, rule.metric_name)
+            if key in copied:
+                continue
+            copied.add(key)
+            db.add(ToleranceRule(
+                ruleset_version_id=item.id,
+                partner_id=rule.partner_id,
+                step_name=rule.step_name,
+                metric_name=rule.metric_name,
+                warn_threshold_pct=rule.warn_threshold_pct,
+                stop_threshold_pct=rule.stop_threshold_pct,
+            ))
     log_audit(db, user_id=maker.id, action="RULESET_CREATED", entity_type="RULESET_VERSION", entity_id=item.id, new_value={"version": item.version_number, "status": item.status})
     db.commit()
-    return _serialize_ruleset(item)
+    return _serialize_ruleset(item, db)
 
 
 @router.put("/rulesets/{ruleset_id}")
@@ -747,8 +809,15 @@ def update_ruleset(
     item = db.query(RulesetVersion).filter(RulesetVersion.id == ruleset_id).first()
     if not item:
         raise HTTPException(status_code=404, detail="Ruleset not found")
+    allowed = get_accessible_partner_ids(maker)
+    if maker.role == "DATA_OPS" and item.partner_id is None:
+        raise HTTPException(status_code=403, detail="Data Operations cannot edit global rulesets")
+    if allowed is not None and item.partner_id is not None and item.partner_id not in allowed:
+        raise HTTPException(status_code=403, detail="Access denied for this partner's rulesets")
     if item.status != "DRAFT":
         raise HTTPException(status_code=400, detail="Published or retired rulesets cannot be edited")
+    if payload.section_key != (item.section_key or "ALL"):
+        raise HTTPException(status_code=400, detail="A draft's rule section cannot be changed")
     if item.created_by != maker.id:
         raise HTTPException(status_code=403, detail="Only the draft creator can edit this ruleset")
     if db.query(ApprovalRequest).filter(
@@ -761,12 +830,21 @@ def update_ruleset(
     item.hygiene_rules_json = payload.hygiene_rules
     item.match_key_config_json = payload.match_key_config
     item.scoring_config_json = payload.scoring_config
-    if payload.effective_from is not None:
-        item.effective_from = payload.effective_from
-    item.effective_to = payload.effective_to
+    if payload.partner_id != item.partner_id:
+        raise HTTPException(status_code=400, detail="A draft's partner cannot be changed")
+    if item.section_key == "TOLERANCE":
+        db.query(ToleranceRule).filter_by(ruleset_version_id=item.id).delete(synchronize_session=False)
+        for threshold in payload.tolerance_rules:
+            db.add(ToleranceRule(
+                ruleset_version_id=item.id, partner_id=item.partner_id,
+                step_name=threshold.step_name, metric_name=threshold.metric_name,
+                warn_threshold_pct=threshold.warn_threshold_pct, stop_threshold_pct=threshold.stop_threshold_pct,
+            ))
+    item.effective_from = datetime.now(timezone.utc)
+    item.effective_to = None
     log_audit(db, user_id=maker.id, action="RULESET_UPDATED", entity_type="RULESET_VERSION", entity_id=item.id, new_value={"version": item.version_number, "status": item.status})
     db.commit()
-    return _serialize_ruleset(item)
+    return _serialize_ruleset(item, db)
 
 
 @router.post("/rulesets/{ruleset_id}/publish")
@@ -779,6 +857,11 @@ def publish_ruleset(
     item = db.query(RulesetVersion).filter(RulesetVersion.id == ruleset_id).first()
     if not item:
         raise HTTPException(status_code=404, detail="Ruleset not found")
+    allowed = get_accessible_partner_ids(maker)
+    if maker.role == "DATA_OPS" and item.partner_id is None:
+        raise HTTPException(status_code=403, detail="Data Operations cannot publish global rulesets")
+    if allowed is not None and item.partner_id is not None and item.partner_id not in allowed:
+        raise HTTPException(status_code=403, detail="Access denied for this partner's rulesets")
     if item.status != "DRAFT":
         raise HTTPException(status_code=400, detail="Only draft rulesets can be published")
     if item.created_by != maker.id:
@@ -804,14 +887,16 @@ def publish_ruleset(
         db.commit()
         if response is not None:
             response.status_code = status.HTTP_202_ACCEPTED
-        return {"approval_status": "PENDING", "approval_request_id": request.id, **_serialize_ruleset(item)}
+        return {"approval_status": "PENDING", "approval_request_id": request.id, **_serialize_ruleset(item, db)}
     item.status = "PUBLISHED"
     item.is_active = True
     item.approved_by = maker.id
     item.published_at = datetime.now(timezone.utc)
+    item.effective_from = item.published_at
+    item.effective_to = None
     log_audit(db, user_id=maker.id, action="RULESET_PUBLISHED", entity_type="RULESET_VERSION", entity_id=item.id, new_value={"version": item.version_number, "status": item.status})
     db.commit()
-    return _serialize_ruleset(item)
+    return _serialize_ruleset(item, db)
 
 
 @router.get("/ruleset-requests")
@@ -870,8 +955,10 @@ def decide_ruleset_request(
         item.is_active = True
         item.approved_by = admin.id
         item.published_at = datetime.now(timezone.utc)
+        item.effective_from = item.published_at
+        item.effective_to = None
     log_audit(db, user_id=admin.id, action="RULESET_REQUEST_DECIDED", entity_type="APPROVAL_REQUEST", entity_id=request.id, new_value={"decision": request.status, "ruleset_version_id": item.id, "comment": payload.comment}, checker_id=admin.id)
     if payload.decision == "APPROVE":
         log_audit(db, user_id=admin.id, action="RULESET_PUBLISHED", entity_type="RULESET_VERSION", entity_id=item.id, new_value={"version": item.version_number, "status": item.status}, checker_id=admin.id)
     db.commit()
-    return {"id": request.id, "status": request.status, "checker_id": request.checker_id, "ruleset": _serialize_ruleset(item), "comment": request.comment}
+    return {"id": request.id, "status": request.status, "checker_id": request.checker_id, "ruleset": _serialize_ruleset(item, db), "comment": request.comment}

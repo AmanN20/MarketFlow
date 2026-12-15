@@ -1,11 +1,15 @@
-import { useState } from "react";
-import { Bell, GitBranch } from "lucide-react";
+import { useSearchParams } from "react-router-dom";
 import RoleLayout from "../components/RoleLayout";
 import NotificationHistoryPanel from "../components/NotificationHistoryPanel";
 import LineageInspectorPanel from "../components/LineageInspectorPanel";
+import "./AdminWorkspace.css";
+
+const sections = { Monitoring: [["notifications", "Run Notifications"], ["lineage", "Lineage Inspector"]] } as const;
 
 export default function ReadOnlyPage() {
-  const [tab, setTab] = useState<"notifications" | "lineage">("notifications");
+  const [params, setParams] = useSearchParams();
+  const tab = params.get("section") === "lineage" ? "lineage" : "notifications";
+  function setTab(section: "notifications" | "lineage") { setParams(previous => { const next = new URLSearchParams(previous); next.set("section", section); return next; }); }
 
   return (
     <RoleLayout
@@ -15,12 +19,12 @@ export default function ReadOnlyPage() {
       accentColor="#E5EEE4"
     >
       {(user) => (
-        <div style={{ display: "grid", gap: 20 }}>
-          <div style={tabsStyle} role="tablist" aria-label="Read-only dashboard sections">
-            <TabButton active={tab === "notifications"} onClick={() => setTab("notifications")}><Bell size={15} /> Run Notifications</TabButton>
-            <TabButton active={tab === "lineage"} onClick={() => setTab("lineage")}><GitBranch size={15} /> Lineage Inspector</TabButton>
-          </div>
+        <div className="admin-workspace readonly-workspace">
+          <nav aria-label="Read-only workspace" className="admin-groups"><button aria-current="page">Monitoring</button></nav>
+          <nav aria-label="Monitoring sections" className="admin-sections">{sections.Monitoring.map(([id, label]) =>
+            <button key={id} aria-current={id === tab ? "page" : undefined} onClick={() => setTab(id)}>{label}</button>)}</nav>
 
+          <div className="admin-panel">
           {tab === "notifications" && <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 14 }}>
             <div style={panelStyle}>
               <div style={labelStyle}>Access Mode</div>
@@ -51,14 +55,11 @@ export default function ReadOnlyPage() {
 
           {tab === "notifications" && <NotificationHistoryPanel />}
           {tab === "lineage" && <LineageInspectorPanel />}
+          </div>
         </div>
       )}
     </RoleLayout>
   );
-}
-
-function TabButton({ active, onClick, children }: { active: boolean; onClick: () => void; children: React.ReactNode }) {
-  return <button type="button" role="tab" aria-selected={active} onClick={onClick} style={tabStyle(active)}>{children}</button>;
 }
 
 const panelStyle: React.CSSProperties = {
@@ -71,12 +72,3 @@ const panelStyle: React.CSSProperties = {
 const labelStyle: React.CSSProperties = { fontSize: 12, color: "#64748B", fontWeight: 600 };
 const valStyle: React.CSSProperties = { fontSize: 22, fontWeight: 700, color: "#0F172A", margin: "6px 0 4px" };
 const subStyle: React.CSSProperties = { fontSize: 12, color: "#475569" };
-const tabsStyle: React.CSSProperties = { display: "flex", gap: 8, flexWrap: "wrap", borderBottom: "1px solid #D5DDD6", paddingBottom: 10 };
-function tabStyle(active: boolean): React.CSSProperties {
-  return {
-    display: "inline-flex", alignItems: "center", gap: 6, padding: "8px 13px", borderRadius: 6,
-    border: active ? "1px solid #162623" : "1px solid #D5DDD6",
-    background: active ? "#C0E1D2" : "#FFFFFF", color: "#0F172A",
-    fontSize: 12.5, fontWeight: 600, cursor: "pointer",
-  };
-}

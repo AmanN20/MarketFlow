@@ -4,7 +4,6 @@ This file records the implementation guidance and architectural decisions used w
 
 ## Authoritative specification
 
-- `docs/build design.txt` is the product and architecture source of truth.
 - Jira tickets are implementation slices. A ticket cannot be considered complete if its functionality is not connected to the actual API, database, pipeline, UI, permissions, and tests required by the design.
 - Historical rules, layouts, tolerances, reference-data versions, audit records, and pipeline lineage are immutable or append-only where required by the design.
 

@@ -18,8 +18,10 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.core.security import enforce_partner_scope, get_accessible_partner_ids, mask_pii_record, require_roles
-from app.db.models import ApprovalRequest, Campaign, Partner, PartnerLayout, ProspectRecord, RecordLineage, ReferenceVersion, RulesetVersion, Run, RunStepMetric, User
+from app.db.models import ApprovalRequest, Campaign, Partner, PartnerLayout, PipelineVersion, ProspectRecord, RecordLineage, ReferenceVersion, RulesetVersion, Run, RunStepMetric, User
 from app.db.session import get_db
+from app.services.pipeline_stages import DEFAULT_STEPS, PIPELINE_STAGES
+from app.services.pipelines import latest, pin_pipeline, skipped_steps, stage_settings
 from app.services.audit import log_audit
 from app.services.deduplication import deduplicate_run
 from app.services.suppression import suppress_run
@@ -44,6 +46,8 @@ REASON_MESSAGES = {
     "VAL_INVALID_DOB": "The date of birth could not be parsed.",
     "VAL_FUTURE_DOB": "The date of birth is in the future.",
     "VAL_AGE_OUT_OF_RANGE": "The calculated age is outside the configured campaign range.",
+    "CASS_UNVERIFIED": "Postal reference data could not confirm this address. Review it before mailing.",
+    "CASS_CONFIRMED_UNDELIVERABLE": "The postal reference marks this address as undeliverable.",
     "CASS_UNDELIVERABLE": "The standardized address was not found in the simulated CASS/DPV reference data.",
     "CASS_MISSING_UNIT": "The address matched CASS, but the simulated DPV data indicates a missing unit.",
 }
@@ -89,9 +93,15 @@ class ApprovalDecision(BaseModel):
         return value
 
 
-def _inspect_file(data: bytes, extension: str) -> tuple[list[str], int]:
+from app.services.file_intake import check_file, check_width, policy_for, prospect_filename_error, read_csv, resolve_layout
+
+
+def _inspect_file(data: bytes, extension: str, policy=None) -> tuple[list[str], int]:
     """Read only intake structure; detailed record validation belongs to MKT-6."""
     if extension == ".csv":
+        if policy:
+            columns, rows = read_csv(data, policy)
+            return columns, len(rows)
         frame = pl.read_csv(io.BytesIO(data), infer_schema_length=0)
         return frame.columns, frame.height
     workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
@@ -99,14 +109,17 @@ def _inspect_file(data: bytes, extension: str) -> tuple[list[str], int]:
     if not rows:
         return [], 0
     headers = [str(value).strip() for value in rows[0] if value is not None and str(value).strip()]
+    if policy:
+        for index, row in enumerate(rows[1:], 2):
+            check_width(len(row), len(rows[0]), index)
     return headers, max(len(rows) - 1, 0)
 
 
-def _intake_reason(data: bytes, extension: str, layout: PartnerLayout | None, ruleset: RulesetVersion) -> str | None:
+def _intake_reason(data: bytes, extension: str, layout: PartnerLayout | None, ruleset: RulesetVersion, structure=None) -> str | None:
     if not data:
         return "Uploaded file is empty"
     try:
-        columns, row_count = _inspect_file(data, extension)
+        columns, row_count = structure if structure is not None else _inspect_file(data, extension)
     except Exception:
         return "File is corrupt or unreadable"
     if not columns or row_count == 0:
@@ -180,11 +193,16 @@ def _suggest_layout(columns: list[str]) -> tuple[dict[str, str], list[str]]:
     return mapping, unmapped
 
 
-def _matching_layouts(db: Session, partner_id: int, extension: str, columns: list[str], ruleset: RulesetVersion | None, user: User | None = None) -> list[PartnerLayout]:
+def _matching_layouts(db: Session, partner_id: int, extension: str, columns: list[str], ruleset: RulesetVersion | None, user: User | None = None, fixed_layout=None) -> list[PartnerLayout]:
     """Only approved layouts whose source columns cover the configured required fields."""
     required = set((ruleset.validation_rules_json or {}).get("required_fields") or INTAKE_REQUIRED_STANDARD_FIELDS) if ruleset else set(INTAKE_REQUIRED_STANDARD_FIELDS)
     incoming = {column.casefold() for column in columns}
-    query = db.query(PartnerLayout).filter(PartnerLayout.is_active.is_(True), PartnerLayout.file_format == extension[1:].upper())
+    query = db.query(PartnerLayout).filter(PartnerLayout.file_format == extension[1:].upper())
+    if fixed_layout:
+        query = query.filter(PartnerLayout.id == fixed_layout.id)
+    else:
+        from app.db.models import LayoutIntakePolicy
+        query = query.filter(PartnerLayout.is_active.is_(True), ~PartnerLayout.id.in_(db.query(LayoutIntakePolicy.layout_id)))
     if user is not None and user.role != "ADMIN":
         query = query.filter(PartnerLayout.partner_id == partner_id)
         allowed = get_accessible_partner_ids(user)
@@ -195,10 +213,40 @@ def _matching_layouts(db: Session, partner_id: int, extension: str, columns: lis
     return sorted(matches, key=lambda layout: (layout.partner_id != partner_id, -layout.version, layout.id))
 
 
+def intake_context(db, partner_id, pipeline_version_id=None):
+    pipeline = latest(db, partner_id, "PUBLISHED") if partner_id and pipeline_version_id is None else None
+    if pipeline_version_id is not None:
+        pipeline = db.query(PipelineVersion).filter_by(id=pipeline_version_id, partner_id=partner_id, status="PUBLISHED").first()
+        if not pipeline:
+            raise HTTPException(status_code=400, detail="Select a published pipeline version for this partner.")
+    pinned = stage_settings(db, pipeline).get("INTAKE", {}).get("layout_id")
+    layout = resolve_layout(db, partner_id, pinned) if partner_id else None
+    policy = policy_for(db, layout)
+    return pipeline, layout, policy, layout if pinned or policy else None
+
+
+async def inspect_upload(file, name, extension, layout, policy):
+    data = await file.read(policy["max_size_mb"] * 1024 * 1024 + 1) if policy else await file.read()
+    try:
+        if policy:
+            check_file(name, len(data), layout, policy, validate_filename=False)
+        structure = _inspect_file(data, extension, policy)
+        if policy and not structure[1]:
+            raise ValueError("The file has no data rows.")
+        return data, structure
+    except Exception as exc:
+        if policy:
+            raise HTTPException(400, str(exc) if isinstance(exc, ValueError) else "File is corrupt or unreadable.") from exc
+        return data, ([], 0)
+
+
 @router.post("/inspect-layout")
 async def inspect_partner_file_layout(
     file: UploadFile = File(...),
     partner_id: int | None = Form(default=None),
+    layout_id: int | None = Form(default=None),
+    pipeline_version_id: int | None = Form(default=None),
+    received_date: str | None = Form(default=None),
     user: User = Depends(require_roles("ADMIN", "DATA_OPS")),
     db: Session = Depends(get_db),
 ) -> dict:
@@ -206,23 +254,36 @@ async def inspect_partner_file_layout(
     if partner_id is not None:
         enforce_partner_scope(user, partner_id)
     original_name = file.filename or ""
+    if partner_id is not None:
+        if not received_date:
+            raise HTTPException(status_code=400, detail="received_date is required to validate the filename")
+        partner = db.query(Partner).filter(Partner.id == partner_id, Partner.is_active.is_(True)).first()
+        if not partner:
+            raise HTTPException(status_code=404, detail="Active partner not found")
+        try:
+            parsed_received_date = date.fromisoformat(received_date)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="received_date must use YYYY-MM-DD format") from exc
+        filename_error = prospect_filename_error(original_name, partner, parsed_received_date)
+        if filename_error:
+            raise HTTPException(status_code=400, detail=filename_error)
     extension = "." + original_name.rsplit(".", 1)[-1].lower() if "." in original_name else ""
     if extension not in SUPPORTED_EXTENSIONS:
         raise HTTPException(status_code=400, detail="Only CSV and XLSX files are supported")
-    data = await file.read()
-    try:
-        columns, row_count = _inspect_file(data, extension)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail="Unable to read the file headers") from exc
+    pipeline, active_layout, policy, fixed = intake_context(db, partner_id, pipeline_version_id)
+    if layout_id is not None and (not active_layout or layout_id != active_layout.id):
+        raise HTTPException(409, "Select the current published pipeline layout for this partner.")
+    _, (columns, row_count) = await inspect_upload(file, original_name, extension, active_layout, policy)
+    if not columns:
+        raise HTTPException(400, "Unable to read the file headers")
     mapping, unmapped = _suggest_layout(columns)
-    active_layout = None
-    active_matches = False
-    matches: list[PartnerLayout] = []
+    matches = []
     if partner_id is not None:
-        active_layout = db.query(PartnerLayout).filter(PartnerLayout.partner_id == partner_id, PartnerLayout.is_active.is_(True)).order_by(PartnerLayout.version.desc()).first()
-        matches = _matching_layouts(db, partner_id, extension, columns, published_ruleset_for(db), user)
-        active_matches = bool(active_layout and active_layout.id in {layout.id for layout in matches})
-    return {"partner_id": partner_id, "file_name": original_name, "file_format": extension[1:].upper(), "columns": columns, "row_count": row_count, "suggested_mapping": mapping, "unmapped_columns": unmapped, "active_layout_matches": active_matches, "active_layout_version": active_layout.version if active_layout else None, "selected_layout_id": matches[0].id if matches else None, "matching_layouts": [{"id": layout.id, "partner_id": layout.partner_id, "version": layout.version, "file_format": layout.file_format, "column_map": layout.column_map_json} for layout in matches]}
+        matches = _matching_layouts(db, partner_id, extension, columns, published_ruleset_for(db, partner_id=partner_id), user, fixed)
+        if policy and not matches:
+            raise HTTPException(400, "File headers do not contain the mapped columns in the published layout.")
+    active_matches = bool(active_layout and any(row.id == active_layout.id for row in matches))
+    return {"partner_id": partner_id, "file_name": original_name, "file_format": extension[1:].upper(), "columns": columns, "row_count": row_count, "suggested_mapping": mapping, "unmapped_columns": unmapped, "active_layout_matches": active_matches, "active_layout_version": active_layout.version if active_layout else None, "selected_layout_id": matches[0].id if matches else None, "matching_layouts": [{"id": layout.id, "partner_id": layout.partner_id, "display_name": layout.display_name, "version": layout.version, "file_format": layout.file_format, "column_map": layout.column_map_json} for layout in matches]}
 
 
 def _serialize_run(run: Run) -> dict:
@@ -237,6 +298,7 @@ def _serialize_run(run: Run) -> dict:
         "raw_checksum_sha256": run.raw_checksum_sha256,
         "received_date": run.received_date,
         "ruleset_version_id": run.ruleset_version_id,
+        "pipeline_version_id": run.pipeline_binding.version_id if run.pipeline_binding else None,
         "layout_version_id": run.layout_version_id,
         "reference_version_ids": run.reference_version_ids or {},
         "intake_rejection_reason": run.intake_rejection_reason,
@@ -282,9 +344,11 @@ async def upload_partner_file(
     file: UploadFile = File(...),
     partner_id: int = Form(...),
     campaign_id: int = Form(...),
+    product_code: str | None = Form(default=None),
     received_date: str = Form(...),
     layout_id: int | None = Form(default=None),
     suppression_list_ids: str | None = Form(default=None),
+    pipeline_version_id: int | None = Form(default=None),
     user: User = Depends(require_roles("ADMIN", "DATA_OPS")),
     db: Session = Depends(get_db),
 ) -> dict:
@@ -293,30 +357,51 @@ async def upload_partner_file(
     partner = db.query(Partner).filter(Partner.id == partner_id, Partner.is_active.is_(True)).first()
     if not partner:
         raise HTTPException(status_code=404, detail="Active partner not found")
-    campaign = db.query(Campaign).filter(Campaign.id == campaign_id, Campaign.partner_id == partner_id).first()
-    if not campaign:
-        raise HTTPException(status_code=400, detail="Campaign does not belong to the selected partner")
-
     try:
         parsed_received_date = date.fromisoformat(received_date)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="received_date must use YYYY-MM-DD format") from exc
+    filename_error = prospect_filename_error(file.filename or "", partner, parsed_received_date)
+    if filename_error:
+        raise HTTPException(status_code=400, detail=filename_error)
+    campaign = db.query(Campaign).filter(Campaign.id == campaign_id, Campaign.partner_id == partner_id).first()
+    if not campaign:
+        raise HTTPException(status_code=400, detail="Campaign does not belong to the selected partner")
+    selected_product = (product_code or campaign.product_code).strip().upper()
+    partner_products = {row[0].strip().upper() for row in db.query(Campaign.product_code).filter_by(partner_id=partner_id)}
+    if selected_product not in partner_products:
+        raise HTTPException(status_code=400, detail="Product does not belong to the selected partner")
 
     original_name = file.filename or ""
     extension = "." + original_name.rsplit(".", 1)[-1].lower() if "." in original_name else ""
     if extension not in SUPPORTED_EXTENSIONS:
         raise HTTPException(status_code=400, detail="Only CSV and XLSX files are supported")
-    data = await file.read()
+    pipeline, layout, policy, fixed = intake_context(db, partner_id, pipeline_version_id)
+    media_settings = stage_settings(db, pipeline).get("MEDIA_LINK", {})
+    if pipeline and "MEDIA_LINK" in pipeline.steps:
+        selected_media_campaign_id = media_settings.get("campaign_id")
+        legacy_campaign_ids = media_settings.get("campaign_ids")
+        if selected_media_campaign_id is None and legacy_campaign_ids is not None:
+            if len(legacy_campaign_ids) != 1:
+                raise HTTPException(status_code=409, detail="Update the pipeline's Media link stage to select exactly one campaign.")
+            selected_media_campaign_id = legacy_campaign_ids[0]
+        if selected_media_campaign_id is None:
+            raise HTTPException(status_code=409, detail="Select one campaign in the pipeline's Media link stage before starting a run.")
+        if campaign.id != selected_media_campaign_id:
+            raise HTTPException(status_code=400, detail="Choose the campaign selected in this pipeline's Media link stage.")
+    data, (columns, row_count) = await inspect_upload(file, original_name, extension, layout, policy)
 
-    ruleset = published_ruleset_for(db)
+    ruleset = published_ruleset_for(db, partner_id=partner_id)
     if not ruleset:
         raise HTTPException(status_code=409, detail="No published ruleset is effective at this time")
-    layout = db.query(PartnerLayout).filter(PartnerLayout.partner_id == partner_id, PartnerLayout.is_active.is_(True)).order_by(PartnerLayout.version.desc()).first()
-    try:
-        columns, row_count = _inspect_file(data, extension)
-    except Exception:
-        columns, row_count = [], 0
-    matches = _matching_layouts(db, partner_id, extension, columns, ruleset, user) if columns and row_count else []
+    matches = _matching_layouts(db, partner_id, extension, columns, ruleset, user, fixed) if columns and row_count else []
+    if policy and not matches:
+        raise HTTPException(400, "File headers do not contain the mapped columns in the published layout.")
+    required_layout = stage_settings(db, pipeline).get("INTAKE", {}).get("layout_id")
+    if required_layout:
+        if layout_id is not None and layout_id != required_layout:
+            raise HTTPException(409, "The published pipeline requires a different layout.")
+        layout_id = required_layout
     if layout_id is not None:
         layout = next((candidate for candidate in matches if candidate.id == layout_id), None)
         if layout is None:
@@ -327,11 +412,11 @@ async def upload_partner_file(
         layout = next((candidate for candidate in matches if candidate.partner_id == partner_id), matches[0] if user.role == "ADMIN" else None)
     if layout is None and columns and row_count:
         raise HTTPException(status_code=409, detail="No approved layout matches this file. Review and activate a layout before uploading")
-    rejection_reason = _intake_reason(data, extension, layout, ruleset)
+    rejection_reason = _intake_reason(data, extension, layout, ruleset, (columns, row_count) if columns else None)
 
     safe_name = re.sub(r"[^A-Za-z0-9_.-]", "_", original_name)
     run_id = str(uuid4())
-    reference_version_ids = pinned_reference_versions(db, campaign.product_code)
+    reference_version_ids = pinned_reference_versions(db, selected_product, partner_id)
     available_global = {key.split(":", 1)[0] for key in reference_version_ids if key.split(":", 1)[0] in GLOBAL_SAFEGUARD_TYPES}
     if available_global != GLOBAL_SAFEGUARD_TYPES:
         raise HTTPException(status_code=409, detail="Approved global deceased and do-not-mail datasets are required before creating a run")
@@ -350,7 +435,7 @@ async def upload_partner_file(
         ).all()
         if not selected_ids.issubset({version.id for version in selectable}):
             raise HTTPException(status_code=400, detail="Only approved optional lists for this campaign product may be selected")
-    reference_version_ids = selected_reference_versions(db, campaign.product_code, selected_ids)
+    reference_version_ids = selected_reference_versions(db, selected_product, selected_ids, partner_id)
 
     storage_uri = storage_client.put_bytes(f"raw/{partner_id}/{campaign_id}/{run_id}_{safe_name}", data)
     checksum = storage_client.sha256_bytes(data)
@@ -359,7 +444,7 @@ async def upload_partner_file(
         id=run_id,
         partner_id=partner_id,
         campaign_id=campaign_id,
-        product_code=campaign.product_code.strip().upper(),
+        product_code=selected_product,
         campaign_target_states_json=campaign.target_states_json or [],
         ruleset_version_id=ruleset.id,
         layout_version_id=layout.id if layout else None,
@@ -375,6 +460,7 @@ async def upload_partner_file(
     )
     db.add(run)
     db.flush()
+    pin_pipeline(db, run, pipeline)
     log_audit(
         db,
         user_id=user.id,
@@ -401,6 +487,61 @@ def scan_partner_landings(
     from app.services.landing_intake import scan_landings
 
     return scan_landings(db)
+
+
+def _s3_landing_prefix(partner: Partner) -> str:
+    prefix = (partner.landing_prefix or "").strip().strip("/")
+    if prefix.startswith("s3://"):
+        _, _, rest = prefix.partition("s3://")
+        bucket, _, prefix = rest.partition("/")
+        if bucket != storage_client.bucket:
+            raise HTTPException(status_code=400, detail="Partner landing path is outside the configured S3 bucket.")
+    return prefix.strip("/")
+
+
+@router.get("/s3-sources")
+def list_s3_sources(
+    partner_id: int = Query(...),
+    user: User = Depends(require_roles("ADMIN", "DATA_OPS")),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    enforce_partner_scope(user, partner_id)
+    partner = db.query(Partner).filter_by(id=partner_id, is_active=True).first()
+    if not partner:
+        raise HTTPException(status_code=404, detail="Active partner not found")
+    if storage_client.backend != "s3":
+        return []
+    prefix = _s3_landing_prefix(partner)
+    if not prefix:
+        return []
+    keys = storage_client.list_keys(prefix)
+    return [{"key": key, "name": key.rsplit("/", 1)[-1]} for key in keys
+            if key.lower().endswith((".csv", ".xlsx"))]
+
+
+@router.get("/s3-source")
+def fetch_s3_source(
+    partner_id: int = Query(...),
+    key: str = Query(..., min_length=1),
+    user: User = Depends(require_roles("ADMIN", "DATA_OPS")),
+    db: Session = Depends(get_db),
+) -> StreamingResponse:
+    enforce_partner_scope(user, partner_id)
+    partner = db.query(Partner).filter_by(id=partner_id, is_active=True).first()
+    if not partner:
+        raise HTTPException(status_code=404, detail="Active partner not found")
+    if storage_client.backend != "s3":
+        raise HTTPException(status_code=400, detail="S3 input is not enabled for this environment.")
+    prefix = _s3_landing_prefix(partner)
+    clean_key = key.lstrip("/")
+    if not prefix or not clean_key.startswith(prefix + "/") or not clean_key.lower().endswith((".csv", ".xlsx")):
+        raise HTTPException(status_code=400, detail="Choose a CSV or XLSX file inside this partner's S3 landing folder.")
+    try:
+        data = storage_client.get_bytes(clean_key)
+    except Exception as exc:
+        raise HTTPException(status_code=404, detail="S3 file could not be read.") from exc
+    filename = re.sub(r"[^A-Za-z0-9_.-]", "_", clean_key.rsplit("/", 1)[-1])
+    return StreamingResponse(iter([data]), media_type="application/octet-stream", headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
 
 @router.post("/{run_id}/retry", status_code=status.HTTP_202_ACCEPTED)
@@ -498,7 +639,7 @@ def submit_run_decision(
     enforce_partner_scope(user, run.partner_id)
     if run.status != "NEEDS_REVIEW":
         raise HTTPException(status_code=409, detail="Only runs in NEEDS_REVIEW can receive a decision")
-    stop_metric = db.query(RunStepMetric).filter(RunStepMetric.run_id == run_id, RunStepMetric.tolerance_status == "STOP").order_by(RunStepMetric.id).first()
+    stop_metric = db.query(RunStepMetric).filter(RunStepMetric.run_id == run_id, RunStepMetric.step_name == run.current_step, RunStepMetric.tolerance_status == "STOP").order_by(RunStepMetric.id).first()
     if stop_metric is None:
         raise HTTPException(status_code=409, detail="Run has no recorded stop breach")
     pending = db.query(ApprovalRequest).filter(ApprovalRequest.entity_type == "RUN_OVERRIDE", ApprovalRequest.entity_id == run_id, ApprovalRequest.status == "PENDING").first()
@@ -761,7 +902,23 @@ def get_run_report(
     total_rejects = sum(sum(reasons.values()) for reasons in rejects_by_step_and_reason.values())
     raw_in = intake.in_count if intake else len(records)
     output_ready = run.status == "COMPLETED"
+    binding = run.pipeline_binding
+    pipeline = db.get(PipelineVersion, binding.version_id) if binding else None
+    steps = pipeline.steps if pipeline else DEFAULT_STEPS
+    if not binding and run.status == "COMPLETED" and all(m.step_name != "TOLERANCE" for m in metrics):
+        steps = [m.step_name for m in metrics]
+    stage_names = {operation: name for name, operations in PIPELINE_STAGES.items() for operation in operations}
+    skipped = set(skipped_steps(db, pipeline)) if pipeline else set()
+    stages = []
+    for step in steps:
+        name = stage_names.get(step, "Pipeline")
+        if stages and stages[-1]["name"] == name:
+            stages[-1]["operations"].append(step)
+            stages[-1]["skipped"] = all(operation in skipped for operation in stages[-1]["operations"])
+        else:
+            stages.append({"name": name, "operations": [step], "skipped": step in skipped})
     return {
+        "stages": stages,
         "run_id": run.id,
         "status": run.status,
         "raw_in": raw_in,

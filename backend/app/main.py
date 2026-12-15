@@ -5,7 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 import redis
 from sqlalchemy import text
 
-from app.api.v1 import analytics, audit, auth, campaigns, configuration, lineage, notifications, operations, partners, runs, sandbox, users
+from app.api.v1 import analytics, audit, auth, campaigns, configuration, lineage, notifications, operations, partners, client_instructions, member_populations, pipelines, runs, sandbox, users
 from app.core.config import settings
 from app.core.logging import configure_logging, logger
 from app.db.seed import init_db
@@ -36,6 +36,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.include_router(pipelines.router)
 app.include_router(auth.router)
 app.include_router(partners.router)
 app.include_router(campaigns.router)
@@ -48,6 +49,8 @@ app.include_router(lineage.router)
 app.include_router(operations.router)
 app.include_router(analytics.router)
 app.include_router(notifications.router)
+app.include_router(member_populations.router)
+app.include_router(client_instructions.router)
 
 
 @app.get("/health", tags=["Operations"])

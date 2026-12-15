@@ -80,7 +80,7 @@ function Field({ label, value, onChange, placeholder }: { label: string; value: 
 }
 
 function LineageDetail({ item }: { item: LineageRecord }) {
-  const cassUnmatched = item.lineage.some((event) => event.step === "CASS" && event.reason_code === "CASS_UNDELIVERABLE");
+  const cassUnmatched = item.lineage.some((event) => event.step === "CASS" && (event.reason_code === "CASS_UNVERIFIED" || event.reason_code === "CASS_UNDELIVERABLE"));
   const cassReferenceId = item.run.reference_version_ids.CASS;
   const masked = item.values.address_1 === "[MASKED]";
 
@@ -90,8 +90,8 @@ function LineageDetail({ item }: { item: LineageRecord }) {
       <div style={mutedStyle}>Ruleset v{item.run.ruleset_version_id} · {item.run.status}</div>
     </div>
     {cassUnmatched && <div style={diagnosisStyle}>
-      <strong>Why CASS failed</strong>
-      <div>The normalized street, city, state, and five-digit ZIP had no exact match in simulated CASS reference ID {cassReferenceId ?? "unknown"}. This may be a gap in the reference data or a difference in the input address; this result cannot identify which field differs or establish that the address is invalid.</div>
+      <strong>Address needs verification</strong>
+      <div>Postal reference {cassReferenceId ?? "unknown"} could not confirm this address. Review the original address and the reference coverage before mailing.</div>
       {masked && <div>Personal fields are masked for this role. Data Operations or Admin can inspect the unmasked record and compare it with the reference used by this run.</div>}
     </div>}
     <div style={valueGrid}>{Object.entries(item.values).map(([key, value]) => <div key={key}><span style={mutedStyle}>{key}</span><div>{value || "—"}</div></div>)}</div>

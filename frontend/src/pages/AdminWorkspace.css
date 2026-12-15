@@ -1,0 +1,18 @@
+main:has(.admin-workspace){max-width:1560px!important}
+.admin-workspace{display:grid;gap:14px;min-width:0;color:#162623}
+.admin-groups,.admin-sections,.admin-next{display:flex;flex-wrap:wrap;gap:5px;align-items:center}
+.admin-groups{padding:4px;background:#e8eee6;border:1px solid #cbd8cb;border-radius:9px;width:fit-content}
+.admin-workspace nav button,.admin-next button,.pd-source-link{border:1px solid transparent;background:transparent;color:#384c41;border-radius:6px;font-size:13px;line-height:1.25;font-family:inherit;font-weight:600;padding:8px 13px;cursor:pointer}
+.admin-groups button[aria-current]{background:#214536;color:white}
+.admin-sections{border-bottom:1px solid #d0d9d0;padding-bottom:9px}
+.admin-sections button[aria-current]{background:#c0e1d2;border-color:#779787}
+.admin-sections button:hover,.admin-next button:hover{background:#e1ebe3}
+.admin-panel{min-width:0;overflow-x:auto}
+.admin-panel table{font-variant-numeric:tabular-nums}
+.admin-workspace :focus-visible{outline:2px solid #38785e;outline-offset:2px}
+.admin-next{justify-content:flex-end;padding:8px 0}
+.admin-next button,.pd-source-link{background:white;border:1px solid #a9beaf}
+@media(max-width:700px){main:has(.admin-workspace){padding:14px 10px!important}.admin-panel section{overflow-x:auto}.admin-groups button,.admin-sections button{padding:7px 9px}}
+
+.partner-exceptions { margin-top: 1rem; padding: 1rem; border: 1px solid #ccd8ce; border-radius: 6px; background: white; }
+.partner-exceptions > summary { cursor: pointer; font-weight: 600; }

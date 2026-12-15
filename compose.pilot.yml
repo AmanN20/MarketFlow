@@ -1,0 +1,65 @@
+name: marketflow-pilot
+x-app: &app
+  image: marketflow-pilot-app
+  build: ./backend
+  restart: unless-stopped
+  environment:
+    DATABASE_URL: postgresql+psycopg://marketflow:${PILOT_DB_PASSWORD:?Set PILOT_DB_PASSWORD}@postgres:5432/marketflow
+    REDIS_URL: redis://redis:6379/0
+    ENVIRONMENT: pilot
+    LOCAL_STORAGE_PATH: /app/storage
+    JWT_SECRET_KEY: ${PILOT_JWT_SECRET:?Set PILOT_JWT_SECRET}
+    PII_ENCRYPTION_KEY: ${PILOT_PII_KEY:?Set PILOT_PII_KEY}
+  volumes:
+    - files:/app/storage
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: marketflow
+      POSTGRES_USER: marketflow
+      POSTGRES_PASSWORD: ${PILOT_DB_PASSWORD:?Set PILOT_DB_PASSWORD}
+    volumes: [db:/var/lib/postgresql/data]
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U marketflow]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    volumes: [queue:/data]
+    command: [redis-server, --appendonly, "yes"]
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+  backend:
+    <<: *app
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    healthcheck:
+      test: [CMD, python, -c, "import json,urllib.request; assert json.load(urllib.request.urlopen('http://localhost:8000/health'))['status']=='healthy'"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+  worker:
+    <<: *app
+    depends_on: {backend: {condition: service_healthy}}
+    command: celery -A app.worker.celery_app worker --loglevel=info --concurrency=2
+  scheduler:
+    <<: *app
+    depends_on: {backend: {condition: service_healthy}}
+    command: celery -A app.worker.celery_app beat --loglevel=info
+  web:
+    build: {context: ./frontend, dockerfile: Dockerfile.pilot}
+    restart: unless-stopped
+    depends_on: {backend: {condition: service_healthy}}
+    ports: ["127.0.0.1:5180:8080"]
+volumes:
+  files:
+  db:
+  queue:

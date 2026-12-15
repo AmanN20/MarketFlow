@@ -1,13 +1,11 @@
 import { useEffect, useState } from "react";
 import { Download, RefreshCw } from "lucide-react";
 
-interface Run { run_id: string; run_number: number; partner_id: number; partner_name: string | null; partner_code: string | null; campaign_id: number; campaign_name: string | null; product_code: string | null; raw_file_name: string; received_date: string; status: string; current_step: string; created_at: string | null; }
+interface Run { pipeline_version_id?: number; run_id: string; run_number: number; partner_id: number; partner_name: string | null; partner_code: string | null; campaign_id: number; campaign_name: string | null; product_code: string | null; raw_file_name: string; received_date: string; status: string; current_step: string; created_at: string | null; }
 interface Metric { step_name: string; metric_name: string; in_count: number; passed_count: number; changed_count: number; rejected_count: number; tolerance_status: string; rate_pct: number; stop_threshold_pct: number | null; reason_breakdown: Record<string, number>; }
 interface RecordResult { record_id: string; input_row: number; status: string; final_step: string; reason_code: string | null; reason_codes: string[]; reason_details?: string[]; values: Record<string, string | null>; }
-interface RunReport { status: string; raw_in: number; final_mail_count: number; reject_count: number; pending_count: number; output_ready: boolean; reconciliation: { expected_reject_count: number | null; reconciled: boolean | null }; rejects_by_step_and_reason: Record<string, Record<string, number>>; }
+interface RunReport { run_id: string; stages: {name:string;operations:string[];skipped?:boolean}[]; status: string; raw_in: number; final_mail_count: number; reject_count: number; pending_count: number; output_ready: boolean; reconciliation: { expected_reject_count: number | null; reconciled: boolean | null }; rejects_by_step_and_reason: Record<string, Record<string, number>>; }
 interface RunApproval { id: number; run_id: string; status: string; payload: { requested_decision?: string }; comment: string | null; }
-
-const PIPELINE_STAGES = ["INTAKE", "VALIDATION", "HYGIENE", "CASS", "NCOA", "MATCH_KEY", "DEDUPLICATION", "SUPPRESSION", "SELECTION", "OUTPUT"];
 
 export default function RunMetricsPanel({ initialRunId = "" }: { initialRunId?: string }) {
   const [runs, setRuns] = useState<Run[]>([]);
@@ -31,7 +29,8 @@ export default function RunMetricsPanel({ initialRunId = "" }: { initialRunId?: 
   const productOptions = Array.from(new Set(partnerRuns.map((run) => run.product_code || "Unspecified product"))).sort();
   const activeProduct = productFilter || (selectedRun && String(selectedRun.partner_id) === activePartnerId ? selectedRun.product_code || "Unspecified product" : productOptions[0] || "");
   const visibleRuns = partnerRuns.filter((run) => (run.product_code || "Unspecified product") === activeProduct);
-  const stopMetric = metrics.find((metric) => metric.tolerance_status === "STOP");
+  const stopMetric = metrics.find(metric => metric.tolerance_status === "STOP" &&
+    (selectedRun?.status !== "NEEDS_REVIEW" || metric.step_name === selectedRun.current_step));
   const runApprovals = approvals.filter((approval) => approval.run_id === selected);
   const pendingApproval = runApprovals.find((approval) => approval.status === "PENDING");
   const lastDecidedApproval = runApprovals.find((approval) => approval.status !== "PENDING");
@@ -109,8 +108,8 @@ export default function RunMetricsPanel({ initialRunId = "" }: { initialRunId?: 
       <label style={labelStyle}>Product<select value={activeProduct} onChange={(event) => { setProductFilter(event.target.value); setSelected(""); }} style={inputStyle}>{productOptions.map((product) => <option key={product} value={product}>{product}</option>)}</select></label>
       <label style={labelStyle}>Run<select value={visibleRuns.some((run) => run.run_id === selected) ? selected : ""} onChange={(event) => setSelected(event.target.value)} style={inputStyle}><option value="">Select a run</option>{visibleRuns.map((run) => <option key={run.run_id} value={run.run_id}>#{String(run.run_number).padStart(4, "0")} · {run.status} · {run.raw_file_name}</option>)}</select></label>
     </div>
-    {selectedRun && <div style={runIdentityStyle}>Run #{String(selectedRun.run_number).padStart(4, "0")} · {selectedRun.campaign_name || `Campaign ${selectedRun.campaign_id}`} · created {selectedRun.created_at ? new Date(selectedRun.created_at).toLocaleString() : selectedRun.received_date} · ID <code>{selectedRun.run_id}</code></div>}
-    {selectedRun && <PipelineWaterfall run={selectedRun} />}
+    {selectedRun && <div style={runIdentityStyle}>Run #{String(selectedRun.run_number).padStart(4, "0")} · {selectedRun.campaign_name || `Campaign ${selectedRun.campaign_id}`} · created {selectedRun.created_at ? new Date(selectedRun.created_at).toLocaleString() : selectedRun.received_date} · ID <code>{selectedRun.run_id}</code> ? Pipeline {selectedRun.pipeline_version_id ? 'v' + selectedRun.pipeline_version_id : 'Standard'}</div>}
+    {selectedRun && report?.run_id === selectedRun.run_id && <PipelineWaterfall run={selectedRun} stages={report.stages} />}
     {error && <div style={errorStyle}>{error}</div>}
     {selected && <>
       {selectedRun?.status === "NEEDS_REVIEW" && <div style={reviewBox}><strong>Stop threshold breached</strong><p style={descriptionStyle}>{stopMetric && stopMetric.stop_threshold_pct !== null ? `${stopMetric.step_name} ${stopMetric.metric_name.replace("_", " ")}: ${stopMetric.rejected_count} of ${stopMetric.in_count} (${stopMetric.rate_pct}%) exceeded the ${stopMetric.stop_threshold_pct}% stop limit. ` : ""}A different Admin or Operations user must approve the decision.</p>{!approvalsLoaded ? <p style={descriptionStyle}>Checking approval status…</p> : pendingApproval ? <p role="status" style={descriptionStyle}>Request #{pendingApproval.id} to {pendingApproval.payload.requested_decision === "APPROVE" ? "continue" : "reject"} this run is awaiting review. Check Run Approvals for the checker decision.</p> : <>{lastDecidedApproval?.status === "REJECTED" && <p role="status" style={descriptionStyle}>Request #{lastDecidedApproval.id} was declined by the checker. {lastDecidedApproval.comment || "You may submit a new request."}</p>}<textarea value={reviewComment} onChange={(event) => setReviewComment(event.target.value)} placeholder="Explain the review decision" style={textareaStyle} /><div style={{ display: "flex", gap: 8, marginTop: 8 }}><button type="button" disabled={submittingDecision} onClick={() => void submitDecision("APPROVE")} style={primaryButton}>Request continuation</button><button type="button" disabled={submittingDecision} onClick={() => void submitDecision("REJECT")} style={rejectButton}>Request rejection</button></div></>}</div>}
@@ -132,12 +131,14 @@ function MetricRow({ metric, records }: { metric: Metric; records: RecordResult[
   </>;
 }
 
-function PipelineWaterfall({ run }: { run: Run }) {
+function PipelineWaterfall({ run, stages }: { run: Run; stages: RunReport["stages"] }) {
   const [records, setRecords] = useState<RecordResult[]>([]);
   const [expanded, setExpanded] = useState<string | null>(null);
-  const currentIndex = Math.max(0, PIPELINE_STAGES.indexOf(run.current_step));
+  const currentIndex = Math.max(0, stages.findIndex(stage=>stage.operations.includes(run.current_step)));
   const terminal = run.status === "COMPLETED";
-  const progress = terminal ? 100 : Math.round((currentIndex / (PIPELINE_STAGES.length - 1)) * 100);
+  const selectedStage=stages.find(stage=>stage.operations.join("+")===expanded);
+  const selectedRecords=selectedStage?records.filter(record=>selectedStage.operations.includes(record.final_step)):[];
+  const progress = terminal ? 100 : Math.round((currentIndex / (Math.max(1, stages.length - 1))) * 100);
   useEffect(() => {
     const authToken = sessionStorage.getItem("mf_token") || "";
     fetch(`/api/v1/runs/${run.run_id}/records?limit=500`, { headers: { Authorization: `Bearer ${authToken}` } })
@@ -148,17 +149,17 @@ function PipelineWaterfall({ run }: { run: Run }) {
   return <div style={waterfallStyle} aria-label="Pipeline progress">
     <div style={waterfallHeader}><strong>Pipeline progress — click a stage for record details</strong><span style={statusStyle(run.status === "NEEDS_REVIEW" || run.status === "FAILED" ? "STOP" : "OK")}>{run.status}</span></div>
     <div style={progressTrack}><div style={{ ...progressFill, width: `${progress}%`, background: run.status === "FAILED" || run.status === "NEEDS_REVIEW" ? "#D97706" : "#236B55" }} /></div>
-    <div style={stageGrid}>{PIPELINE_STAGES.map((stage, index) => {
-      const done = terminal || index < currentIndex;
-      const current = !terminal && index === currentIndex;
+    <div style={stageGrid}>{stages.map((stage, index) => {
+      const done = terminal || index < currentIndex || Boolean(stage.skipped);
+      const current = !terminal && !stage.skipped && index === currentIndex;
       const failed = run.status === "FAILED" && current;
-      const affected = records.filter((record) => record.final_step === stage);
-      const isExpanded = expanded === stage;
-      return <div key={stage} style={stageItem}>
-        <button type="button" onClick={() => setExpanded(isExpanded ? null : stage)} style={stageButton}><div style={stageDot(done, current, failed)}>{done ? "✓" : index + 1}</div><span style={{ ...stageLabel, fontWeight: current ? 700 : 500 }}>{stage.replace("_", " ")}</span><small style={stageCount}>{affected.length ? `${affected.length} record${affected.length === 1 ? "" : "s"}` : ""}</small></button>
-        {isExpanded && <div style={stageDetails}>{affected.length ? affected.slice(0, 100).map((record) => <div key={record.record_id} style={recordRow}><strong>Row {record.input_row}</strong><span>{record.status}</span><span>{record.reason_code || "No rejection reason"}</span></div>) : <span style={noRecords}>No records stopped at this stage.</span>}</div>}
+      const stageKey=stage.operations.join("+");
+      const isExpanded = expanded === stageKey;
+      return <div key={stageKey} style={stageItem}>
+        <button type="button" aria-expanded={isExpanded} title={`Show ${stage.name} details`} onClick={() => setExpanded(isExpanded ? null : stageKey)} style={stageButton}><div style={stageDot(done, current, failed)}>{stage.skipped ? "–" : done ? "✓" : index + 1}</div><span style={{ ...stageLabel, fontWeight: current ? 700 : 500 }}>{stage.name}{stage.skipped ? " · skipped" : ""}</span><small style={stageCount}>{isExpanded?"Hide details":"View details"}</small></button>
       </div>;
     })}</div>
+    {selectedStage&&<div style={stageDetails}><strong>{selectedStage.name} details</strong>{selectedRecords.length?selectedRecords.slice(0,100).map(record=><div key={record.record_id} style={recordRow}><strong>Row {record.input_row}</strong><span>{record.status}</span><span>{record.reason_code||"No rejection reason"}</span></div>):<span style={noRecords}>No records stopped at this stage.</span>}</div>}
     <div style={waterfallCaption}>{terminal ? "All pipeline stations completed. Expand a stage to inspect affected records." : `Currently processing: ${run.current_step.replace("_", " ")}.`}</div>
   </div>;
 }
@@ -197,10 +198,10 @@ const waterfallStyle: React.CSSProperties = { marginTop: 16, padding: 14, border
 const waterfallHeader: React.CSSProperties = { display: "flex", justifyContent: "space-between", alignItems: "center", color: "#0F172A", fontSize: 13 };
 const progressTrack: React.CSSProperties = { height: 7, background: "#DDE7DF", borderRadius: 8, margin: "12px 0 14px", overflow: "hidden" };
 const progressFill: React.CSSProperties = { height: "100%", borderRadius: 8, transition: "width 300ms ease" };
-const stageGrid: React.CSSProperties = { display: "grid", gridTemplateColumns: "repeat(10, minmax(58px, 1fr))", gap: 6, overflowX: "auto" };
-const stageItem: React.CSSProperties = { display: "grid", justifyItems: "center", gap: 5, minWidth: 58 };
-const stageButton: React.CSSProperties = { display: "grid", justifyItems: "center", gap: 5, border: 0, background: "transparent", cursor: "default", padding: 2, pointerEvents: "none" };
-const stageLabel: React.CSSProperties = { fontSize: 9.5, color: "#475569", textAlign: "center", whiteSpace: "nowrap" };
+const stageGrid: React.CSSProperties = { display: "grid", gridAutoFlow: "column", gridAutoColumns: "150px", gap: 8, width: "100%", maxWidth: "100%", overflowX: "auto", paddingBottom: 6 };
+const stageItem: React.CSSProperties = { display: "grid", justifyItems: "center", alignContent: "start", gap: 5, minWidth: 0 };
+const stageButton: React.CSSProperties = { display: "grid", justifyItems: "center", alignContent: "start", gap: 5, width: "100%", border: 0, background: "transparent", cursor: "pointer", padding: 2 };
+const stageLabel: React.CSSProperties = { width: "100%", minHeight: 26, fontSize: 10.5, lineHeight: 1.25, color: "#475569", textAlign: "center", whiteSpace: "normal", overflowWrap: "anywhere" };
 const stageCount: React.CSSProperties = { fontSize: 9, color: "#64748B", minHeight: 11 };
 const stageDetails: React.CSSProperties = { gridColumn: "1 / -1", width: "min(520px, 90vw)", maxHeight: 180, overflowY: "auto", padding: 8, border: "1px solid #D5DDD6", borderRadius: 5, background: "#FFFFFF", textAlign: "left" };
 const recordRow: React.CSSProperties = { display: "grid", gridTemplateColumns: "60px 1fr 2fr", gap: 8, padding: "5px 0", borderBottom: "1px solid #F1F5F9", fontSize: 10.5, color: "#334155" };

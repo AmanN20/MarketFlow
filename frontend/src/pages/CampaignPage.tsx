@@ -5,7 +5,7 @@ import RoleLayout from "../components/RoleLayout";
 interface Partner { id: number; code: string; name: string; }
 interface Campaign {
   id: number; partner_id: number; partner_code: string; partner_name: string;
-  name: string; product_code: string; max_mail_quantity: number;
+  name: string; campaign_code: string | null; offer_code: string | null; product_code: string; max_mail_quantity: number;
   control_group_pct: number; drop_date: string; target_states: string[];
 }
 interface FormState {
@@ -24,7 +24,7 @@ const tomorrowIso = () => {
   return `${year}-${month}-${day}`;
 };
 
-export default function CampaignPage() {
+export function CampaignManagementPanel() {
   const [partners, setPartners] = useState<Partner[]>([]);
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
   const [form, setForm] = useState<FormState>(blankForm());
@@ -62,8 +62,7 @@ export default function CampaignPage() {
     reset(); setMessage(editing ? "Campaign updated." : "Campaign created."); await refresh();
   }
 
-  return <RoleLayout expectedRole="CAMPAIGN_CREATOR" title="Campaign Management" subtitle="Create and maintain marketing offers used by partner file runs" accentColor="#C0E1D2">
-    {() => <div style={{ display: "grid", gap: 18 }}>
+  return <div style={{ display: "grid", gap: 18 }}>
       <div style={headerStyle}><div><h2 style={headingStyle}>Campaigns</h2><p style={subStyle}>Campaigns are marketing offers. Operations selects an existing campaign when uploading a partner file.</p></div><button type="button" onClick={() => void refresh()} style={secondaryButton}><RefreshCw size={14} /> Refresh</button></div>
       {message && <div style={successStyle}>{message}</div>}
       <section style={panelStyle}><h3 style={sectionHeading}>{editing ? "Edit campaign" : "Create campaign"}</h3><form onSubmit={submit} style={formGrid}>
@@ -77,9 +76,8 @@ export default function CampaignPage() {
         {error && <div style={errorStyle}>{error}</div>}
         <div style={{ display: "flex", gap: 8, gridColumn: "1 / -1" }}><button type="submit" style={primaryButton}>{editing ? "Save changes" : <><Plus size={14} /> Create campaign</>}</button>{editing && <button type="button" onClick={reset} style={secondaryButton}>Cancel</button>}</div>
       </form></section>
-      <section style={panelStyle}><h3 style={sectionHeading}>Campaign history</h3><div style={{ overflowX: "auto" }}><table style={tableStyle}><thead><tr><th style={thStyle}>Campaign</th><th style={thStyle}>Partner</th><th style={thStyle}>Product</th><th style={thStyle}>States</th><th style={thStyle}>Mail limit</th><th style={thStyle}>Control</th><th style={thStyle}>Drop date</th><th style={thStyle}>Action</th></tr></thead><tbody>{campaigns.map((campaign) => <tr key={campaign.id}><td style={tdStyle}>{campaign.name}</td><td style={tdStyle}>{campaign.partner_name}</td><td style={tdStyle}><code>{campaign.product_code}</code></td><td style={tdStyle}>{campaign.target_states?.join(", ") || "None"}</td><td style={tdStyle}>{campaign.max_mail_quantity.toLocaleString()}</td><td style={tdStyle}>{campaign.control_group_pct}%</td><td style={tdStyle}>{campaign.drop_date}</td><td style={tdStyle}><button type="button" onClick={() => edit(campaign)} style={linkButton}><Edit2 size={13} /> Edit</button></td></tr>)}{campaigns.length === 0 && <tr><td colSpan={8} style={emptyCell}>No campaigns have been created.</td></tr>}</tbody></table></div></section>
-    </div>}
-  </RoleLayout>;
+      <section style={panelStyle}><h3 style={sectionHeading}>Campaign history</h3><div style={{ overflowX: "auto" }}><table style={tableStyle}><thead><tr><th style={thStyle}>Campaign</th><th style={thStyle}>Campaign code</th><th style={thStyle}>Offer code</th><th style={thStyle}>Partner</th><th style={thStyle}>Product</th><th style={thStyle}>States</th><th style={thStyle}>Mail limit</th><th style={thStyle}>Control</th><th style={thStyle}>Drop date</th><th style={thStyle}>Action</th></tr></thead><tbody>{campaigns.map((campaign) => <tr key={campaign.id}><td style={tdStyle}>{campaign.name}</td><td style={tdStyle}><code>{campaign.campaign_code || "—"}</code></td><td style={tdStyle}><code>{campaign.offer_code || "—"}</code></td><td style={tdStyle}>{campaign.partner_name}</td><td style={tdStyle}><code>{campaign.product_code}</code></td><td style={tdStyle}>{campaign.target_states?.join(", ") || "None"}</td><td style={tdStyle}>{campaign.max_mail_quantity.toLocaleString()}</td><td style={tdStyle}>{campaign.control_group_pct}%</td><td style={tdStyle}>{campaign.drop_date}</td><td style={tdStyle}><button type="button" onClick={() => edit(campaign)} style={linkButton}><Edit2 size={13} /> Edit</button></td></tr>)}{campaigns.length === 0 && <tr><td colSpan={10} style={emptyCell}>No campaigns have been created.</td></tr>}</tbody></table></div></section>
+    </div>;
 }
 
 const panelStyle: React.CSSProperties = { background: "#FFFFFF", border: "1px solid #D5DDD6", borderRadius: 8, padding: 20 };
@@ -108,3 +106,9 @@ const tdStyle: React.CSSProperties = { padding: "10px 12px", borderTop: "1px sol
 const emptyCell: React.CSSProperties = { padding: 24, textAlign: "center", color: "#64748B" };
 const errorStyle: React.CSSProperties = { gridColumn: "1 / -1", padding: 10, borderRadius: 5, background: "#FDECEC", border: "1px solid #DC9B9B", color: "#8B2C2C", fontSize: 12.5 };
 const successStyle: React.CSSProperties = { padding: 10, borderRadius: 5, background: "#E8F7EE", border: "1px solid #A8D5B5", color: "#166534", fontSize: 12.5 };
+
+export default function CampaignPage() {
+  return <RoleLayout expectedRole="CAMPAIGN_CREATOR" title="Campaign Management" subtitle="Create and maintain marketing offers used by partner file runs" accentColor="#C0E1D2">
+    {() => <CampaignManagementPanel/>}
+  </RoleLayout>;
+}

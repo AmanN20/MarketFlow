@@ -9,7 +9,7 @@ import re
 from sqlalchemy.orm import Session
 from croniter import croniter
 
-from app.api.v1.runs import SUPPORTED_EXTENSIONS, _inspect_file, _intake_reason, _matching_layouts
+from app.api.v1.runs import SUPPORTED_EXTENSIONS, intake_context, check_file, _inspect_file, _intake_reason, _matching_layouts
 from app.db.models import (
     Campaign,
     LandingFile,
@@ -18,10 +18,13 @@ from app.db.models import (
     RulesetVersion,
     Run,
 )
+from app.services.rulesets import published_ruleset_for
+from app.services.pipelines import latest, pin_pipeline, stage_settings
 from app.services.audit import log_audit
 from app.services.notifications import notify_run_event
 from app.services.storage import storage_client
 from app.services.reference_scope import GLOBAL_SAFEGUARD_TYPES, pinned_reference_versions, selected_reference_versions
+from app.services.file_intake import prospect_filename_error
 
 
 def partner_landing_prefix(partner: Partner, campaign: Campaign) -> str:
@@ -55,38 +58,39 @@ def _create_run(
     object_key: str,
     data: bytes,
     when: datetime,
+    initial_rejection_reason: str | None = None,
+    received_date: str | None = None,
 ) -> tuple[Run, str | None]:
     file_name = PurePosixPath(object_key).name
     extension = PurePosixPath(file_name).suffix.lower()
-    ruleset = (
-        db.query(RulesetVersion)
-        .filter(RulesetVersion.status == "PUBLISHED", RulesetVersion.is_active.is_(True))
-        .order_by(RulesetVersion.version_number.desc())
-        .first()
-    )
+    received_date = received_date or _received_date(when)
+    rejection_reason = initial_rejection_reason or prospect_filename_error(file_name, partner, received_date)
+    ruleset = published_ruleset_for(db, partner_id=partner.id)
     if not ruleset:
         raise ValueError("No published ruleset is available for automated intake")
-    layout = (
-        db.query(PartnerLayout)
-        .filter(PartnerLayout.partner_id == partner.id, PartnerLayout.is_active.is_(True))
-        .order_by(PartnerLayout.version.desc())
-        .first()
-    )
-    try:
-        columns, row_count = _inspect_file(data, extension)
-    except Exception:
-        columns, row_count = [], 0
-    matches = _matching_layouts(db, partner.id, extension, columns, ruleset) if columns and row_count else []
-    layout = next((candidate for candidate in matches if candidate.partner_id == partner.id), layout)
-    rejection_reason = _intake_reason(data, extension, layout, ruleset)
+    pipeline, layout, policy, fixed = intake_context(db, partner.id)
+    if not rejection_reason:
+        try:
+            if extension not in SUPPORTED_EXTENSIONS:
+                raise ValueError("Only CSV and XLSX files are supported.")
+            if policy:
+                check_file(file_name, len(data), layout, policy, validate_filename=False)
+            columns, row_count = _inspect_file(data, extension, policy)
+            matches = _matching_layouts(db, partner.id, extension, columns, ruleset, fixed_layout=fixed)
+            layout = next((candidate for candidate in matches if candidate.partner_id == partner.id), layout)
+            if fixed and not matches:
+                raise ValueError("File headers do not match the published Widget 1 layout.")
+            rejection_reason = _intake_reason(data, extension, layout, ruleset, (columns, row_count))
+        except Exception as exc:
+            rejection_reason = str(exc) if isinstance(exc, ValueError) else "File is corrupt or unreadable"
     checksum = storage_client.sha256_bytes(data)
     storage_uri = storage_client.put_bytes(
         f"raw/{partner.id}/{campaign.id}/automated_{checksum[:16]}_{_safe_name(file_name)}", data
     )
-    available = pinned_reference_versions(db, campaign.product_code)
-    if {key.split(":", 1)[0] for key in available} & GLOBAL_SAFEGUARD_TYPES != GLOBAL_SAFEGUARD_TYPES:
+    available = pinned_reference_versions(db, campaign.product_code, partner.id)
+    if not rejection_reason and {key.split(":", 1)[0] for key in available} & GLOBAL_SAFEGUARD_TYPES != GLOBAL_SAFEGUARD_TYPES:
         raise ValueError("Approved global deceased and do-not-mail datasets are required for automated intake")
-    reference_version_ids = selected_reference_versions(db, campaign.product_code, set())
+    reference_version_ids = selected_reference_versions(db, campaign.product_code, set(), partner.id)
     run = Run(
         partner_id=partner.id,
         campaign_id=campaign.id,
@@ -100,11 +104,12 @@ def _create_run(
         raw_file_name=file_name,
         raw_file_uri=storage_uri,
         raw_checksum_sha256=checksum,
-        received_date=_received_date(when),
+        received_date=received_date,
         intake_rejection_reason=rejection_reason,
     )
     db.add(run)
     db.flush()
+    pin_pipeline(db, run, pipeline)
     log_audit(
         db,
         user_id=None,
@@ -141,6 +146,10 @@ def scan_landings(db: Session, *, when: datetime | None = None) -> dict:
                     skipped += 1
                     continue
                 discovered += 1
+                file_name = PurePosixPath(object_key).name
+                source_received_at = storage_client.last_modified(object_key) or when
+                received_date = _received_date(source_received_at)
+                filename_error = prospect_filename_error(file_name, partner, received_date)
                 data = storage_client.get_bytes(object_key)
                 checksum = storage_client.sha256_bytes(data)
                 seen = (
@@ -195,6 +204,8 @@ def scan_landings(db: Session, *, when: datetime | None = None) -> dict:
                         object_key=object_key,
                         data=data,
                         when=when,
+                        initial_rejection_reason=filename_error,
+                        received_date=received_date,
                     )
                     landing_file.run_id = run.id
                     landing_file.status = "REJECTED_INTAKE" if rejection_reason else "QUEUED"

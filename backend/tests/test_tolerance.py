@@ -4,7 +4,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app.db.models import Campaign, Partner, RulesetVersion, Run, RunStepMetric, ToleranceRule, User
+from app.db.models import ApprovalRequest, Campaign, Partner, RulesetVersion, Run, RunStepMetric, ToleranceRule, User
 from app.db.session import Base
 from app.api.v1.configuration import RulesetPayload, create_ruleset
 from app.services.pipeline_execution import _checkpoint
@@ -49,6 +49,13 @@ def test_tolerance_evaluation_uses_partner_override_and_persists_status() -> Non
         assert results[0].tolerance_rule_id is not None
         assert db.query(RunStepMetric).filter_by(run_id=run.id).one().tolerance_status == "STOP"
         assert run.status == "NEEDS_REVIEW"
+        db.add(ApprovalRequest(entity_type="RUN_OVERRIDE", entity_id=run.id, status="APPROVED",
+                               maker_id=1, checker_id=2,
+                               payload_json={"requested_decision": "APPROVE", "stop_step": "DEDUPLICATION"}))
+        run.status = "RUNNING"
+        db.commit()
+        assert evaluate_run_tolerances(db, run_id=run.id)[0].tolerance_status == "STOP"
+        assert run.status == "RUNNING"
     finally:
         db.close()
 

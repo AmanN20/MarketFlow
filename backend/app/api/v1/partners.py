@@ -9,6 +9,7 @@ from app.core.security import enforce_partner_scope, get_accessible_partner_ids,
 from app.db.models import ApprovalRequest, Campaign, Partner, PartnerLayout, RulesetVersion, ToleranceRule, User
 from app.db.session import get_db
 from app.services.audit import log_audit
+from app.services.rulesets import published_ruleset_for
 
 router = APIRouter(prefix="/api/v1/partners", tags=["Partners & Layouts"])
 
@@ -91,7 +92,11 @@ class ToleranceUpdate(BaseModel):
     rules: list[ToleranceInput] = Field(default_factory=list)
 
 
+from app.services.file_intake import IntakeSettings, LayoutIntakePolicy, policy_for
+
+
 class LayoutUpdate(BaseModel):
+    intake: IntakeSettings | None = None
     file_format: str = "CSV"
     column_map_json: dict[str, str] = {}
     source_layout_id: int | None = None
@@ -155,7 +160,7 @@ def _serialize_partner(db: Session, partner: Partner, *, include_details: bool) 
         "campaigns": [{"id": c.id, "name": c.name, "product_code": c.product_code} for c in campaigns],
         "layout": {
             "id": active_layout.id,
-            "version": active_layout.version,
+            "name": active_layout.partner.name, "display_name": active_layout.display_name, "version": active_layout.version,
             "file_format": active_layout.file_format,
             "column_map": active_layout.column_map_json,
         } if active_layout else None,
@@ -166,12 +171,21 @@ def _serialize_partner(db: Session, partner: Partner, *, include_details: bool) 
 
 
 def _get_tolerance_rows(db: Session, partner_id: int) -> list[dict]:
-    rules = (
-        db.query(ToleranceRule)
-        .filter((ToleranceRule.partner_id == partner_id) | (ToleranceRule.partner_id.is_(None)))
-        .order_by(ToleranceRule.step_name, ToleranceRule.partner_id.desc().nullslast())
-        .all()
-    )
+    threshold_versions = db.query(RulesetVersion).filter(
+        RulesetVersion.status == "PUBLISHED", RulesetVersion.is_active.is_(True),
+        RulesetVersion.section_key == "TOLERANCE",
+    ).order_by(RulesetVersion.version_number.desc())
+    selected_version = threshold_versions.filter(RulesetVersion.partner_id == partner_id).first()
+    if selected_version is None:
+        selected_version = threshold_versions.filter(RulesetVersion.partner_id.is_(None)).first()
+    if selected_version is None:
+        selected_version = published_ruleset_for(db, partner_id=partner_id)
+    if selected_version is None:
+        return []
+    rules = db.query(ToleranceRule).filter(
+        ToleranceRule.ruleset_version_id == selected_version.id,
+        (ToleranceRule.partner_id == partner_id) | ToleranceRule.partner_id.is_(None),
+    ).order_by(ToleranceRule.step_name, ToleranceRule.partner_id.desc().nullslast()).all()
     partner_rules = {(r.step_name, r.metric_name) for r in rules if r.partner_id == partner_id}
     return [
         {
@@ -210,8 +224,9 @@ def list_reusable_layouts(
             "partner_id": partner.id,
             "partner_code": partner.code,
             "partner_name": partner.name,
-            "version": layout.version,
+            "name": layout.partner.name, "display_name": layout.display_name, "version": layout.version,
             "file_format": layout.file_format,
+            "intake": policy_for(db, layout),
             "column_map": layout.column_map_json,
         }
         for layout, partner in layouts
@@ -234,8 +249,8 @@ def _validate_layout_payload(payload: LayoutUpdate, required_fields: set[str] | 
             raise HTTPException(status_code=400, detail=f"Layout is missing mandatory standard fields: {', '.join(missing)}")
 
 
-def _required_layout_fields(db: Session) -> set[str]:
-    ruleset = db.query(RulesetVersion).filter(RulesetVersion.status == "PUBLISHED", RulesetVersion.is_active.is_(True)).order_by(RulesetVersion.version_number.desc()).first()
+def _required_layout_fields(db: Session, partner_id: int) -> set[str]:
+    ruleset = published_ruleset_for(db, partner_id=partner_id)
     configured = (ruleset.validation_rules_json or {}).get("required_fields") if ruleset else None
     return set(configured or DEFAULT_LAYOUT_REQUIRED_FIELDS)
 
@@ -251,13 +266,21 @@ def _get_source_layout(db: Session, user: User, source_layout_id: int | None) ->
 
 
 def _apply_layout(db: Session, partner: Partner, payload: LayoutUpdate, user: User) -> PartnerLayout:
+    db.query(Partner.id).filter_by(id=partner.id).with_for_update().one()
     source = _get_source_layout(db, user, payload.source_layout_id)
+    settings = payload.intake.model_dump() if payload.intake else policy_for(db, source)
+    if settings:
+        mapping = source.column_map_json if source else payload.column_map_json
+        fmt = source.file_format if source else payload.file_format.upper()
+        if fmt not in ("CSV", "XLSX"):
+            raise HTTPException(422, "Choose a CSV or XLSX layout.")
     previous = db.query(PartnerLayout).filter(PartnerLayout.partner_id == partner.id, PartnerLayout.is_active.is_(True)).first()
     next_version = (previous.version + 1) if previous else 1
     if previous:
         previous.is_active = False
     new_layout = PartnerLayout(
         partner_id=partner.id,
+        name=partner.name[:120],
         version=next_version,
         file_format=source.file_format if source else payload.file_format.upper(),
         column_map_json=source.column_map_json if source else payload.column_map_json,
@@ -265,6 +288,8 @@ def _apply_layout(db: Session, partner: Partner, payload: LayoutUpdate, user: Us
     )
     db.add(new_layout)
     db.flush()
+    if settings:
+        db.add(LayoutIntakePolicy(layout_id=new_layout.id, settings=settings))
     log_audit(
         db,
         user_id=user.id,
@@ -320,7 +345,7 @@ def decide_layout_request(
     if payload.decision == "APPROVE":
         request_payload = request.payload_json or {}
         layout_payload = LayoutUpdate(**request_payload)
-        _validate_layout_payload(layout_payload, _required_layout_fields(db))
+        _validate_layout_payload(layout_payload, _required_layout_fields(db, partner.id))
         _apply_layout(db, partner, layout_payload, admin)
     log_audit(db, user_id=admin.id, action="LAYOUT_REQUEST_DECIDED", entity_type="APPROVAL_REQUEST", entity_id=request.id, new_value={"decision": request.status, "comment": payload.comment, "maker_id": request.maker_id})
     db.commit()
@@ -444,7 +469,7 @@ def get_partner_layout(
         raise HTTPException(status_code=404, detail="Active layout not found")
     return {
         "partner_id": partner_id,
-        "version": layout.version,
+        "name": layout.partner.name, "display_name": layout.display_name, "version": layout.version,
         "file_format": layout.file_format,
         "column_map": layout.column_map_json,
     }
@@ -461,7 +486,7 @@ def update_partner_layout(
     partner = db.query(Partner).filter(Partner.id == partner_id).first()
     if not partner:
         raise HTTPException(status_code=404, detail="Partner not found")
-    _validate_layout_payload(payload, _required_layout_fields(db))
+    _validate_layout_payload(payload, _required_layout_fields(db, partner.id))
     if current_user.role == "DATA_OPS":
         request = ApprovalRequest(
             entity_type="PARTNER_LAYOUT",
@@ -481,7 +506,7 @@ def update_partner_layout(
     return {
         "partner_id": partner_id,
         "layout_id": new_layout.id,
-        "version": new_layout.version,
+        "name": new_layout.partner.name, "display_name": new_layout.display_name, "version": new_layout.version,
         "file_format": new_layout.file_format,
         "column_map": new_layout.column_map_json,
         "status": "ACTIVE",
@@ -509,7 +534,7 @@ def update_partner_tolerances(
     partner = db.query(Partner).filter(Partner.id == partner_id).first()
     if not partner:
         raise HTTPException(status_code=404, detail="Partner not found")
-    ruleset = db.query(RulesetVersion).filter(RulesetVersion.is_active.is_(True)).order_by(RulesetVersion.id.desc()).first()
+    ruleset = published_ruleset_for(db, partner_id=partner_id)
     if not ruleset:
         raise HTTPException(status_code=400, detail="No active ruleset is configured")
 

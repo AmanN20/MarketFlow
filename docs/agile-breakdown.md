@@ -1,10 +1,10 @@
-# MarketFlow Platform — Epics & User Stories (Aligned to `build design.txt`)
+# MarketFlow Platform — Epics & User Stories
 
 **Target Deadline:** **Friday, Dec 11, 2026 at 11:00 AM** (~2.5-day rapid build, **including AWS ECS Fargate deployment**).  
-This plan maps **1-to-1** to the **12 Modules** in [build design.txt](file:///c:/Users/aman.mn/Desktop/MarketFlow/docs/build%20design.txt), plus **Epic 13** (Foundations, Synthetic Data & Testing) and **Epic 14** (AWS ECS Fargate Deployment, Terraform IaC & GitHub Actions CI/CD).
+This plan covers the platform's twelve business modules, plus **Epic 13** (Foundations, Synthetic Data & Testing) and **Epic 14** (AWS ECS Fargate Deployment, Terraform IaC & GitHub Actions CI/CD).
 
-**Queue Architecture Decision (vs. `build design.txt`):**  
-`build design.txt` allows **Celery + Redis** or **AWS SQS + Step Functions**. Given the **Friday 11:00 AM** deadline, **Celery + ElastiCache Redis on ECS Fargate** is selected so the exact same Python worker code runs identically in local Docker Compose and on AWS ECS Fargate without maintaining separate Step Functions state machines.
+**Queue Architecture Decision:**  
+**Celery + ElastiCache Redis on ECS Fargate** is selected so the same Python worker code runs in local Docker Compose and on AWS ECS Fargate without maintaining separate Step Functions state machines.
 
 Stories are numbered sequentially (`MF-1` to `MF-40`) and prioritized:
 * **High (`mvp-friday`):** End-to-end 9-station pipeline, config-driven tolerances + `NEEDS_REVIEW` gate, 1M synthetic data, React UI + waterfall/downloads, RBAC/PII masking, audit & lineage, **plus Terraform + GitHub Actions + ECS Fargate + S3/CloudFront deployment**.
@@ -144,7 +144,7 @@ Stories are numbered sequentially (`MF-1` to `MF-40`) and prioritized:
 * **Priority:** High
 * **Assignee:** TBD - Analyst / Team
 * **Labels:** `mvp-friday`, `module-3`, `docs`
-* **User Story:** As a stakeholder, I want a one-page note explaining real CASS certification and NCOALink licensing, so that LBG understands what in-house ownership requires.
+* **User Story:** As a stakeholder, I want a one-page note explaining real CASS certification and NCOALink licensing, so the organization understands what in-house ownership requires.
 * **Acceptance Criteria:**
   * **Given:** The team has researched USPS CASS, DPV, LACSLink, and NCOALink.
   * **When:** The document is reviewed before Friday 11:00 AM.

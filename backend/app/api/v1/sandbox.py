@@ -37,7 +37,7 @@ from app.services.hygiene import standardize_records
 from app.services.cass import process_cass_records
 from app.services.ncoa import process_ncoa_records
 from app.services.match_key import generate_match_key
-from app.services.suppression import find_configured_exclusions, find_suppression_reasons
+from app.services.suppression import find_suppression_reasons
 
 router = APIRouter(prefix="/api/v1/sandbox", tags=["Rules Sandbox"])
 
@@ -109,7 +109,7 @@ def _read_input(uri: str, filename: str) -> pl.DataFrame:
         workbook = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
         rows = list(workbook.active.values)
         return pl.DataFrame(rows[1:], schema=[str(value) for value in rows[0]]) if rows else pl.DataFrame()
-    return pl.read_csv(io.BytesIO(data), infer_schema_length=100)
+    return pl.read_csv(io.BytesIO(data), infer_schema=False)
 
 
 def _field(row: dict, *names: str) -> object:
@@ -169,6 +169,7 @@ def _simulate(db: Session, run: Run, rules: SandboxSimulationRequest, frame: pl.
             "first_name": row.get("first_name"),
             "last_name": row.get("last_name"),
             "address_1": row.get("address_1"),
+            "address_2": row.get("address_2"),
             "city": row.get("city"),
             "state": row.get("state"),
             "zip": row.get("zip") or row.get("zip_code"),
@@ -184,12 +185,12 @@ def _simulate(db: Session, run: Run, rules: SandboxSimulationRequest, frame: pl.
         if version is None:
             raise ValueError(f"Historical {ref_type} reference version is unavailable")
         data = storage_client.get_bytes(version.storage_uri)
-        reference = pl.read_parquet(io.BytesIO(data)) if version.storage_uri.lower().endswith(".parquet") else pl.read_csv(io.BytesIO(data), infer_schema_length=100)
+        reference = pl.read_parquet(io.BytesIO(data)) if version.storage_uri.lower().endswith(".parquet") else pl.read_csv(io.BytesIO(data), infer_schema=False)
         return version.id, reference
 
     cass_id, cass_reference = pinned_reference("CASS")
     cass_results = process_cass_records(standardized, cass_reference, reference_version_id=cass_id)
-    cass_passed = [persisted_view(result.processed_record) for result in cass_results if result.dpv_status != "NOT_DELIVERABLE"]
+    cass_passed = [persisted_view(result.processed_record) for result in cass_results if result.dpv_status not in {"NOT_DELIVERABLE", "UNVERIFIED"}]
     cass_rejected = len(cass_results) - len(cass_passed)
     ncoa_id, ncoa_reference = pinned_reference("NCOA")
     moved = [persisted_view(result.processed_record) for result in process_ncoa_records(cass_passed, ncoa_reference, reference_version_id=ncoa_id)]
@@ -221,7 +222,6 @@ def _simulate(db: Session, run: Run, rules: SandboxSimulationRequest, frame: pl.
     eligible = []
     for key, (row, _) in survivors.items():
         reasons = find_suppression_reasons(db, row, partner_id=run.partner_id, reference_version_ids=run.reference_version_ids or {}, product_code=run.product_code or campaign.product_code)
-        reasons += [reason for reason, _ in find_configured_exclusions(db, row, ruleset_version_id=run.ruleset_version_id, product_code=run.product_code or campaign.product_code, as_of=run.received_date)]
         if target_states and str(row.get("state") or "").strip().upper() not in target_states:
             reasons.append("SUPP_CAMPAIGN_STATE_OUTSIDE_TARGET")
         if not reasons:
@@ -278,7 +278,7 @@ def _result(run: Run, ruleset: RulesetVersion | None, references: list[Reference
 
 
 @router.get("/runs")
-def list_sandbox_runs(user: User = Depends(require_roles("ANALYST", "ADMIN")), db: Session = Depends(get_db)) -> list[dict]:
+def list_sandbox_runs(user: User = Depends(require_roles("ANALYST", "ADMIN", "DATA_OPS")), db: Session = Depends(get_db)) -> list[dict]:
     query = db.query(Run).order_by(Run.created_at.desc())
     allowed = get_accessible_partner_ids(user)
     if allowed is not None:
@@ -287,7 +287,7 @@ def list_sandbox_runs(user: User = Depends(require_roles("ANALYST", "ADMIN")), d
 
 
 @router.get("/runs/{run_id}")
-def get_sandbox_run(run_id: str, user: User = Depends(require_roles("ANALYST", "ADMIN")), db: Session = Depends(get_db)) -> dict:
+def get_sandbox_run(run_id: str, user: User = Depends(require_roles("ANALYST", "ADMIN", "DATA_OPS")), db: Session = Depends(get_db)) -> dict:
     run = _scope_run(db, user, run_id)
     ruleset = db.query(RulesetVersion).filter(RulesetVersion.id == run.ruleset_version_id).first()
     references = []
@@ -305,7 +305,7 @@ def get_sandbox_run(run_id: str, user: User = Depends(require_roles("ANALYST", "
 
 
 @router.post("/simulate", status_code=status.HTTP_201_CREATED)
-def simulate_sandbox(payload: SandboxSimulationRequest, user: User = Depends(require_roles("ANALYST", "ADMIN")), db: Session = Depends(get_db)) -> dict:
+def simulate_sandbox(payload: SandboxSimulationRequest, user: User = Depends(require_roles("ANALYST", "ADMIN", "DATA_OPS")), db: Session = Depends(get_db)) -> dict:
     run = _scope_run(db, user, payload.run_id)
     try:
         frame = _read_input(run.raw_file_uri, run.raw_file_name)

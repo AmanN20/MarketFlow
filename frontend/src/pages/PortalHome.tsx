@@ -48,7 +48,7 @@ export default function PortalHome() {
                 MarketFlow Platform
               </div>
               <div style={{ fontSize: 12, color: "#CBD5E1" }}>
-                Lakeshore Benefits Group — Direct Mail Data Hygiene &amp; Tolerance Control
+                Direct Mail Data Hygiene &amp; Tolerance Control
               </div>
             </div>
           </div>

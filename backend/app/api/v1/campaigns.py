@@ -11,6 +11,7 @@ from app.core.security import require_roles
 from app.db.models import Campaign, Partner, User
 from app.db.session import get_db
 from app.services.audit import log_audit
+from app.services.campaign_codes import campaign_codes
 
 router = APIRouter(prefix="/api/v1/campaigns", tags=["Campaigns"])
 
@@ -127,6 +128,8 @@ def _serialize(campaign: Campaign, partner: Partner) -> dict:
         "partner_code": partner.code,
         "partner_name": partner.name,
         "name": campaign.name,
+        "campaign_code": campaign.campaign_code,
+        "offer_code": campaign.offer_code,
         "product_code": campaign.product_code,
         "max_mail_quantity": campaign.max_mail_quantity,
         "control_group_pct": campaign.control_group_pct,
@@ -156,7 +159,7 @@ def list_campaigns(
 @router.post("", status_code=status.HTTP_201_CREATED)
 def create_campaign(
     payload: CampaignCreate,
-    current_user: User = Depends(require_roles("ADMIN", "CAMPAIGN_CREATOR")),
+    current_user: User = Depends(require_roles("CAMPAIGN_CREATOR")),
     db: Session = Depends(get_db),
 ) -> dict:
     partner = _get_partner(db, payload.partner_id)
@@ -165,13 +168,18 @@ def create_campaign(
     campaign = Campaign(**campaign_data)
     db.add(campaign)
     db.flush()
+    # Include the assigned ID to keep codes unique while retaining a readable
+    # name-derived prefix, even when a partner reuses a campaign name.
+    campaign.campaign_code, campaign.offer_code = campaign_codes(campaign.name, campaign.id)
     log_audit(
         db,
         user_id=current_user.id,
         action="CAMPAIGN_CREATED",
         entity_type="CAMPAIGN",
         entity_id=campaign.id,
-        new_value={"partner_id": partner.id, "name": campaign.name, "product_code": campaign.product_code, "target_states": campaign.target_states_json},
+        new_value={"partner_id": partner.id, "name": campaign.name, "campaign_code": campaign.campaign_code,
+                   "offer_code": campaign.offer_code, "product_code": campaign.product_code,
+                   "target_states": campaign.target_states_json},
     )
     db.commit()
     return _serialize(campaign, partner)
@@ -181,7 +189,7 @@ def create_campaign(
 def update_campaign(
     campaign_id: int,
     payload: CampaignUpdate,
-    current_user: User = Depends(require_roles("ADMIN", "CAMPAIGN_CREATOR")),
+    current_user: User = Depends(require_roles("CAMPAIGN_CREATOR")),
     db: Session = Depends(get_db),
 ) -> dict:
     campaign = db.query(Campaign).filter(Campaign.id == campaign_id).first()
