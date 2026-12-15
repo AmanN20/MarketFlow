@@ -213,8 +213,12 @@ def _matching_layouts(db: Session, partner_id: int, extension: str, columns: lis
     return sorted(matches, key=lambda layout: (layout.partner_id != partner_id, -layout.version, layout.id))
 
 
-def intake_context(db, partner_id):
-    pipeline = latest(db, partner_id, "PUBLISHED") if partner_id else None
+def intake_context(db, partner_id, pipeline_version_id=None):
+    pipeline = latest(db, partner_id, "PUBLISHED") if partner_id and pipeline_version_id is None else None
+    if pipeline_version_id is not None:
+        pipeline = db.query(PipelineVersion).filter_by(id=pipeline_version_id, partner_id=partner_id, status="PUBLISHED").first()
+        if not pipeline:
+            raise HTTPException(status_code=400, detail="Select a published pipeline version for this partner.")
     pinned = stage_settings(db, pipeline).get("INTAKE", {}).get("layout_id")
     layout = resolve_layout(db, partner_id, pinned) if partner_id else None
     policy = policy_for(db, layout)
@@ -241,6 +245,7 @@ async def inspect_partner_file_layout(
     file: UploadFile = File(...),
     partner_id: int | None = Form(default=None),
     layout_id: int | None = Form(default=None),
+    pipeline_version_id: int | None = Form(default=None),
     received_date: str | None = Form(default=None),
     user: User = Depends(require_roles("ADMIN", "DATA_OPS")),
     db: Session = Depends(get_db),
@@ -265,7 +270,7 @@ async def inspect_partner_file_layout(
     extension = "." + original_name.rsplit(".", 1)[-1].lower() if "." in original_name else ""
     if extension not in SUPPORTED_EXTENSIONS:
         raise HTTPException(status_code=400, detail="Only CSV and XLSX files are supported")
-    pipeline, active_layout, policy, fixed = intake_context(db, partner_id)
+    pipeline, active_layout, policy, fixed = intake_context(db, partner_id, pipeline_version_id)
     if layout_id is not None and (not active_layout or layout_id != active_layout.id):
         raise HTTPException(409, "Select the current published pipeline layout for this partner.")
     _, (columns, row_count) = await inspect_upload(file, original_name, extension, active_layout, policy)
@@ -343,6 +348,7 @@ async def upload_partner_file(
     received_date: str = Form(...),
     layout_id: int | None = Form(default=None),
     suppression_list_ids: str | None = Form(default=None),
+    pipeline_version_id: int | None = Form(default=None),
     user: User = Depends(require_roles("ADMIN", "DATA_OPS")),
     db: Session = Depends(get_db),
 ) -> dict:
@@ -370,7 +376,7 @@ async def upload_partner_file(
     extension = "." + original_name.rsplit(".", 1)[-1].lower() if "." in original_name else ""
     if extension not in SUPPORTED_EXTENSIONS:
         raise HTTPException(status_code=400, detail="Only CSV and XLSX files are supported")
-    pipeline, layout, policy, fixed = intake_context(db, partner_id)
+    pipeline, layout, policy, fixed = intake_context(db, partner_id, pipeline_version_id)
     media_settings = stage_settings(db, pipeline).get("MEDIA_LINK", {})
     if pipeline and "MEDIA_LINK" in pipeline.steps:
         selected_media_campaign_id = media_settings.get("campaign_id")
@@ -481,6 +487,61 @@ def scan_partner_landings(
     from app.services.landing_intake import scan_landings
 
     return scan_landings(db)
+
+
+def _s3_landing_prefix(partner: Partner) -> str:
+    prefix = (partner.landing_prefix or "").strip().strip("/")
+    if prefix.startswith("s3://"):
+        _, _, rest = prefix.partition("s3://")
+        bucket, _, prefix = rest.partition("/")
+        if bucket != storage_client.bucket:
+            raise HTTPException(status_code=400, detail="Partner landing path is outside the configured S3 bucket.")
+    return prefix.strip("/")
+
+
+@router.get("/s3-sources")
+def list_s3_sources(
+    partner_id: int = Query(...),
+    user: User = Depends(require_roles("ADMIN", "DATA_OPS")),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    enforce_partner_scope(user, partner_id)
+    partner = db.query(Partner).filter_by(id=partner_id, is_active=True).first()
+    if not partner:
+        raise HTTPException(status_code=404, detail="Active partner not found")
+    if storage_client.backend != "s3":
+        return []
+    prefix = _s3_landing_prefix(partner)
+    if not prefix:
+        return []
+    keys = storage_client.list_keys(prefix)
+    return [{"key": key, "name": key.rsplit("/", 1)[-1]} for key in keys
+            if key.lower().endswith((".csv", ".xlsx"))]
+
+
+@router.get("/s3-source")
+def fetch_s3_source(
+    partner_id: int = Query(...),
+    key: str = Query(..., min_length=1),
+    user: User = Depends(require_roles("ADMIN", "DATA_OPS")),
+    db: Session = Depends(get_db),
+) -> StreamingResponse:
+    enforce_partner_scope(user, partner_id)
+    partner = db.query(Partner).filter_by(id=partner_id, is_active=True).first()
+    if not partner:
+        raise HTTPException(status_code=404, detail="Active partner not found")
+    if storage_client.backend != "s3":
+        raise HTTPException(status_code=400, detail="S3 input is not enabled for this environment.")
+    prefix = _s3_landing_prefix(partner)
+    clean_key = key.lstrip("/")
+    if not prefix or not clean_key.startswith(prefix + "/") or not clean_key.lower().endswith((".csv", ".xlsx")):
+        raise HTTPException(status_code=400, detail="Choose a CSV or XLSX file inside this partner's S3 landing folder.")
+    try:
+        data = storage_client.get_bytes(clean_key)
+    except Exception as exc:
+        raise HTTPException(status_code=404, detail="S3 file could not be read.") from exc
+    filename = re.sub(r"[^A-Za-z0-9_.-]", "_", clean_key.rsplit("/", 1)[-1])
+    return StreamingResponse(iter([data]), media_type="application/octet-stream", headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
 
 @router.post("/{run_id}/retry", status_code=status.HTTP_202_ACCEPTED)
@@ -848,8 +909,14 @@ def get_run_report(
         steps = [m.step_name for m in metrics]
     stage_names = {operation: name for name, operations in PIPELINE_STAGES.items() for operation in operations}
     skipped = set(skipped_steps(db, pipeline)) if pipeline else set()
-    stages = [{"name": f"{stage_names.get(step, 'Pipeline')} · {step.replace('_', ' ')}", "operations": [step], "skipped": step in skipped}
-              for step in steps]
+    stages = []
+    for step in steps:
+        name = stage_names.get(step, "Pipeline")
+        if stages and stages[-1]["name"] == name:
+            stages[-1]["operations"].append(step)
+            stages[-1]["skipped"] = all(operation in skipped for operation in stages[-1]["operations"])
+        else:
+            stages.append({"name": name, "operations": [step], "skipped": step in skipped})
     return {
         "stages": stages,
         "run_id": run.id,

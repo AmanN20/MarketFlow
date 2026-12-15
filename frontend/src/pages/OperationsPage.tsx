@@ -1,41 +1,40 @@
 import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import "./AdminWorkspace.css";
-import ClientInstructionsPanel from "../components/ClientInstructionsPanel";
 import ConfigurationManagementPanel from "../components/ConfigurationManagementPanel";
 import LayoutApprovalPanel from "../components/LayoutApprovalPanel";
 import LineageInspectorPanel from "../components/LineageInspectorPanel";
 import MemberPopulationPanel from "../components/MemberPopulationPanel";
-import PartnerLayoutPanel from "../components/PartnerLayoutPanel";
+import AdminLayoutManagementPanel from "../components/AdminLayoutManagementPanel";
 import PipelineDesigner from "../components/PipelineDesigner";
+import PipelineRunsPage from "../components/PipelineRunsPage";
 import RunApprovalPanel from "../components/RunApprovalPanel";
 import RunMetricsPanel from "../components/RunMetricsPanel";
 import RulesetApprovalPanel from "../components/RulesetApprovalPanel";
 import RulesSandboxPanel from "../components/RulesSandboxPanel";
 import SuppressionApprovalPanel from "../components/SuppressionApprovalPanel";
 import SuppressionManagementPanel from "../components/SuppressionManagementPanel";
-import SuppressionRulesPanel from "../components/SuppressionRulesPanel";
 import RoleLayout from "../components/RoleLayout";
 import { PartnerOption } from "../types/auth";
 
 const sections = {
   Configure: [
     ["layout-management", "File layouts"], ["configuration", "Business rules"], ["postal", "Postal references"],
-    ["media-links", "Campaign media links"], ["members", "Member populations"], ["suppression", "Suppression lists"],
-    ["exclusions", "Product exclusions"], ["seeds", "SD file records"], ["instructions", "Client instructions"],
+    ["suppression", "Suppression lists"],
+    ["seeds", "SD file records"],
   ],
   Review: [["layout-approvals", "Layout approvals"], ["sandbox", "Rules sandbox"], ["ruleset-approvals", "Ruleset approvals"],
     ["suppression-approvals", "Suppression approvals"], ["run-approvals", "Run decisions"]],
-  Pipelines: [["pipeline", "Pipeline Designer"], ["run-monitoring", "Runs & downloads"], ["lineage", "Record lineage"]],
+  Pipelines: [["pipeline", "Pipeline Designer"], ["pipeline-runs", "Pipeline versions & runs"], ["run-monitoring", "Runs & downloads"], ["lineage", "Record lineage"]],
 };
 
 const destinations: Record<string, [string, string]> = {
   "layout-management": ["pipeline", "Use published file layout in pipeline"],
   configuration: ["sandbox", "Test business rules"], sandbox: ["ruleset-approvals", "Review ruleset approvals"],
   "layout-approvals": ["configuration", "Configure business rules"], "ruleset-approvals": ["postal", "Configure postal references"],
-  postal: ["media-links", "Configure campaign media links"], "media-links": ["members", "Configure member populations"],
-  members: ["suppression", "Configure suppression lists"], suppression: ["suppression-approvals", "Review suppression submissions"],
-  "suppression-approvals": ["exclusions", "Configure product exclusions"], exclusions: ["seeds", "Configure SD file records"],
+  postal: ["pipeline", "Choose references in the pipeline designer"],
+  suppression: ["suppression-approvals", "Review suppression submissions"],
+  "suppression-approvals": ["seeds", "Configure SD file records"],
   seeds: ["pipeline", "Open Pipeline Designer"], "run-approvals": ["run-monitoring", "View run status"],
   "run-monitoring": ["lineage", "Inspect record history"], lineage: ["run-monitoring", "Return to runs"],
 };
@@ -79,8 +78,8 @@ export default function OperationsPage() {
 
   function openPipelineSource(section: string) {
     const mapping: Record<string, string> = {
-      "layout-management": "layout-management", members: "members", "media-links": "media-links", seeds: "seeds",
-      postal: "postal", suppression: "suppression", exclusions: "exclusions", "run-monitoring": "run-monitoring",
+      "layout-management": "layout-management", seeds: "seeds",
+      postal: "postal", suppression: "suppression", "run-monitoring": "run-monitoring",
       configuration: "configuration",
     };
     setTab(mapping[section] || "configuration");
@@ -96,14 +95,13 @@ export default function OperationsPage() {
         <button key={id} aria-current={id === tab ? "page" : undefined} onClick={() => setTab(id)}>{label}</button>)}</nav>
       <div className="admin-panel" key={tab}>
         {tab === "pipeline" && (partnerLoadError ? <p role="alert">{partnerLoadError}</p> : partners.length ? <PipelineDesigner onConfigure={openPipelineSource} partners={partners} onRunCreated={showNewRun} /> : <p>{partnersLoaded ? "No partner access has been assigned. Ask an Admin to assign your partner scope." : "Loading your assigned partners…"}</p>)}
+        {tab === "pipeline-runs" && <PipelineRunsPage partners={partners} onRunCreated={showNewRun} />}
         {tab === "run-monitoring" && <RunMetricsPanel initialRunId={newRunId} />}
         {tab === "lineage" && <LineageInspectorPanel />}
-        {tab === "layout-management" && <PartnerLayoutPanel />}
+        {tab === "layout-management" && <AdminLayoutManagementPanel operations />}
         {(tab === "configuration" || tab === "postal") && <ConfigurationManagementPanel section={tab === "postal" ? "postal" : "rules"} partnerScopedReferences={tab === "postal"} />}
-        {["members", "media-links", "seeds"].includes(tab) && <MemberPopulationPanel seeds={tab === "seeds"} media={tab === "media-links"} partners={partners} />}
+        {tab === "seeds" && <MemberPopulationPanel seeds partners={partners} />}
         {tab === "suppression" && <SuppressionManagementPanel currentUserId={user.id} currentRole="DATA_OPS" />}
-        {tab === "exclusions" && <SuppressionRulesPanel />}
-        {tab === "instructions" && <ClientInstructionsPanel partners={partners} />}
         {tab === "layout-approvals" && <LayoutApprovalPanel currentRole="DATA_OPS" />}
         {tab === "sandbox" && <RulesSandboxPanel />}
         {tab === "ruleset-approvals" && <RulesetApprovalPanel currentRole="DATA_OPS" />}

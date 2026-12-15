@@ -5,7 +5,7 @@ PIPELINE_STAGES = {
     "File standardisation": ("FILE_STANDARDISATION",),
     "Validation": ("VALIDATION",),
     "Address hygiene": ("HYGIENE", "CASS"),
-    "Post-hygiene audit": ("NCOA", "POST_AUDIT"),
+    "NCOA move update": ("NCOA",),
     "Media link": ("MEDIA_LINK",),
     "Universe assembly": ("UNIVERSE",),
     "Member matching": ("MEMBER_MATCH",),
@@ -14,7 +14,7 @@ PIPELINE_STAGES = {
     "State filter": ("STATE_FILTER",),
     "Deduplication": ("DEDUPLICATION",),
     "Client suppression": ("CLIENT_SUPPRESSION",),
-    "SD file build": ("SEED_BUILD", "TOLERANCE"),
+    "SD file build": ("SEED_BUILD",),
     "Selection": ("SELECTION",),
     "Spoken key": ("SPOKEN_KEY",),
     "Fulfilment QC": ("FULFILMENT_QC",),
@@ -24,8 +24,8 @@ PIPELINE_STAGES = {
 # partner can still tailor the optional stages in the designer before publish.
 DEFAULT_STEPS = (
     "INTAKE", "FILE_STANDARDISATION", "VALIDATION", "HYGIENE", "CASS", "NCOA",
-    "MEDIA_LINK", "MEMBER_MATCH", "SUPPRESSION", "STATE_FILTER", "DEDUPLICATION",
-    "CLIENT_SUPPRESSION", "SEED_BUILD", "TOLERANCE", "SELECTION", "SPOKEN_KEY",
+    "MEDIA_LINK", "UNIVERSE", "MEMBER_MATCH", "PROSPECT_SPLIT", "SUPPRESSION", "STATE_FILTER", "DEDUPLICATION",
+    "CLIENT_SUPPRESSION", "SEED_BUILD", "SELECTION", "SPOKEN_KEY",
     "FULFILMENT_QC", "OUTPUT",
 )
 REQUIRED_STEPS = ("INTAKE", "SUPPRESSION", "SELECTION", "SPOKEN_KEY", "FULFILMENT_QC", "OUTPUT")
@@ -62,7 +62,6 @@ def validate_plan(steps, member_action, skipped_steps=()):
     before("HYGIENE", "CASS")
     before("HYGIENE", "NCOA")
     before("CASS", "NCOA")
-    before("NCOA", "POST_AUDIT")
     before("UNIVERSE", "MEMBER_MATCH")
     before("MEMBER_MATCH", "PROSPECT_SPLIT")
     for pre_selection in ("MEDIA_LINK", "UNIVERSE", "MEMBER_MATCH", "PROSPECT_SPLIT", "SUPPRESSION", "CLIENT_SUPPRESSION", "STATE_FILTER", "DEDUPLICATION", "SEED_BUILD"):
@@ -73,8 +72,6 @@ def validate_plan(steps, member_action, skipped_steps=()):
 
     required_dependencies = {
         "CASS": ("HYGIENE",), "NCOA": ("HYGIENE",),
-        "POST_AUDIT": ("NCOA",),
-        "UNIVERSE": ("MEMBER_MATCH", "PROSPECT_SPLIT"),
         "PROSPECT_SPLIT": ("MEMBER_MATCH",), "FULFILMENT_QC": ("SPOKEN_KEY",),
     }
     for step in steps:

@@ -28,7 +28,6 @@ from app.db.models import (
     PartnerLayout,
     ReferenceVersion,
     RulesetVersion,
-    SuppressionRule,
     ToleranceRule,
     User,
     UserPartnerAccess,
@@ -446,8 +445,6 @@ def seed_initial_data(db: Session) -> None:
             db.add(ToleranceRule(ruleset_version_id=ruleset.id, partner_id=None, step_name=step_name, metric_name="reject_rate", warn_threshold_pct=warn, stop_threshold_pct=stop))
 
     # 5. Seed Regulatory / Frequency Suppression Rules
-    if db.query(SuppressionRule).filter(SuppressionRule.ruleset_version_id == ruleset.id, SuppressionRule.product_code == "TERM_LIFE_2026").first() is None:
-        db.add(SuppressionRule(ruleset_version_id=ruleset.id, product_code="TERM_LIFE_2026", excluded_states_json=["NY", "CA"], contact_frequency_days=30))
 
     # 6. Register Synthetic Reference Files if present in storage/reference
     ref_dir = Path(settings.local_storage_path) / "reference"

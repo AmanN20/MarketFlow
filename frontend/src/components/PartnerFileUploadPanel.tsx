@@ -30,7 +30,7 @@ function prospectFilenameError(filename: string, partner: Partner | undefined, r
   return null;
 }
 
-export default function PartnerFileUploadPanel({ allowSuppressionSelection = false, onRunCreated, fixedPartnerId, allowedCampaignIds, onConfigureLayout, compact = false, layoutId, canRun = true }: { layoutId?:number; canRun?:boolean; compact?: boolean; onConfigureLayout?:()=>void; fixedPartnerId?: number; allowedCampaignIds?:number[]; allowSuppressionSelection?: boolean; onRunCreated?: (runId: string) => void }) {
+export default function PartnerFileUploadPanel({ allowSuppressionSelection = false, onRunCreated, fixedPartnerId, allowedCampaignIds, onConfigureLayout, compact = false, layoutId, canRun = true, pipelineVersionId }: { layoutId?:number; canRun?:boolean; compact?: boolean; onConfigureLayout?:()=>void; fixedPartnerId?: number; allowedCampaignIds?:number[]; allowSuppressionSelection?: boolean; onRunCreated?: (runId: string) => void; pipelineVersionId?: number }) {
   const [partners, setPartners] = useState<Partner[]>([]);
   const [partnerId, setPartnerId] = useState("");
   const [campaignId, setCampaignId] = useState("");
@@ -49,6 +49,8 @@ export default function PartnerFileUploadPanel({ allowSuppressionSelection = fal
   const [suppressionLists, setSuppressionLists] = useState<SuppressionList[]>([]);
   const [selectedListIds, setSelectedListIds] = useState<Set<number>>(new Set());
   const [listsReady, setListsReady] = useState(!allowSuppressionSelection);
+  const [s3Files, setS3Files] = useState<{key:string;name:string}[]>([]);
+  const [s3Key, setS3Key] = useState("");
 
   function allowedCampaigns(campaigns: Campaign[]) {
     return allowedCampaignIds === undefined ? campaigns : campaigns.filter(campaign => allowedCampaignIds.includes(campaign.id));
@@ -70,6 +72,13 @@ export default function PartnerFileUploadPanel({ allowSuppressionSelection = fal
       })
       .catch((reason) => setError(reason.message));
   }, [fixedPartnerId, allowedCampaignIds]);
+
+  useEffect(() => {
+    if (!partnerId) return;
+    fetch(`/api/v1/runs/s3-sources?partner_id=${partnerId}`, {headers:{Authorization:`Bearer ${sessionStorage.getItem("mf_token")||""}`}})
+      .then(async response => {const body=await response.json(); if(!response.ok) throw new Error(body.detail||"Could not list S3 files."); setS3Files(body);})
+      .catch(()=>setS3Files([]));
+  }, [partnerId]);
 
   useEffect(() => {
     if (!allowSuppressionSelection) return;
@@ -143,6 +152,7 @@ export default function PartnerFileUploadPanel({ allowSuppressionSelection = fal
     form.append("partner_id", targetPartnerId);
     form.append("received_date", targetReceivedDate);
     if (compact && layoutId) form.append("layout_id", String(layoutId));
+    if (pipelineVersionId) form.append("pipeline_version_id", String(pipelineVersionId));
     try {
       const response = await fetch("/api/v1/runs/inspect-layout", { method: "POST", headers: { Authorization: `Bearer ${sessionStorage.getItem("mf_token") || ""}` }, body: form });
       const data = await response.json();
@@ -188,6 +198,7 @@ export default function PartnerFileUploadPanel({ allowSuppressionSelection = fal
     form.append("product_code", productCode);
     form.append("received_date", receivedDate);
     form.append("layout_id", selectedLayoutId);
+    if (pipelineVersionId) form.append("pipeline_version_id", String(pipelineVersionId));
     if (allowSuppressionSelection) form.append("suppression_list_ids", JSON.stringify(optionalLists.filter((item) => selectedListIds.has(item.id)).map((item) => item.id)));
     try {
       const response = await fetch("/api/v1/runs/upload", { method: "POST", headers: { Authorization: `Bearer ${sessionStorage.getItem("mf_token") || ""}` }, body: form });
@@ -200,6 +211,19 @@ export default function PartnerFileUploadPanel({ allowSuppressionSelection = fal
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Upload failed");
     } finally { setBusy(false); }
+  }
+
+  async function chooseS3File() {
+    if (!s3Key || !partnerId) return;
+    setBusy(true); setError("");
+    try {
+      const response = await fetch(`/api/v1/runs/s3-source?partner_id=${partnerId}&key=${encodeURIComponent(s3Key)}`, {headers:{Authorization:`Bearer ${sessionStorage.getItem("mf_token")||""}`}});
+      if (!response.ok) {const body=await response.json(); throw new Error(body.detail||"Could not retrieve S3 file.");}
+      const blob=await response.blob();
+      const remoteFile=new File([blob], s3Key.split("/").pop()||"input.csv", {type:blob.type});
+      await previewLayout(remoteFile, partnerId);
+    } catch (reason) {setError(reason instanceof Error?reason.message:"Could not retrieve S3 file.");}
+    finally {setBusy(false);}
   }
 
   return (
@@ -220,7 +244,8 @@ export default function PartnerFileUploadPanel({ allowSuppressionSelection = fal
             <label style={labelStyle}>Campaign<select value={campaignId} onChange={(event) => { const value=event.target.value; const selected=selectableCampaigns.find(campaign=>String(campaign.id)===value); setCampaignId(value); setSelectedProduct(selected?.product_code||""); }} style={inputStyle} required><option value="">Select campaign</option>{selectableCampaigns.map((campaign) => <option key={campaign.id} value={campaign.id}>{campaign.name}</option>)}</select></label>
             <label style={labelStyle}>Product<select value={productCode} onChange={(event) => setSelectedProduct(event.target.value)} style={inputStyle} required><option value="">Select product</option>{products.map((product) => <option key={product} value={product}>{product}</option>)}</select></label>
             <label style={labelStyle}>Received date<input type="date" max={todayIso} value={receivedDate} onChange={(event) => { const value = event.target.value; setReceivedDate(value); if (file) void previewLayout(file, partnerId, value); }} style={inputStyle} required /><span style={fieldHint}>The date the partner file was received. This date must appear in the filename.</span></label>
-            <label style={labelStyle}>Partner file<span style={fieldHint}>Required filename: <strong>{requiredFilenamePattern}</strong></span><input id="partner-file-input" type="file" disabled={busy} accept=".csv,.xlsx" onChange={(event) => { const chosen = event.target.files?.[0] || null; if (compact) setFile(chosen); else void previewLayout(chosen); }} style={fileInputStyle} required />{file ? <span style={fileNameStyle}>{file.name} — {layoutPreview ? "headers inspected" : error ? "file rejected" : compact && !layoutId ? "choose a layout to check headers" : "inspecting headers..."}</span> : <span style={fieldHint}>CSV or XLSX. Filename date must equal the received date.</span>}</label>
+            <label style={labelStyle}>Partner file<span style={fieldHint}>Required filename: <strong>{requiredFilenamePattern}</strong></span><input id="partner-file-input" type="file" disabled={busy} accept=".csv,.xlsx" onChange={(event) => { const chosen = event.target.files?.[0] || null; if (compact) setFile(chosen); else void previewLayout(chosen); }} style={fileInputStyle} />{file ? <span style={fileNameStyle}>{file.name} — {layoutPreview ? "headers inspected" : error ? "file rejected" : compact && !layoutId ? "choose a layout to check headers" : "inspecting headers..."}</span> : <span style={fieldHint}>CSV or XLSX. Filename date must equal the received date.</span>}</label>
+            {!compact && <label style={labelStyle}>Or choose a file from S3<select value={s3Key} onChange={event=>setS3Key(event.target.value)} style={inputStyle}><option value="">Select an S3 landing file</option>{s3Files.map(item=><option key={item.key} value={item.key}>{item.name}</option>)}</select><button type="button" disabled={!s3Key||busy} onClick={()=>void chooseS3File()} style={secondaryButtonStyle}>Load selected S3 file</button>{s3Files.length===0&&<span style={fieldHint}>No CSV/XLSX files found in this partner's configured S3 landing folder.</span>}</label>}
           </div>
         </fieldset>
         {file && layoutPreview && <fieldset style={fieldsetStyle}>

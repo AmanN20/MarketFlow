@@ -60,9 +60,11 @@ export default function SuppressionManagementPanel({ currentUserId, currentRole 
     return () => window.removeEventListener("marketflow:suppression-request-decided", handleDecision);
   }, [currentUserId]);
 
-  const sourceOptions = activeLists.filter((item) => item.ref_type === type && (item.product_code === null || item.product_code === productCode));
+  const sourceOptions = activeLists.filter((item) => item.ref_type === type && (item.product_code === null || item.product_code === productCode)
+    && (!(["POLICYHOLDERS", "PRIOR_RESPONDERS"].includes(type)) || item.partner_id == null || String(item.partner_id) === partnerId));
   const globalDataset = type === "DECEASED" || type === "DO_NOT_MAIL";
   const clientDataset = type === "CLIENT_SUPPRESSION";
+  const partnerScopedDataset = clientDataset || type === "POLICYHOLDERS" || type === "PRIOR_RESPONDERS";
 
   async function upload(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
@@ -71,7 +73,7 @@ export default function SuppressionManagementPanel({ currentUserId, currentRole 
     try {
       const body = new FormData();
       body.append("file", file);
-      if (clientDataset) {
+      if (partnerScopedDataset) {
         if (!partnerId) throw new Error("Select the partner that owns this list.");
         body.append("partner_id", partnerId);
       }
@@ -80,7 +82,7 @@ export default function SuppressionManagementPanel({ currentUserId, currentRole 
       const response = await fetch(`/api/v1/reference-data/${type}/upload`, { method: "POST", headers: headers(), body });
       if (!response.ok) throw new Error(await response.text());
       const result = await response.json();
-      const scope = clientDataset ? partners.find((item) => String(item.id) === partnerId)?.name || "selected partner" : productCode || "all products";
+      const scope = partnerScopedDataset ? partners.find((item) => String(item.id) === partnerId)?.name || "selected partner" : productCode || "all products";
       setMessage(`${result.dataset_name} v${result.version_number} for ${scope} submitted for ${currentRole === "ADMIN" ? "Operations" : "Admin"} approval.`);
       window.dispatchEvent(new Event("marketflow:suppression-request-submitted"));
       await refresh();
@@ -91,12 +93,13 @@ export default function SuppressionManagementPanel({ currentUserId, currentRole 
   async function createFromDatabase() {
     setError(""); setMessage("");
     if (!sourceId) return setError("Choose an approved database list to copy.");
+    if (partnerScopedDataset && !partnerId) return setError("Choose the partner that owns this optional suppression list.");
     if (!globalDataset && !listName.trim()) return setError("Enter a name for the new list.");
     setBusy(true);
     try {
       const response = await fetch("/api/v1/suppression-lists/from-database", {
         method: "POST", headers: { ...headers(), "Content-Type": "application/json" },
-        body: JSON.stringify({ source_reference_version_id: Number(sourceId), dataset_name: globalDataset ? "GLOBAL" : listName.trim(), product_code: globalDataset ? null : productCode || null }),
+        body: JSON.stringify({ source_reference_version_id: Number(sourceId), dataset_name: globalDataset ? "GLOBAL" : listName.trim(), product_code: globalDataset ? null : productCode || null, partner_id: partnerScopedDataset ? Number(partnerId) : null }),
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result.detail || "Could not save the database list.");
@@ -119,12 +122,12 @@ export default function SuppressionManagementPanel({ currentUserId, currentRole 
       <label style={label}>Dataset<select value={type} onChange={(event) => { setType(event.target.value as SuppressionType); setSourceId(""); if (["DECEASED", "DO_NOT_MAIL", "CLIENT_SUPPRESSION"].includes(event.target.value)) setProductCode(""); if (event.target.value === "CLIENT_SUPPRESSION") setSourceMode("upload"); }} style={input}>
         {TYPES.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
       </select></label>
-      {clientDataset && <label style={label}>Partner<select value={partnerId} onChange={(event) => setPartnerId(event.target.value)} style={input}><option value="">Select partner</option>{partners.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>}
+      {partnerScopedDataset && <label style={label}>Partner<select value={partnerId} onChange={(event) => setPartnerId(event.target.value)} style={input}><option value="">Select partner</option>{partners.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>}
       {!globalDataset && <label style={label}>List name<input value={listName} onChange={(event) => setListName(event.target.value)} maxLength={120} placeholder={sourceMode === "database" ? "Name this database list" : "Defaults to file name"} style={input} /></label>}
       {!globalDataset && !clientDataset && <label style={label}>Product scope<select value={productCode} onChange={(event) => { setProductCode(event.target.value); setSourceId(""); }} style={input}>
         <option value="">All products</option>{products.map((code) => <option key={code} value={code}>{code}</option>)}
       </select></label>}
-      {sourceMode === "upload" && <label style={uploadButton}>Upload file<input type="file" accept=".csv,.parquet,.xlsx" disabled={clientDataset && !partnerId} onChange={(event) => void upload(event)} style={{ display: "none" }} /></label>}
+      {sourceMode === "upload" && <label style={uploadButton}>Upload file<input type="file" accept=".csv,.parquet,.xlsx" disabled={partnerScopedDataset && !partnerId} onChange={(event) => void upload(event)} style={{ display: "none" }} /></label>}
     </div>
     {sourceMode === "database" && <div style={{ display: "grid", gap: 10, marginTop: 12 }}><label style={label}>Approved database source<select value={sourceId} onChange={(event) => setSourceId(event.target.value)} style={input}><option value="">Select a source list</option>{sourceOptions.map((item) => <option key={item.id} value={item.id}>{item.dataset_name || "Legacy list"} · v{item.version_number} · {item.record_count} rows · {item.product_code || "All products"}</option>)}</select>{sourceOptions.length === 0 && <span style={hint}>No approved database source is available for this dataset and product.</span>}</label><button type="button" disabled={busy} onClick={() => void createFromDatabase()} style={{ ...actionButton, justifySelf: "start" }}>{busy ? "Saving..." : "Save database list"}</button></div>}
     <p style={hint}>{TYPES.find((item) => item.value === type)?.description} {globalDataset ? "This global dataset applies to every new run. Upload a complete replacement or copy the approved database source; the previous version remains available for historical runs." : "Use the same list name for a new version, or a different name for another optional list."}</p>

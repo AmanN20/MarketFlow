@@ -5,7 +5,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.security import enforce_partner_scope, require_roles
-from app.db.models import ClientInstructions, SeedAddressFile, MediaLinkTable, MemberPopulation, Campaign, PartnerLayout, PipelineConfiguration, SuppressionRule, ToleranceRule, Partner, PipelineVersion, PipelineWidget, ReferenceVersion, RulesetVersion, User, WidgetRelease
+from app.db.models import ClientInstructions, SeedAddressFile, MemberPopulation, Campaign, PartnerLayout, PipelineConfiguration, ToleranceRule, Partner, PipelineVersion, PipelineWidget, ReferenceVersion, RulesetVersion, User, WidgetRelease
 from app.db.session import get_db
 from app.services.widget_library import TEMPLATES, bound_widgets, catalog, resolve_widgets, serialize_widget, validate_settings
 from app.services.file_intake import policy_for
@@ -15,23 +15,42 @@ from app.services.audit import log_audit
 from app.services.rulesets import published_ruleset_for
 from app.services.pipeline_stages import DEFAULT_STEPS, REQUIRED_STEPS, PIPELINE_STAGES, validate_plan
 from app.services.pipelines import latest, skipped_steps, stage_settings
-from app.services.reference_scope import client_suppression_owner
+from app.services.storage import storage_client
+from app.services.reference_scope import client_suppression_owner, suppression_owner_partner_id
 from app.services.state_codes import STATE_NAME_TO_CODE
 
 router = APIRouter(prefix="/api/v1/pipelines", tags=["Pipelines"])
 
 
 def editor_settings(db, version):
-    """Hide the retired standalone match-key stage while carrying its rules into Member Match."""
+    """Hide retired standalone stages while preserving their active settings."""
     settings = stage_settings(db, version)
     legacy = settings.pop("MATCH_KEY", None)
     if legacy and legacy.get("ruleset_id") and not settings.get("MEMBER_MATCH", {}).get("ruleset_id"):
         settings.setdefault("MEMBER_MATCH", {})["ruleset_id"] = legacy["ruleset_id"]
+    settings.pop("POST_AUDIT", None)
+    settings.pop("TOLERANCE", None)
+    fulfilment = settings.get("FULFILMENT_QC")
+    if fulfilment:
+        fulfilment.pop("expected_quantity", None)
+        fulfilment.pop("count_tolerance", None)
     return settings
 
 
 def editor_steps(steps):
-    return [step for step in steps if step != "MATCH_KEY"]
+    return [step for step in steps if step not in {"MATCH_KEY", "POST_AUDIT", "TOLERANCE"}]
+
+
+def designer_steps(steps):
+    """Restore the member universe flow in existing editable pipelines."""
+    result = editor_steps(steps)
+    if "UNIVERSE" not in result:
+        anchor = "MEMBER_MATCH" if "MEMBER_MATCH" in result else "PROSPECT_SPLIT" if "PROSPECT_SPLIT" in result else "SELECTION"
+        result.insert(result.index(anchor) if anchor in result else len(result) - 1, "UNIVERSE")
+    if "PROSPECT_SPLIT" not in result:
+        anchor = "MEMBER_MATCH" if "MEMBER_MATCH" in result else "UNIVERSE"
+        result.insert(result.index(anchor) + 1, "PROSPECT_SPLIT")
+    return result
 
 
 class Plan(BaseModel):
@@ -41,6 +60,16 @@ class Plan(BaseModel):
     skipped_steps: list[str] = Field(default_factory=list)
     stage_settings: dict[str, dict] | None = None
     widgets: dict[str, int] = Field(default_factory=dict)
+
+
+def s3_postal_objects(ref_type):
+    if storage_client.backend != "s3":
+        return []
+    try:
+        prefix = f"reference/{ref_type.lower()}"
+        return sorted(key for key in storage_client.list_keys(prefix) if key.lower().endswith((".csv", ".parquet")))
+    except Exception:
+        return []
 
 
 def state(db, partner_id):
@@ -54,18 +83,19 @@ def state(db, partner_id):
     suppression_types = {"DECEASED", "DO_NOT_MAIL", "PRIOR_RESPONDERS", "POLICYHOLDERS"}
     visible_references = [r for r in refs if (
         (r.ref_type == "CLIENT_SUPPRESSION" and client_suppression_owner(db, r) == partner_id)
-        or (r.ref_type in suppression_types and (r.product_code is None or r.product_code in products))
+        or (r.ref_type in suppression_types and suppression_owner_partner_id(db, r) in {None, partner_id} and (r.product_code is None or r.product_code in products))
         or (r.ref_type in {"CASS", "NCOA"} and r.partner_id in {None, partner_id})
         or r.ref_type not in suppression_types | {"CLIENT_SUPPRESSION", "CASS", "NCOA"}
     )]
     csi = db.query(ClientInstructions).filter_by(partner_id=partner_id,status="PUBLISHED").order_by(ClientInstructions.id.desc()).first()
+    current_steps = designer_steps(current.steps) if current else DEFAULT_STEPS
+    needs_migration = bool(current and current_steps != editor_steps(current.steps))
     return {"stages": [{"name": name, "operations": ops} for name, ops in PIPELINE_STAGES.items()],
-            "required_steps": REQUIRED_STEPS, "stage_settings": editor_settings(db, current), "skipped_steps": [s for s in skipped_steps(db, current) if s != "MATCH_KEY"], "library": [serialize_widget(w) for w in catalog(db, partner_id) if w.step != "MATCH_KEY"],
-            "widgets": {step: w.id for step, w in bound_widgets(db, current.id).items() if step != "MATCH_KEY"} if current else {},
+            "required_steps": REQUIRED_STEPS, "stage_settings": editor_settings(db, current), "skipped_steps": [s for s in skipped_steps(db, current) if s not in {"MATCH_KEY", "POST_AUDIT", "TOLERANCE"}], "library": [serialize_widget(w) for w in catalog(db, partner_id) if w.step not in {"MATCH_KEY", "POST_AUDIT", "TOLERANCE"}],
+            "widgets": {step: w.id for step, w in bound_widgets(db, current.id).items() if step not in {"MATCH_KEY", "POST_AUDIT", "TOLERANCE"}} if current else {},
             "configuration": {
                 "client_instructions": {"version": csi.id, **csi.flags} if csi else {},
                 "seed_files": [{"id": x.id, "filename": x.filename, "rows": x.record_count} for x in db.query(SeedAddressFile.id, SeedAddressFile.filename, SeedAddressFile.record_count).filter_by(partner_id=partner_id, status="PUBLISHED").order_by(SeedAddressFile.id.desc())],
-                "media_links": [{"id": x.id, "filename": x.filename, "rows": x.record_count} for x in db.query(MediaLinkTable.id, MediaLinkTable.filename, MediaLinkTable.record_count).filter_by(partner_id=partner_id, status="PUBLISHED").order_by(MediaLinkTable.id.desc())],
                 "member_populations": [{"id": x.id, "filename": x.filename, "rows": x.record_count} for x in db.query(MemberPopulation.id, MemberPopulation.filename, MemberPopulation.record_count).filter_by(partner_id=partner_id, status="PUBLISHED").order_by(MemberPopulation.id.desc())],
                 "hygiene_defaults": {"prefixes": hygiene.DEFAULT_PREFIXES, "suffixes": hygiene.DEFAULT_SUFFIXES,
                     "directionals": hygiene.DEFAULT_DIRECTIONALS, "street_abbreviations": hygiene.DEFAULT_STREET_ABBREVIATIONS,
@@ -84,17 +114,15 @@ def state(db, partner_id):
                                for t in db.query(ToleranceRule).filter_by(ruleset_version_id=rules.id).filter(
                                    (ToleranceRule.partner_id == partner_id) | ToleranceRule.partner_id.is_(None))
                                .order_by(ToleranceRule.id.desc())] if rules else [],
-                "exclusions": [{"product": x.product_code, "states": x.excluded_states_json, "days": x.contact_frequency_days}
-                               for x in db.query(SuppressionRule).filter_by(ruleset_version_id=rules.id).filter(
-                                   SuppressionRule.product_code.in_(products))] if rules else [],
                 "rulesets": [{"id": r.id, "version": r.version_number, "partner_id": r.partner_id, "section_key": r.section_key or "ALL", "display_name": f"{r.partner.name} v{r.version_number}" if r.partner else f"Global v{r.version_number}", "tolerance_rules": [{"partner_id": t.partner_id, "step_name": t.step_name, "metric_name": t.metric_name, "warn_threshold_pct": t.warn_threshold_pct, "stop_threshold_pct": t.stop_threshold_pct} for t in db.query(ToleranceRule).filter_by(ruleset_version_id=r.id).all()], "VALIDATION": r.validation_rules_json, "POST_AUDIT": r.validation_rules_json,
                              "HYGIENE": r.hygiene_rules_json, "MATCH_KEY": r.match_key_config_json,
                              "DEDUPLICATION": r.match_key_config_json, "SELECTION": r.scoring_config_json} for r in db.query(RulesetVersion).filter(RulesetVersion.status == "PUBLISHED", (RulesetVersion.partner_id == partner_id) | RulesetVersion.partner_id.is_(None)).order_by(RulesetVersion.version_number.desc())],
                 "ruleset": rules.version_number if rules else None,
-                "references": [{"id": r.id, "type": r.ref_type, "product": r.product_code, "partner_id": client_suppression_owner(db, r) if r.ref_type == "CLIENT_SUPPRESSION" else r.partner_id, "rows": r.record_count, "file": r.original_file_name, "name": r.dataset_name,
+                "references": [{"id": r.id, "type": r.ref_type, "product": r.product_code, "partner_id": client_suppression_owner(db, r) if r.ref_type == "CLIENT_SUPPRESSION" else suppression_owner_partner_id(db, r) if r.ref_type in suppression_types else r.partner_id, "rows": r.record_count, "file": r.original_file_name, "name": r.dataset_name,
                                 "version": r.version_number} for r in visible_references],
+                "s3_references": {"CASS": s3_postal_objects("CASS"), "NCOA": s3_postal_objects("NCOA")},
             }, "id": current.id if current else None, "published_id": published.id if published else None,
-            "status": current.status if current else "DEFAULT", "steps": editor_steps(current.steps) if current else DEFAULT_STEPS,
+            "status": current.status if current else "DEFAULT", "steps": current_steps, "needs_migration": needs_migration,
             "member_action": current.member_action if current else "classify"}
 
 
@@ -111,9 +139,10 @@ def pipeline_history(partner_id: int, user: User = Depends(require_roles("ADMIN"
     enforce_partner_scope(user, partner_id)
     if not db.get(Partner, partner_id):
         raise HTTPException(404, "Partner not found")
-    versions = db.query(PipelineVersion).filter_by(partner_id=partner_id).order_by(PipelineVersion.id.desc()).all()
-    return [{"id": v.id, "status": v.status, "steps": editor_steps(v.steps), "member_action": v.member_action,
-             "stage_settings": editor_settings(db, v), "skipped_steps": [s for s in skipped_steps(db, v) if s != "MATCH_KEY"]} for v in versions]
+    partner = db.get(Partner, partner_id)
+    versions = db.query(PipelineVersion).filter_by(partner_id=partner_id).order_by(PipelineVersion.id.asc()).all()
+    return [{"id": v.id, "version_number": index, "name": f"{partner.name} v{index}", "status": v.status, "steps": editor_steps(v.steps), "member_action": v.member_action,
+             "stage_settings": editor_settings(db, v), "skipped_steps": [s for s in skipped_steps(db, v) if s not in {"MATCH_KEY", "POST_AUDIT", "TOLERANCE"}]} for index, v in enumerate(versions, start=1)]
 
 
 def validate_stage(db, partner_id, step, settings, *, draft=False):
@@ -122,10 +151,23 @@ def validate_stage(db, partner_id, step, settings, *, draft=False):
             ruleset = db.get(RulesetVersion, settings[key]) if type(settings[key]) is int else None
             if ruleset and ruleset.partner_id not in (None, partner_id):
                 raise ValueError("Select a ruleset published for this partner or a global ruleset.")
-    if step in {"CASS", "NCOA"} and settings.get("reference_id") is not None:
-        reference = db.get(ReferenceVersion, settings["reference_id"]) if type(settings["reference_id"]) is int else None
-        if not reference or reference.ref_type != step or reference.status != "PUBLISHED" or not reference.is_active or reference.partner_id not in (None, partner_id):
-            raise ValueError("Select an active postal reference published globally or for this partner.")
+            if key == "ruleset_id" and step in {"MEMBER_MATCH", "DEDUPLICATION"} and ruleset and (ruleset.status != "PUBLISHED" or ruleset.section_key not in {"MATCHING", "ALL"}):
+                raise ValueError("Select a published matching ruleset for the match key.")
+    if step in {"CASS", "NCOA"}:
+        s3_key = settings.get("reference_s3_key")
+        reference_id = settings.get("reference_id")
+        if s3_key and reference_id is not None:
+            raise ValueError("Choose either a registered reference or an S3 object, not both.")
+        if s3_key:
+            prefix = f"reference/{step.lower()}/"
+            if not isinstance(s3_key, str) or not s3_key.startswith(prefix) or not s3_key.lower().endswith((".csv", ".parquet")):
+                raise ValueError(f"Choose a CSV or Parquet S3 object under {prefix}.")
+            if storage_client.backend != "s3" or s3_key not in s3_postal_objects(step):
+                raise ValueError("The selected postal reference is not available in S3.")
+        elif reference_id is not None:
+            reference = db.get(ReferenceVersion, reference_id) if type(reference_id) is int else None
+            if not reference or reference.ref_type != step or reference.status != "PUBLISHED" or not reference.is_active or reference.partner_id not in (None, partner_id):
+                raise ValueError("Select an active postal reference published globally or for this partner.")
     files = {"UNIVERSE": (MemberPopulation, "population_id"), "SEED_BUILD": (SeedAddressFile, "seed_id")}
     if step in files:
         if step == "SEED_BUILD" and not settings:
@@ -174,21 +216,23 @@ def validate_stage(db, partner_id, step, settings, *, draft=False):
             raise ValueError("Choose one campaign for the Media link stage.")
         if not db.query(Campaign.id).filter_by(id=campaign_id, partner_id=partner_id).first():
             raise ValueError("Select a campaign that belongs to this partner.")
-        media_id = settings.get("media_id")
-        if media_id is not None and (type(media_id) is not int or not db.query(MediaLinkTable.id).filter_by(
-            id=media_id, partner_id=partner_id, status="PUBLISHED").first()):
-            raise ValueError("Select a published media table for this partner.")
     elif step == "INTAKE" and settings:
         lid = settings.get("layout_id")
         if set(settings) != {"layout_id"} or type(lid) is not int or not db.query(PartnerLayout.id).filter_by(
             id=lid, partner_id=partner_id).first():
             raise ValueError("Select an approved layout for this partner.")
+    elif step == "STATE_FILTER":
+        validate_settings(db, step, settings)
+        campaign_id = settings.get("campaign_id")
+        if campaign_id is not None and (type(campaign_id) is not int or not db.query(Campaign.id).filter_by(id=campaign_id, partner_id=partner_id).first()):
+            raise ValueError("Select a campaign that belongs to this partner.")
     elif step == "SUPPRESSION":
         validate_settings(db, step, settings)
         selected_ids = settings.get("list_ids", [])
         products = {code for (code,) in db.query(Campaign.product_code).filter_by(partner_id=partner_id).all()}
         selected = db.query(ReferenceVersion).filter(ReferenceVersion.id.in_(selected_ids)).all() if selected_ids else []
-        if any(ref.product_code is not None and ref.product_code not in products for ref in selected):
+        if any((ref.product_code is not None and ref.product_code not in products)
+               or suppression_owner_partner_id(db, ref) not in {None, partner_id} for ref in selected):
             raise ValueError("Select suppression lists available to this partner's campaigns.")
     elif step == "CLIENT_SUPPRESSION":
         validate_settings(db, step, settings)
@@ -238,7 +282,11 @@ def write_pipeline(partner_id: int, action: Literal["draft", "validate", "publis
                 release = db.get(WidgetRelease, widget_id)
                 if not release or release.partner_id not in (None, partner_id) or release.status != "PUBLISHED" or release.step != step or step not in plan.steps:
                     raise ValueError("Choose a published stage version for this partner.")
-                if release.partner_id and release.settings != plan.stage_settings.get(step, {}):
+                release_settings = dict(release.settings)
+                if step == "FULFILMENT_QC":
+                    release_settings.pop("expected_quantity", None)
+                    release_settings.pop("count_tolerance", None)
+                if release.partner_id and release_settings != plan.stage_settings.get(step, {}):
                     raise ValueError("The selected stage version differs from its published settings.")
                 widgets[step] = release
         else:
@@ -246,6 +294,10 @@ def write_pipeline(partner_id: int, action: Literal["draft", "validate", "publis
             for step, release in widgets.items():
                 if step not in plan.skipped_steps:
                     validate_stage(db, partner_id, step, release.settings, draft=action == "draft")
+        if action != "draft" and "STATE_FILTER" in plan.steps and ("MEDIA_LINK" not in plan.steps or "MEDIA_LINK" in plan.skipped_steps):
+            state_filter_settings = (plan.stage_settings or {}).get("STATE_FILTER", {}) or getattr(widgets.get("STATE_FILTER"), "settings", {})
+            if not state_filter_settings.get("campaign_id"):
+                raise ValueError("Choose a campaign in the State filter when Media link is not in the pipeline.")
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     if action == "validate":
@@ -277,7 +329,7 @@ def save_widget(partner_id: int, action: Literal["draft", "publish"], data: Widg
     enforce_partner_scope(user, partner_id)
     if not db.query(Partner).filter_by(id=partner_id).with_for_update().first():
         raise HTTPException(404, "Partner not found")
-    if data.step not in TEMPLATES or data.step == "MATCH_KEY" or not data.name.strip():
+    if data.step not in TEMPLATES or data.step in {"MATCH_KEY", "TOLERANCE"} or not data.name.strip():
         raise HTTPException(422, "Choose a supported implementation and a widget name.")
     if action == "publish":
         try:

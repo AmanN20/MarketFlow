@@ -37,7 +37,7 @@ from app.services.hygiene import standardize_records
 from app.services.cass import process_cass_records
 from app.services.ncoa import process_ncoa_records
 from app.services.match_key import generate_match_key
-from app.services.suppression import find_configured_exclusions, find_suppression_reasons
+from app.services.suppression import find_suppression_reasons
 
 router = APIRouter(prefix="/api/v1/sandbox", tags=["Rules Sandbox"])
 
@@ -222,7 +222,6 @@ def _simulate(db: Session, run: Run, rules: SandboxSimulationRequest, frame: pl.
     eligible = []
     for key, (row, _) in survivors.items():
         reasons = find_suppression_reasons(db, row, partner_id=run.partner_id, reference_version_ids=run.reference_version_ids or {}, product_code=run.product_code or campaign.product_code)
-        reasons += [reason for reason, _ in find_configured_exclusions(db, row, ruleset_version_id=run.ruleset_version_id, product_code=run.product_code or campaign.product_code, as_of=run.received_date)]
         if target_states and str(row.get("state") or "").strip().upper() not in target_states:
             reasons.append("SUPP_CAMPAIGN_STATE_OUTSIDE_TARGET")
         if not reasons:

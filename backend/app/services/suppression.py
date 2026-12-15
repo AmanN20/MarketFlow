@@ -9,7 +9,7 @@ from datetime import date
 from sqlalchemy.orm import Session
 from sqlalchemy import false
 
-from app.db.models import Campaign, ClientSuppressionRecord, DeceasedRecord, DoNotMailRecord, InactiveBankCustomer, Policyholder, PriorResponder, ProspectRecord, RecordLineage, ReferenceVersion, Run, RunStepMetric, SuppressionRule
+from app.db.models import Campaign, ClientSuppressionRecord, DeceasedRecord, DoNotMailRecord, InactiveBankCustomer, Policyholder, PriorResponder, ProspectRecord, RecordLineage, ReferenceVersion, Run, RunStepMetric
 from app.services.reference_scope import pinned_keys_for
 from app.services.tolerance import evaluate_run_tolerances
 
@@ -104,34 +104,6 @@ def find_suppression_reasons(
     return reasons
 
 
-def find_configured_exclusions(
-    db: Session,
-    record: Mapping[str, object],
-    *,
-    ruleset_version_id: int,
-    product_code: str,
-    as_of: str,
-) -> list[tuple[str, int]]:
-    """Return configured state/product/cooldown reasons with rule IDs."""
-    rules = db.query(SuppressionRule).filter(
-        SuppressionRule.ruleset_version_id == ruleset_version_id,
-        SuppressionRule.product_code == product_code,
-    ).all()
-    state = str(record.get("state") or "").strip().upper()
-    run_date = _parse_date(as_of)
-    last_mailed = _parse_date(record.get("last_mailed_date"))
-    reasons: list[tuple[str, int]] = []
-    for rule in rules:
-        excluded_states = {str(value).strip().upper() for value in (rule.excluded_states_json or [])}
-        if state and state in excluded_states:
-            reasons.append(("SUPP_STATE_EXCLUDED", rule.id))
-        if run_date and last_mailed:
-            days_since_mail = (run_date - last_mailed).days
-            if 0 <= days_since_mail < rule.contact_frequency_days:
-                reasons.append(("SUPP_CONTACT_FREQ", rule.id))
-    return reasons
-
-
 def _record_values(record: ProspectRecord) -> dict[str, object]:
     return {
         "first_name": record.first_name,
@@ -185,15 +157,8 @@ def suppress_run(db: Session, *, run_id: str, partner_id: int) -> SuppressionSum
             product_code=run.product_code or campaign.product_code,
             matched_reference_versions=matched_versions,
         )
-        configured_reasons = find_configured_exclusions(
-            db,
-            record_values,
-            ruleset_version_id=run.ruleset_version_id,
-            product_code=run.product_code or campaign.product_code,
-            as_of=run.received_date,
-        )
-        reasons = list_reasons + [reason for reason, _ in configured_reasons]
-        rule_ids = [rule_id for _, rule_id in configured_reasons]
+        reasons = list_reasons
+        rule_ids = []
         record.final_step = "SUPPRESSION"
         if reasons:
             suppressed_count += 1

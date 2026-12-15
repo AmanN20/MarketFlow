@@ -136,6 +136,8 @@ function PipelineWaterfall({ run, stages }: { run: Run; stages: RunReport["stage
   const [expanded, setExpanded] = useState<string | null>(null);
   const currentIndex = Math.max(0, stages.findIndex(stage=>stage.operations.includes(run.current_step)));
   const terminal = run.status === "COMPLETED";
+  const selectedStage=stages.find(stage=>stage.operations.join("+")===expanded);
+  const selectedRecords=selectedStage?records.filter(record=>selectedStage.operations.includes(record.final_step)):[];
   const progress = terminal ? 100 : Math.round((currentIndex / (Math.max(1, stages.length - 1))) * 100);
   useEffect(() => {
     const authToken = sessionStorage.getItem("mf_token") || "";
@@ -151,13 +153,13 @@ function PipelineWaterfall({ run, stages }: { run: Run; stages: RunReport["stage
       const done = terminal || index < currentIndex || Boolean(stage.skipped);
       const current = !terminal && !stage.skipped && index === currentIndex;
       const failed = run.status === "FAILED" && current;
-      const affected = records.filter((record) => stage.operations.includes(record.final_step));
-      const isExpanded = expanded === stage.name;
-      return <div key={stage.name} style={stageItem}>
-        <button type="button" onClick={() => setExpanded(isExpanded ? null : stage.name)} style={stageButton}><div style={stageDot(done, current, failed)}>{stage.skipped ? "–" : done ? "✓" : index + 1}</div><span style={{ ...stageLabel, fontWeight: current ? 700 : 500 }}>{stage.name}{stage.skipped ? " · skipped" : ""}</span><small style={stageCount}>{affected.length ? `${affected.length} record${affected.length === 1 ? "" : "s"}` : ""}</small></button>
-        {isExpanded && <div style={stageDetails}>{affected.length ? affected.slice(0, 100).map((record) => <div key={record.record_id} style={recordRow}><strong>Row {record.input_row}</strong><span>{record.status}</span><span>{record.reason_code || "No rejection reason"}</span></div>) : <span style={noRecords}>No records stopped at this stage.</span>}</div>}
+      const stageKey=stage.operations.join("+");
+      const isExpanded = expanded === stageKey;
+      return <div key={stageKey} style={stageItem}>
+        <button type="button" aria-expanded={isExpanded} title={`Show ${stage.name} details`} onClick={() => setExpanded(isExpanded ? null : stageKey)} style={stageButton}><div style={stageDot(done, current, failed)}>{stage.skipped ? "–" : done ? "✓" : index + 1}</div><span style={{ ...stageLabel, fontWeight: current ? 700 : 500 }}>{stage.name}{stage.skipped ? " · skipped" : ""}</span><small style={stageCount}>{isExpanded?"Hide details":"View details"}</small></button>
       </div>;
     })}</div>
+    {selectedStage&&<div style={stageDetails}><strong>{selectedStage.name} details</strong>{selectedRecords.length?selectedRecords.slice(0,100).map(record=><div key={record.record_id} style={recordRow}><strong>Row {record.input_row}</strong><span>{record.status}</span><span>{record.reason_code||"No rejection reason"}</span></div>):<span style={noRecords}>No records stopped at this stage.</span>}</div>}
     <div style={waterfallCaption}>{terminal ? "All pipeline stations completed. Expand a stage to inspect affected records." : `Currently processing: ${run.current_step.replace("_", " ")}.`}</div>
   </div>;
 }
@@ -196,10 +198,10 @@ const waterfallStyle: React.CSSProperties = { marginTop: 16, padding: 14, border
 const waterfallHeader: React.CSSProperties = { display: "flex", justifyContent: "space-between", alignItems: "center", color: "#0F172A", fontSize: 13 };
 const progressTrack: React.CSSProperties = { height: 7, background: "#DDE7DF", borderRadius: 8, margin: "12px 0 14px", overflow: "hidden" };
 const progressFill: React.CSSProperties = { height: "100%", borderRadius: 8, transition: "width 300ms ease" };
-const stageGrid: React.CSSProperties = { display: "grid", gridAutoFlow: "column", gridAutoColumns: "minmax(70px, 1fr)", gap: 6, overflowX: "auto" };
-const stageItem: React.CSSProperties = { display: "grid", justifyItems: "center", gap: 5, minWidth: 58 };
-const stageButton: React.CSSProperties = { display: "grid", justifyItems: "center", gap: 5, border: 0, background: "transparent", cursor: "default", padding: 2, pointerEvents: "none" };
-const stageLabel: React.CSSProperties = { fontSize: 9.5, color: "#475569", textAlign: "center", whiteSpace: "nowrap" };
+const stageGrid: React.CSSProperties = { display: "grid", gridAutoFlow: "column", gridAutoColumns: "150px", gap: 8, width: "100%", maxWidth: "100%", overflowX: "auto", paddingBottom: 6 };
+const stageItem: React.CSSProperties = { display: "grid", justifyItems: "center", alignContent: "start", gap: 5, minWidth: 0 };
+const stageButton: React.CSSProperties = { display: "grid", justifyItems: "center", alignContent: "start", gap: 5, width: "100%", border: 0, background: "transparent", cursor: "pointer", padding: 2 };
+const stageLabel: React.CSSProperties = { width: "100%", minHeight: 26, fontSize: 10.5, lineHeight: 1.25, color: "#475569", textAlign: "center", whiteSpace: "normal", overflowWrap: "anywhere" };
 const stageCount: React.CSSProperties = { fontSize: 9, color: "#64748B", minHeight: 11 };
 const stageDetails: React.CSSProperties = { gridColumn: "1 / -1", width: "min(520px, 90vw)", maxHeight: 180, overflowY: "auto", padding: 8, border: "1px solid #D5DDD6", borderRadius: 5, background: "#FFFFFF", textAlign: "left" };
 const recordRow: React.CSSProperties = { display: "grid", gridTemplateColumns: "60px 1fr 2fr", gap: 8, padding: "5px 0", borderBottom: "1px solid #F1F5F9", fontSize: 10.5, color: "#334155" };

@@ -171,12 +171,10 @@ def _serialize_partner(db: Session, partner: Partner, *, include_details: bool) 
 
 
 def _get_tolerance_rows(db: Session, partner_id: int) -> list[dict]:
-    now = datetime.now(timezone.utc)
     threshold_versions = db.query(RulesetVersion).filter(
         RulesetVersion.status == "PUBLISHED", RulesetVersion.is_active.is_(True),
-        RulesetVersion.section_key == "TOLERANCE", RulesetVersion.effective_from <= now,
-        (RulesetVersion.effective_to.is_(None)) | (RulesetVersion.effective_to > now),
-    ).order_by(RulesetVersion.effective_from.desc(), RulesetVersion.version_number.desc())
+        RulesetVersion.section_key == "TOLERANCE",
+    ).order_by(RulesetVersion.version_number.desc())
     selected_version = threshold_versions.filter(RulesetVersion.partner_id == partner_id).first()
     if selected_version is None:
         selected_version = threshold_versions.filter(RulesetVersion.partner_id.is_(None)).first()

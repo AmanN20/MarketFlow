@@ -61,6 +61,9 @@ class StorageClient:
             return decrypt_bytes(resp["Body"].read())
 
         path = Path(uri_or_key)
+        if self.backend == "s3" and not path.is_absolute():
+            resp = self.s3.get_object(Bucket=self.bucket, Key=uri_or_key.lstrip("/"))
+            return decrypt_bytes(resp["Body"].read())
         if not path.is_absolute():
             path = self.local_root / uri_or_key
         return decrypt_bytes(path.read_bytes())

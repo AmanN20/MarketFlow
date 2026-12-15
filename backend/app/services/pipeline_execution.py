@@ -19,7 +19,6 @@ from app.db.models import (
     ClientInstructions,
     RunInstructions,
     SeedAddressFile,
-    MediaLinkTable,
     MemberPopulation,
     Campaign,
     Partner,
@@ -567,7 +566,14 @@ def execute_pipeline(run_id: str) -> dict:
             seed_start = len(rows)
             if seed_file:
                 rows.extend({**row, "partner_customer_id": f"SEED-{seed_file.id}-{i}"} for i, row in enumerate(seed_file.rows, 1))
-            rules = widget_rules("VALIDATION").validation_rules_json or {}
+            rules = dict(widget_rules("VALIDATION").validation_rules_json or {})
+            threshold_ruleset_id = widgets.get("VALIDATION", {}).get("threshold_ruleset_id")
+            if threshold_ruleset_id:
+                threshold_ruleset = db.get(RulesetVersion, threshold_ruleset_id)
+                threshold_validation = (threshold_ruleset.validation_rules_json or {}) if threshold_ruleset else {}
+                for age_field in ("min_age", "max_age"):
+                    if age_field in threshold_validation:
+                        rules[age_field] = threshold_validation[age_field]
             results = validate_records(rows, rules)
             for index, rule, matches in triggered_rules(rows, rules.get("phase_rules", []), "before"):
                 reason = f"BEFORE_RULE_{index}"
@@ -610,7 +616,7 @@ def execute_pipeline(run_id: str) -> dict:
             started = time.monotonic()
             records = _passed_records(db, run.id)
             results = standardize_records(
-                [_record_dict(record) for record in records], widget_rules("HYGIENE").hygiene_rules_json or {}
+                [_record_dict(record) for record in records], {}
             )
             changed = 0
             for record, result in zip(records, results):
@@ -635,18 +641,16 @@ def execute_pipeline(run_id: str) -> dict:
         def execute_cass():
             started = time.monotonic()
             records = _passed_records(db, run.id)
-            version_id = int((run.reference_version_ids or {}).get("CASS", 0))
-            reference_version = (
-                db.query(ReferenceVersion).filter(ReferenceVersion.id == version_id).first()
-            )
+            pinned_references = run.reference_version_ids or {}
+            version_id = int(pinned_references.get("CASS", 0))
+            reference_version = db.query(ReferenceVersion).filter(ReferenceVersion.id == version_id).first() if version_id else None
+            reference_key = pinned_references.get("CASS_S3_KEY") or (reference_version.storage_uri if reference_version else None)
+            reference_bytes = storage_client.get_bytes(reference_key) if reference_key else None
             reference = (
-                pl.read_parquet(io.BytesIO(storage_client.get_bytes(reference_version.storage_uri)))
-                if reference_version and reference_version.storage_uri.endswith(".parquet")
-                else pl.read_csv(
-                    io.BytesIO(storage_client.get_bytes(reference_version.storage_uri)),
-                    infer_schema=False,
-                )
-                if reference_version
+                pl.read_parquet(io.BytesIO(reference_bytes))
+                if reference_bytes and reference_key.lower().endswith(".parquet")
+                else pl.read_csv(io.BytesIO(reference_bytes), infer_schema=False)
+                if reference_bytes
                 else pl.DataFrame()
             )
             results = process_cass_records(
@@ -692,18 +696,16 @@ def execute_pipeline(run_id: str) -> dict:
         def execute_ncoa():
             started = time.monotonic()
             records = _passed_records(db, run.id)
-            version_id = int((run.reference_version_ids or {}).get("NCOA", 0))
-            reference_version = (
-                db.query(ReferenceVersion).filter(ReferenceVersion.id == version_id).first()
-            )
+            pinned_references = run.reference_version_ids or {}
+            version_id = int(pinned_references.get("NCOA", 0))
+            reference_version = db.query(ReferenceVersion).filter(ReferenceVersion.id == version_id).first() if version_id else None
+            reference_key = pinned_references.get("NCOA_S3_KEY") or (reference_version.storage_uri if reference_version else None)
+            reference_bytes = storage_client.get_bytes(reference_key) if reference_key else None
             reference = (
-                pl.read_parquet(io.BytesIO(storage_client.get_bytes(reference_version.storage_uri)))
-                if reference_version and reference_version.storage_uri.endswith(".parquet")
-                else pl.read_csv(
-                    io.BytesIO(storage_client.get_bytes(reference_version.storage_uri)),
-                    infer_schema_length=100,
-                )
-                if reference_version
+                pl.read_parquet(io.BytesIO(reference_bytes))
+                if reference_bytes and reference_key.lower().endswith(".parquet")
+                else pl.read_csv(io.BytesIO(reference_bytes), infer_schema_length=100)
+                if reference_bytes
                 else pl.DataFrame()
             )
             months = flags.get("ncoa_months")
@@ -772,7 +774,7 @@ def execute_pipeline(run_id: str) -> dict:
         def execute_deduplication():
             started = time.monotonic()
             summary = deduplicate_run(
-                db, run_id=run.id, match_key_config=widget_rules("MEMBER_MATCH").match_key_config_json or {}
+                db, run_id=run.id, match_key_config=widget_rules("DEDUPLICATION").match_key_config_json or {}
             )
             _checkpoint(
                 db,
@@ -832,16 +834,12 @@ def execute_pipeline(run_id: str) -> dict:
         def execute_fulfilment_qc():
             started = time.monotonic()
             settings = widgets.get("FULFILMENT_QC", {})
-            expected = settings.get("expected_quantity")
-            tolerance = settings.get("count_tolerance", 0)
             required_fields = settings.get("required_fields", [
                 "first_name", "last_name", "address_1", "city", "state", "zip", "key_code", "spoken_key",
             ])
             records = db.query(ProspectRecord).filter_by(run_id=run.id).order_by(ProspectRecord.raw_row_num).all()
             mail_records = [record for record in records if record.status == "MAILED"]
             issues = []
-            if expected is not None and abs(len(mail_records) - expected) > tolerance:
-                issues.append(f"Expected {expected} mail records ±{tolerance}; found {len(mail_records)}.")
             if len(mail_records) > campaign.max_mail_quantity:
                 issues.append(f"Mail record count {len(mail_records)} exceeds campaign limit {campaign.max_mail_quantity}.")
 
@@ -983,7 +981,14 @@ def execute_pipeline(run_id: str) -> dict:
         def widget_rules(step):
             widget = widgets.get(step, {})
             selected_ruleset_id = widget.get("ruleset_id")
-            if step in {"MATCH_KEY", "DEDUPLICATION", "MEMBER_MATCH"}:
+            if step == "VALIDATION":
+                selected_ruleset_id = widget.get("threshold_ruleset_id") or selected_ruleset_id
+            if step == "DEDUPLICATION":
+                selected_ruleset_id = (widgets.get("DEDUPLICATION", {}).get("ruleset_id")
+                                       or widgets.get("MEMBER_MATCH", {}).get("ruleset_id")
+                                       or widgets.get("MATCH_KEY", {}).get("ruleset_id")
+                                       or selected_ruleset_id)
+            elif step in {"MATCH_KEY", "MEMBER_MATCH"}:
                 selected_ruleset_id = (widgets.get("MEMBER_MATCH", {}).get("ruleset_id")
                                        or widgets.get("MATCH_KEY", {}).get("ruleset_id")
                                        or selected_ruleset_id)
@@ -1001,6 +1006,15 @@ def execute_pipeline(run_id: str) -> dict:
 
         def execute_state_filter():
             started = time.monotonic()
+            state_settings = widgets.get("STATE_FILTER", {})
+            media_settings = widgets.get("MEDIA_LINK", {})
+            media_is_active = "MEDIA_LINK" in steps
+            configured_campaign_id = media_settings.get("campaign_id") if media_is_active else state_settings.get("campaign_id")
+            if configured_campaign_id is None and not media_is_active:
+                legacy_campaign_ids = media_settings.get("campaign_ids") or []
+                configured_campaign_id = legacy_campaign_ids[0] if len(legacy_campaign_ids) == 1 else None
+            if configured_campaign_id is not None and configured_campaign_id != campaign.id:
+                raise ValueError("The run campaign does not match the campaign selected for State filter.")
             states = {
                 str(value).strip().upper()
                 for value in (run.campaign_target_states_json or campaign.target_states_json or [])
@@ -1153,16 +1167,6 @@ def execute_pipeline(run_id: str) -> dict:
             if not campaign.campaign_code or not campaign.offer_code:
                 raise ValueError("The selected campaign is missing its generated campaign and offer codes.")
             values = {"campaign_code": campaign.campaign_code, "offer_code": campaign.offer_code}
-            media_id = widgets.get("MEDIA_LINK", {}).get("media_id")
-            if media_id:
-                table = db.query(MediaLinkTable).filter_by(id=media_id, partner_id=run.partner_id,
-                                                          status="PUBLISHED").one()
-                mapping = next((r for r in table.rows if r["campaign_id"] == str(campaign.id)), None)
-                if not mapping:
-                    raise ValueError("The selected media table has no row for this campaign.")
-                values.update({key: mapping[key] for key in ("media_code", "package_code")})
-                if mapping.get("offer_code"):
-                    values["media_offer_code"] = mapping["offer_code"]
             records = db.query(ProspectRecord).filter_by(run_id=run.id).order_by(ProspectRecord.raw_row_num).all()
             for record in records:
                 _lineage(db, record, "MEDIA_LINK", {}, values, status=record.status, reason=record.reason_code)

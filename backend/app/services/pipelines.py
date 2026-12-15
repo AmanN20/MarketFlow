@@ -38,8 +38,13 @@ def pin_pipeline(db: Session, run, version):
         skipped = set(skipped_steps(db, version))
         pinned = dict(run.reference_version_ids or {})
         for step in ("CASS", "NCOA"):
-            if step not in skipped and step in version.steps and step in widgets and widgets[step].get("reference_id"):
-                pinned[step] = widgets[step]["reference_id"]
+            if step not in skipped and step in version.steps and step in widgets:
+                if widgets[step].get("reference_id"):
+                    pinned[step] = widgets[step]["reference_id"]
+                    pinned.pop(f"{step}_S3_KEY", None)
+                elif widgets[step].get("reference_s3_key"):
+                    pinned.pop(step, None)
+                    pinned[f"{step}_S3_KEY"] = widgets[step]["reference_s3_key"]
         suppression = widgets.get("SUPPRESSION")
         if "SUPPRESSION" not in skipped and suppression and suppression.get("list_ids"):
             for ref in db.query(ReferenceVersion).filter(ReferenceVersion.id.in_(suppression["list_ids"])):

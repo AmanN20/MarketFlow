@@ -54,8 +54,8 @@ def serialize_widget(w):
 
 
 def validate_settings(db, step, settings):
-    allowed = {"STATE_FILTER": {"states", "mode"}, "MEMBER_MATCH": {"action", "reference_id"},
-               "CASS": {"reference_id"}, "NCOA": {"reference_id"}}
+    allowed = {"STATE_FILTER": {"states", "mode", "campaign_id"}, "MEMBER_MATCH": {"action", "reference_id"},
+               "CASS": {"reference_id", "reference_s3_key"}, "NCOA": {"reference_id", "reference_s3_key"}}
     if step == "MEDIA_LINK":
         allowed[step] = {"media_id", "campaign_id", "campaign_ids"}
     if step == "UNIVERSE":
@@ -78,14 +78,8 @@ def validate_settings(db, step, settings):
     if step == "FULFILMENT_QC":
         qc_fields = {"first_name", "last_name", "address_1", "city", "state", "zip", "dob",
                      "last_mailed_date", "key_code", "spoken_key"}
-        allowed[step] = {"expected_quantity", "count_tolerance", "required_fields"}
-        expected = settings.get("expected_quantity")
-        tolerance = settings.get("count_tolerance", 0)
+        allowed[step] = {"required_fields"}
         required = settings.get("required_fields", ["first_name", "last_name", "address_1", "city", "state", "zip", "key_code", "spoken_key"])
-        if expected is not None and (type(expected) is not int or expected < 0):
-            raise ValueError("Expected mail quantity must be a whole number of zero or more.")
-        if type(tolerance) is not int or tolerance < 0:
-            raise ValueError("Count tolerance must be a whole number of zero or more.")
         if not isinstance(required, list) or any(not isinstance(field, str) or field not in qc_fields for field in required) or len(required) != len(set(required)):
             raise ValueError("Choose valid, non-duplicate mandatory output fields.")
         if not {"key_code", "spoken_key"}.issubset(required):
@@ -126,7 +120,7 @@ def validate_settings(db, step, settings):
             raise ValueError("Choose published client suppression lists.")
     if set(settings) - allowed.get(step, set()):
         raise ValueError("Unsupported widget setting.")
-    if step == "STATE_FILTER" and settings:
+    if step == "STATE_FILTER" and ("states" in settings or "mode" in settings):
         states = settings.get("states")
         if not isinstance(states, list) or not states or any(s not in STATE_NAME_TO_CODE.values() for s in states):
             raise ValueError("Choose at least one valid US state.")

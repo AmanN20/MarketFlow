@@ -33,7 +33,7 @@ function Editor({partner}:{partner:number}) {
     <label>State Filter stage<select value={version.flags.state_mode||"pipeline"} onChange={e=>update({state_mode:e.target.value})}><option value="pipeline">Use pipeline settings</option><option value="disabled">Skip this state filter</option><option value="include">Keep listed states</option><option value="exclude">Exclude listed states</option></select></label>
     {["include","exclude"].includes(version.flags.state_mode||"") && <label>State codes, separated by commas<input value={stateCodes} onChange={e=>setCodes(e.target.value)}/></label>}
     <label>Move-update history in months<input type="number" min="1" max="120" placeholder="Use all published moves" value={version.flags.ncoa_months??""} onChange={e=>update({ncoa_months:e.target.value?Number(e.target.value):null})}/></label>
-    <p>These instructions apply when the corresponding stages are on the canvas. Campaign and suppression exclusions still apply.</p>
+    <p>These instructions apply when the corresponding stages are on the canvas. Campaign target-state filters and selected suppression lists remain in effect.</p>
     <div className="pd-actions"><button disabled={busy} onClick={()=>save("draft")}>Save draft</button><button className="pd-primary" disabled={busy} onClick={()=>save("publish")}>Publish instructions</button></div></>}
     <p role="status">{message}</p></div>;
 }

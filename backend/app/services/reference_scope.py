@@ -4,7 +4,7 @@ from collections.abc import Mapping
 
 from sqlalchemy.orm import Session
 
-from app.db.models import ApprovalRequest, ClientSuppressionRecord, ReferenceVersion
+from app.db.models import ApprovalRequest, ClientSuppressionRecord, Partner, ReferenceVersion
 
 
 PRODUCT_SCOPED_TYPES = {"POLICYHOLDERS", "DECEASED", "DO_NOT_MAIL", "PRIOR_RESPONDERS", "INACTIVE_BANK_CUSTOMERS", "CLIENT_SUPPRESSION"}
@@ -45,6 +45,41 @@ def client_suppression_owner(db: Session, reference: ReferenceVersion) -> int | 
     return reference.partner_id
 
 
+def suppression_owner_partner_id(db: Session, reference: ReferenceVersion) -> int | None:
+    """Resolve optional-list scope, including legacy approval metadata and named lists."""
+    if reference.partner_id is not None:
+        return reference.partner_id
+    requests = db.query(ApprovalRequest.payload_json).filter(
+        ApprovalRequest.entity_type == "SUPPRESSION_LIST",
+        ApprovalRequest.entity_id == str(reference.id),
+    ).order_by(ApprovalRequest.id.desc()).all()
+    owners = set()
+    for (payload,) in requests:
+        if not isinstance(payload, dict):
+            continue
+        owner = payload.get("partner_id")
+        if type(owner) is int:
+            owners.add(owner)
+        elif isinstance(owner, str) and owner.isdigit():
+            owners.add(int(owner))
+    if len(owners) == 1:
+        return next(iter(owners))
+    if len(owners) > 1:
+        return None
+
+    # Older uploads labeled partner-owned lists by partner name before the
+    # upload form saved a structured partner scope.
+    label = " ".join(filter(None, (reference.dataset_name, reference.original_file_name))).upper()
+    ignored = {"BANK", "INSURANCE", "FINANCIAL", "SERVICES", "COMPANY", "LIMITED", "LTD", "INC"}
+    matches = set()
+    for partner in db.query(Partner).all():
+        words = [word for word in "".join(ch if ch.isalnum() else " " for ch in f"{partner.name} {partner.code}").split()
+                 if len(word) >= 3 and word not in ignored]
+        if any(word in label for word in words):
+            matches.add(partner.id)
+    return next(iter(matches)) if len(matches) == 1 else None
+
+
 def reference_key(ref_type: str, product_code: str | None, dataset_name: str | None = None) -> str:
     base = f"{ref_type}:{product_code}" if product_code else ref_type
     if dataset_name:
@@ -72,6 +107,8 @@ def pinned_reference_versions(db: Session, product_code: str, partner_id: int | 
     selected: dict[str, ReferenceVersion] = {}
     for version in versions:
         if (version.ref_type in {"CASS", "NCOA"} and version.partner_id not in {None, partner_id}):
+            continue
+        if version.ref_type in NEW_RUN_SUPPRESSION_TYPES and suppression_owner_partner_id(db, version) not in {None, partner_id}:
             continue
         if not ((version.ref_type not in PRODUCT_SCOPED_TYPES or version.ref_type in NEW_RUN_SUPPRESSION_TYPES)
             and (version.ref_type not in GLOBAL_SAFEGUARD_TYPES or version.product_code is None)

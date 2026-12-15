@@ -1,0 +1,13 @@
+.pr-page{display:block;min-width:0;color:#18352b}
+.pr-header{padding:16px 18px;border:1px solid #d5ddd6;border-radius:7px;background:#fff}
+.pr-header h2{margin:0;font-size:20px}
+.pr-header p{margin:5px 0 0;color:#52635c;font-size:13px;line-height:1.45}
+.pr-selectors{display:grid;grid-template-columns:repeat(2,minmax(240px,460px));gap:16px;padding:16px 0}
+.pr-field{display:grid;gap:6px;color:#263a32;font-size:13px;font-weight:650}
+.pr-field select{width:100%;min-height:40px;padding:8px 10px;border:1px solid #aebfb4;border-radius:6px;background:#fff;color:#162623;font:inherit;font-weight:400}
+.pr-field select:disabled{background:#f3f6f3;color:#68756e}
+.pr-version-summary{display:grid;gap:6px;margin:0 0 14px;padding:12px;border:1px solid #cbd9ce;border-radius:6px;background:#f7faf7;color:#334155;font-size:12px;overflow-wrap:anywhere}
+.pr-history{margin:0 0 14px;font-size:13px}
+.pr-history ul{margin:8px 0;padding-left:24px;line-height:1.7}
+.pr-hint{margin:0 0 14px;color:#52635c;font-size:13px}
+@media(max-width:700px){.pr-selectors{grid-template-columns:minmax(0,1fr)}}

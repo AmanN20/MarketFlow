@@ -12,8 +12,6 @@ interface Ruleset {
   display_name: string;
   status: string;
   created_by: number | null;
-  effective_from: string | null;
-  effective_to: string | null;
   validation_rules: Rules;
   hygiene_rules: Rules;
   match_key_config: Rules;
@@ -22,16 +20,9 @@ interface Ruleset {
 }
 interface Approval { id: number; status: string; maker_id: number; payload: { ruleset_version_id?: number }; comment: string | null; }
 interface Partner { id: number; name: string; code: string; }
-interface Form { validation: Rules; hygiene: Rules; matchKey: Rules; scoring: Rules; toleranceRules: ThresholdRule[]; effectiveFrom: string; effectiveTo: string; }
-
-function localTime(value: string | null): string {
-  if (!value) return "";
-  const date = new Date(value);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
-}
+interface Form { validation: Rules; hygiene: Rules; matchKey: Rules; scoring: Rules; toleranceRules: ThresholdRule[]; }
 const ruleSections: { key: RuleSectionKey; label: string }[] = [
-  { key: "VALIDATION", label: "Validation" }, { key: "HYGIENE", label: "Hygiene" },
+  { key: "VALIDATION", label: "Validation" },
   { key: "MATCHING", label: "Matching & deduplication" }, { key: "SCORING", label: "Selection scoring" }, { key: "TOLERANCE", label: "Threshold rules" },
 ];
 
@@ -48,8 +39,6 @@ function fromRuleset(item?: Ruleset, targetPartnerId = ""): Form {
     matchKey: structuredClone(item?.match_key_config ?? { fields: [] }),
     scoring: structuredClone(item?.scoring_config ?? {}),
     toleranceRules: [...effectiveThresholds.values()],
-    effectiveFrom: item ? localTime(item.effective_from) : localTime(new Date().toISOString()),
-    effectiveTo: item ? localTime(item.effective_to) : "",
   };
 }
 
@@ -97,7 +86,7 @@ export default function OperationsRulesetPanel({ userId }: { userId: number }) {
       ?? rulesets.find((item) => item.status === "PUBLISHED" && String(item.partner_id ?? "") === targetPartnerId && (item.section_key || "ALL") === "ALL")
       ?? rulesets.find((item) => item.status === "PUBLISHED" && item.partner_id === null && (item.section_key || "ALL") === "ALL");
     setSelectedId(null);
-    setForm({ ...fromRuleset(published, targetPartnerId), effectiveFrom: localTime(new Date().toISOString()), effectiveTo: "" });
+    setForm(fromRuleset(published, targetPartnerId));
     setDirty(false);
     setError(""); setMessage("");
   }
@@ -111,8 +100,8 @@ export default function OperationsRulesetPanel({ userId }: { userId: number }) {
     if (activeSection === "VALIDATION" && form.validation.min_age !== undefined && form.validation.max_age !== undefined && Number(form.validation.min_age) > Number(form.validation.max_age)) { setError("Minimum age must not exceed maximum age."); return; }
     if (activeSection === "SCORING" && Array.isArray(form.scoring.age_bands) && form.scoring.age_bands.some((band) => { const item = band as Record<string, unknown>; return Number(item.min_age) > Number(item.max_age); })) { setError("Each age band needs a valid age range."); return; }
     if (activeSection === "TOLERANCE" && form.toleranceRules.some((rule) => rule.stop_threshold_pct < rule.warn_threshold_pct)) { setError("Each stop threshold must be at least its warning threshold."); return; }
-    if (activeSection === "TOLERANCE" && new Set(form.toleranceRules.map((rule) => `${rule.step_name}:${rule.metric_name}`)).size !== form.toleranceRules.length) { setError("Each step and metric can have only one threshold rule."); return; }
-    if (form.effectiveFrom && form.effectiveTo && new Date(form.effectiveTo) <= new Date(form.effectiveFrom)) { setError("Effective to must be after effective from."); return; }
+    if (activeSection === "TOLERANCE" && new Set(form.toleranceRules.map((rule) => rule.step_name)).size !== form.toleranceRules.length) { setError("Each pipeline step can have only one threshold rule."); return; }
+    if (activeSection === "TOLERANCE" && form.validation.min_age !== undefined && form.validation.max_age !== undefined && Number(form.validation.min_age) > Number(form.validation.max_age)) { setError("Minimum age must not exceed maximum age."); return; }
     setBusy(true);
     try {
       const response = await fetch(selectedId ? `/api/v1/rulesets/${selectedId}` : "/api/v1/rulesets", {
@@ -126,8 +115,6 @@ export default function OperationsRulesetPanel({ userId }: { userId: number }) {
           scoring_config: form.scoring,
           tolerance_rules: form.toleranceRules,
           partner_id: selectedId ? selected?.partner_id ?? null : Number(partnerId),
-          effective_from: form.effectiveFrom ? new Date(form.effectiveFrom).toISOString() : null,
-          effective_to: form.effectiveTo ? new Date(form.effectiveTo).toISOString() : null,
         }),
       });
       if (!response.ok) throw new Error(await responseError(response));
@@ -167,8 +154,7 @@ export default function OperationsRulesetPanel({ userId }: { userId: number }) {
       <div><h3 style={heading}>{selected ? `Version ${selected.version_number}` : "New draft"}</h3>
         {!canEdit && <p style={hint}>This version is read only. Create a new draft to propose changes.</p>}
         <fieldset disabled={!canEdit || busy} style={{ border: 0, padding: 0, margin: 0 }}>
-          <div style={dates}><label style={label}>Effective from<input type="datetime-local" value={form.effectiveFrom} onChange={(event) => { setForm({ ...form, effectiveFrom: event.target.value }); setDirty(true); }} style={input} /></label><label style={label}>Effective to (optional)<input type="datetime-local" value={form.effectiveTo} onChange={(event) => { setForm({ ...form, effectiveTo: event.target.value }); setDirty(true); }} style={input} /></label></div>
-          {activeSection === "TOLERANCE" ? <ThresholdRulesFields value={form.toleranceRules} onChange={(toleranceRules) => { setForm((current) => ({ ...current, toleranceRules })); setDirty(true); }} /> : <RulesetFields form={form} sectionKey={activeSection} onChange={(change) => { setForm((current) => ({ ...current, ...change })); setDirty(true); }} />}
+          {activeSection === "TOLERANCE" ? <ThresholdRulesFields value={form.toleranceRules} minAge={form.validation.min_age === undefined ? "" : String(form.validation.min_age)} maxAge={form.validation.max_age === undefined ? "" : String(form.validation.max_age)} onAgeChange={(field,value) => { setForm(current=>({...current,validation:{...current.validation,[field]:value===""?undefined:Number(value)}})); setDirty(true); }} onChange={(toleranceRules) => { setForm((current) => ({ ...current, toleranceRules: toleranceRules.map(rule=>({...rule,metric_name:"reject_rate"})) })); setDirty(true); }} /> : <RulesetFields form={form} sectionKey={activeSection} onChange={(change) => { setForm((current) => ({ ...current, ...change })); setDirty(true); }} />}
         </fieldset>
         {canEdit && <div style={{ display: "flex", gap: 8, marginTop: 16, alignItems: "center" }}><button type="button" disabled={busy} onClick={() => void save()} style={primary}>Save draft</button>{selected && <button type="button" disabled={busy || dirty} onClick={() => void submit()} style={secondary}>Submit for Admin approval</button>}{selected && dirty && <span style={hint}>Save changes before submitting.</span>}</div>}
       </div>
@@ -182,7 +168,6 @@ const hint: React.CSSProperties = { color: "#475569", fontSize: 13, lineHeight: 
 const columns: React.CSSProperties = { display: "grid", gridTemplateColumns: "minmax(220px, .75fr) minmax(0, 1.5fr)", gap: 18 };
 const heading: React.CSSProperties = { fontSize: 14, margin: "18px 0 10px" };
 const version: React.CSSProperties = { width: "100%", display: "grid", gap: 5, textAlign: "left", border: "1px solid #D5DDD6", borderRadius: 5, padding: 10, marginBottom: 7, cursor: "pointer", color: "#0F172A" };
-const dates: React.CSSProperties = { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))", gap: 10 };
 const label: React.CSSProperties = { display: "grid", gap: 5, fontSize: 12, fontWeight: 600, color: "#334155" };
 const input: React.CSSProperties = { padding: "8px 9px", border: "1px solid #CBD5E1", borderRadius: 4 };
 const primary: React.CSSProperties = { padding: "8px 12px", border: 0, borderRadius: 5, background: "#162623", color: "white", cursor: "pointer" };

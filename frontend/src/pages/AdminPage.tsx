@@ -4,6 +4,7 @@ import "./AdminWorkspace.css";
 import ClientInstructionsPanel from "../components/ClientInstructionsPanel";
 import MemberPopulationPanel from "../components/MemberPopulationPanel";
 import PipelineDesigner from "../components/PipelineDesigner";
+import PipelineRunsPage from "../components/PipelineRunsPage";
 import RoleLayout from "../components/RoleLayout";
 import UserManagementPanel from "../components/UserManagementPanel";
 import AuditLogPanel from "../components/AuditLogPanel";
@@ -14,7 +15,6 @@ import LayoutApprovalPanel from "../components/LayoutApprovalPanel";
 import AdminLayoutManagementPanel from "../components/AdminLayoutManagementPanel";
 import SuppressionApprovalPanel from "../components/SuppressionApprovalPanel";
 import SuppressionManagementPanel from "../components/SuppressionManagementPanel";
-import SuppressionRulesPanel from "../components/SuppressionRulesPanel";
 import RunApprovalPanel from "../components/RunApprovalPanel";
 import RunMetricsPanel from "../components/RunMetricsPanel";
 import RulesetApprovalPanel from "../components/RulesetApprovalPanel";
@@ -32,11 +32,10 @@ interface PartnerSummary {
 const sections = {
   Configure: [
     ["partners","Partners"], ["layout-management","File layouts"], ["configuration","Business rules"],
-    ["postal","Postal references"], ["media-links","Campaign media links"], ["members","Member populations"],
-    ["suppression","Suppression lists"], ["exclusions","Product exclusions"], ["seeds","SD file records"],
+    ["postal","Postal references"], ["suppression","Suppression lists"], ["seeds","SD file records"],
   ],
   Review: [["layout-approvals","Layout approvals"],["sandbox","Rules sandbox"],["ruleset-approvals","Ruleset approvals"],["suppression-approvals","Suppression approvals"],["run-approvals","Run decisions"]],
-  Pipelines: [["pipeline","Pipeline Designer"],["run-monitoring","Runs & downloads"],["lineage","Record lineage"]],
+  Pipelines: [["pipeline","Pipeline Designer"],["pipeline-runs","Pipeline versions & runs"],["run-monitoring","Runs & downloads"],["lineage","Record lineage"]],
   Administration: [["users","User access"],["audit","Audit log"]],
 };
 const destinations: Record<string,[string,string]> = {
@@ -44,9 +43,9 @@ const destinations: Record<string,[string,string]> = {
   "layout-management":["pipeline","Use published file layout in pipeline"],
   configuration:["sandbox","Test business rules"], sandbox:["ruleset-approvals","Review ruleset approvals"],
   "layout-approvals":["configuration","Configure business rules"], "ruleset-approvals":["postal","Configure postal references"],
-  postal:["media-links","Configure campaign media links"], "media-links":["members","Configure member populations"],
-  members:["suppression","Configure suppression lists"], suppression:["suppression-approvals","Review suppression submissions"],
-  "suppression-approvals":["exclusions","Configure product exclusions"], exclusions:["seeds","Configure SD file records"],
+  postal:["pipeline","Choose references in the pipeline designer"],
+  suppression:["suppression-approvals","Review suppression submissions"],
+  "suppression-approvals":["seeds","Configure SD file records"],
   seeds:["pipeline","Open Pipeline Designer"], "run-approvals":["run-monitoring","View run status"],
   "run-monitoring":["lineage","Inspect record history"], lineage:["run-monitoring","Return to runs"],
 };
@@ -54,7 +53,7 @@ export default function AdminPage() {
   const [partners, setPartners] = useState<PartnerSummary[]>([]);
   const [params,setParams] = useSearchParams();
   const requested=params.get("section") || "pipeline";
-  const sectionId=requested==="instructions"?"partners":requested==="campaigns"?"media-links":requested;
+  const sectionId=requested==="instructions"?"partners":requested;
   const group=Object.entries(sections).find(([,items])=>items.some(([id])=>id===sectionId))?.[0] as keyof typeof sections | undefined;
   const activeGroup=group || "Pipelines";
   const tab=group ? sectionId : "pipeline";
@@ -98,6 +97,8 @@ export default function AdminPage() {
           <div className="admin-panel" key={tab}>
           {tab === "pipeline" ? (
             <PipelineDesigner onConfigure={setTab} partners={partners} onRunCreated={showNewRun} />
+          ) : tab === "pipeline-runs" ? (
+            <PipelineRunsPage partners={partners} onRunCreated={showNewRun} />
           ) : tab === "users" ? (
             <UserManagementPanel currentUser={user} partners={partners} />
           ) : tab === "partners" ? (
@@ -108,12 +109,10 @@ export default function AdminPage() {
               </details></>
           ) : tab === "configuration" || tab === "postal" ? (
             <ConfigurationManagementPanel section={tab==="postal"?"postal":"rules"} />
-          ) : ["members","media-links","seeds"].includes(tab) ? (
-            <MemberPopulationPanel seeds={tab==="seeds"} media={tab==="media-links"} partners={partners}/>
+          ) : tab === "seeds" ? (
+            <MemberPopulationPanel seeds partners={partners}/>
           ) : tab === "suppression" ? (
             <SuppressionManagementPanel currentUserId={user.id} currentRole="ADMIN"/>
-          ) : tab === "exclusions" ? (
-            <SuppressionRulesPanel/>
           ) : tab === "audit" ? (
             <AuditLogPanel currentUserId={user.id} />
           ) : tab === "sandbox" ? (

@@ -43,9 +43,20 @@ def ping() -> str:
 @celery_app.task(name="marketflow.process_pipeline", acks_late=True)
 def process_pipeline(run_id: str) -> dict:
     """Execute a run in a worker and resume from persisted checkpoints."""
-    from app.services.pipeline_execution import execute_pipeline
+    try:
+        from app.services.pipeline_execution import execute_pipeline
+        return execute_pipeline(run_id)
+    except Exception as exc:
+        from app.db.models import Run
+        from app.db.session import SessionLocal
 
-    return execute_pipeline(run_id)
+        with SessionLocal() as db:
+            run = db.get(Run, run_id)
+            if run and run.status not in {"COMPLETED", "REJECTED_INTAKE", "REJECTED_BY_USER", "NEEDS_REVIEW"}:
+                run.status = "FAILED"
+                run.failure_reason = f"Pipeline worker failed: {exc}"[:1000]
+                db.commit()
+        raise
 
 
 @celery_app.task(name="marketflow.scan_partner_landings")
