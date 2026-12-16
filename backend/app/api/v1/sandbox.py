@@ -9,6 +9,7 @@ from pathlib import PurePath
 import polars as pl
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import String, cast
 from sqlalchemy.orm import Session
 
 from app.core.security import enforce_partner_scope, get_accessible_partner_ids, require_roles
@@ -40,6 +41,20 @@ from app.services.match_key import generate_match_key
 from app.services.suppression import find_suppression_reasons
 
 router = APIRouter(prefix="/api/v1/sandbox", tags=["Rules Sandbox"])
+
+
+def _reference_version_by_saved_id(db: Session, reference_id: object) -> ReferenceVersion | None:
+    """Resolve IDs stored in historical run JSON across legacy DB ID types.
+
+    Older deployments may have a UUID reference_versions.id while newer
+    schemas use integer IDs. Casting the column to text avoids PostgreSQL's
+    uuid/integer versus varchar comparison error for these saved JSON values.
+    """
+    if reference_id is None:
+        return None
+    return db.query(ReferenceVersion).filter(
+        cast(ReferenceVersion.id, String) == str(reference_id)
+    ).first()
 
 METRICS = ("total_records", "valid_records", "rejected_records", "duplicate_records", "suppressed_records", "selected_records")
 
@@ -181,7 +196,7 @@ def _simulate(db: Session, run: Run, rules: SandboxSimulationRequest, frame: pl.
 
     def pinned_reference(ref_type: str) -> tuple[int, pl.DataFrame]:
         version_id = (run.reference_version_ids or {}).get(ref_type)
-        version = db.query(ReferenceVersion).filter(ReferenceVersion.id == version_id).first() if version_id else None
+        version = _reference_version_by_saved_id(db, version_id) if version_id else None
         if version is None:
             raise ValueError(f"Historical {ref_type} reference version is unavailable")
         data = storage_client.get_bytes(version.storage_uri)
@@ -292,7 +307,7 @@ def get_sandbox_run(run_id: str, user: User = Depends(require_roles("ANALYST", "
     ruleset = db.query(RulesetVersion).filter(RulesetVersion.id == run.ruleset_version_id).first()
     references = []
     for value in (run.reference_version_ids or {}).values() if isinstance(run.reference_version_ids, dict) else []:
-        item = db.query(ReferenceVersion).filter(ReferenceVersion.id == value).first()
+        item = _reference_version_by_saved_id(db, value)
         if item:
             references.append(item)
     tolerance_rows = db.query(ToleranceRule).filter(ToleranceRule.ruleset_version_id == run.ruleset_version_id, (ToleranceRule.partner_id == run.partner_id) | (ToleranceRule.partner_id.is_(None))).order_by(ToleranceRule.id).all()

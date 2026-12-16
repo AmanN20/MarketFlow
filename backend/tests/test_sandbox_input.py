@@ -1,6 +1,13 @@
 """Sandbox replay must read the same decrypted raw bytes as production intake."""
 
-from app.api.v1.sandbox import SandboxTolerance, _read_input, _tolerance_results
+from app.api.v1.sandbox import (
+    SandboxTolerance,
+    _read_input,
+    _reference_version_by_saved_id,
+    _tolerance_results,
+)
+from app.db.models import ReferenceVersion
+from app.db.session import SessionLocal
 from app.services.storage import storage_client
 
 
@@ -39,3 +46,15 @@ def test_sandbox_cass_tolerance_uses_cass_rejection_rate() -> None:
 
     assert result["observed_pct"] == 100
     assert result["status"] == "STOP"
+
+
+def test_sandbox_resolves_saved_reference_id_as_string() -> None:
+    db = SessionLocal()
+    try:
+        reference = db.query(ReferenceVersion).order_by(ReferenceVersion.id).first()
+        assert reference is not None
+        resolved = _reference_version_by_saved_id(db, str(reference.id))
+        assert resolved is not None
+        assert resolved.id == reference.id
+    finally:
+        db.close()
