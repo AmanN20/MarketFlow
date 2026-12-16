@@ -48,6 +48,7 @@ from app.services.suppression import suppress_client_records, suppress_run
 from app.services.pipelines import skipped_steps, stage_settings
 from app.services.pipeline_stages import DEFAULT_STEPS, ordered_steps
 from app.services.tolerance import evaluate_run_tolerances
+from app.services.rulesets import published_ruleset_section_for
 from app.services.phase_rules import triggered_rules
 from app.services.validation import ValidationResult, persist_validation_result, validate_records
 from app.services.custom_widgets import CustomWidgetValidationError, run_widget as run_custom_widget
@@ -546,11 +547,13 @@ def execute_pipeline(run_id: str) -> dict:
         def execute_file_standardisation():
             started = time.monotonic()
             rows = _load_raw_input(run, layout, policy_for(db, layout))
+            validation_rules = dict(widget_rules("FILE_STANDARDISATION").validation_rules_json or {})
             standard_fields = (
                 "first_name", "last_name", "address_1", "address_2", "city", "state", "zip", "dob", "last_mailed_date",
             )
             extras = sorted({key for row in rows for key in row if key not in standard_fields})
-            fields = [field for field in standard_fields if field in layout.column_map_json.values()] + extras
+            required_fields = set(validation_rules.get("required_fields") or [])
+            fields = [field for field in standard_fields if field in layout.column_map_json.values() or field in required_fields] + extras
             buffer = io.StringIO(newline="")
             writer = csv.DictWriter(buffer, fieldnames=[field.upper() for field in fields], extrasaction="ignore", lineterminator="\n")
             writer.writeheader()
@@ -1019,14 +1022,23 @@ def execute_pipeline(run_id: str) -> dict:
                                        or selected_ruleset_id)
             if selected_ruleset_id:
                 return db.get(RulesetVersion, selected_ruleset_id)
-            if step in {"MATCH_KEY", "DEDUPLICATION", "MEMBER_MATCH"}:
-                matching_ruleset = db.query(RulesetVersion).filter(
-                    RulesetVersion.status == "PUBLISHED",
-                    RulesetVersion.section_key == "MATCHING",
-                    (RulesetVersion.partner_id == run.partner_id) | RulesetVersion.partner_id.is_(None),
-                ).order_by(RulesetVersion.partner_id.is_(None), RulesetVersion.version_number.desc()).first()
-                if matching_ruleset:
-                    return matching_ruleset
+            section_by_step = {
+                "FILE_STANDARDISATION": "VALIDATION",
+                "VALIDATION": "VALIDATION",
+                "POST_AUDIT": "VALIDATION",
+                "HYGIENE": "HYGIENE",
+                "CASS": "HYGIENE",
+                "NCOA": "HYGIENE",
+                "MATCH_KEY": "MATCHING",
+                "DEDUPLICATION": "MATCHING",
+                "MEMBER_MATCH": "MATCHING",
+                "SELECTION": "SCORING",
+            }
+            section = section_by_step.get(step)
+            if section:
+                section_ruleset = published_ruleset_section_for(db, section, run.partner_id)
+                if section_ruleset:
+                    return section_ruleset
             return ruleset
 
         def execute_state_filter():

@@ -391,7 +391,7 @@ async def upload_partner_file(
 
     ruleset = published_ruleset_for(db, partner_id=partner_id)
     if not ruleset:
-        raise HTTPException(status_code=409, detail="No published ruleset is effective at this time")
+        raise HTTPException(status_code=409, detail="No published Validation ruleset is available for this partner. Publish a Validation ruleset before starting a run.")
     matches = _matching_layouts(db, partner_id, extension, columns, ruleset, user, fixed) if columns and row_count else []
     if policy and not matches:
         raise HTTPException(400, "File headers do not contain the mapped columns in the published layout.")

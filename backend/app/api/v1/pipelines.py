@@ -323,8 +323,15 @@ def validate_stage(db, partner_id, step, settings, *, draft=False):
             ).all()
             if len(selected_refs) != len(set(selected_ids)) or any(client_suppression_owner(db, ref) != partner_id for ref in selected_refs):
                 raise ValueError("Select only published client suppression lists for this partner.")
-    elif step == "FILE_STANDARDISATION" and settings:
-        raise ValueError("File standardisation automatically uses the layout pinned to the run at intake.")
+    elif step == "FILE_STANDARDISATION":
+        validate_settings(db, step, settings)
+        ruleset_id = settings.get("ruleset_id")
+        if ruleset_id is not None:
+            ruleset = db.get(RulesetVersion, ruleset_id) if type(ruleset_id) is int else None
+            if (not ruleset or ruleset.status != "PUBLISHED"
+                    or (ruleset.section_key or "ALL") not in {"VALIDATION", "ALL"}
+                    or ruleset.partner_id not in (None, partner_id)):
+                raise ValueError("Select a published Validation ruleset for file standardisation.")
     else:
         validate_settings(db, step, settings)
 

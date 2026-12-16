@@ -96,7 +96,7 @@ export default function OperationsPage() {
       <nav aria-label={group + " sections"} className="admin-sections">{sections[group].map(([id, label]) =>
         <button key={id} aria-current={id === tab ? "page" : undefined} onClick={() => setTab(id)}>{label}</button>)}</nav>
       <div className="admin-panel" key={tab}>
-        {tab === "pipeline" && (partnerLoadError ? <p role="alert">{partnerLoadError}</p> : partners.length ? <PipelineDesigner onConfigure={openPipelineSource} partners={partners} onRunCreated={showNewRun} /> : <p>{partnersLoaded ? "No partner access has been assigned. Ask an Admin to assign your partner scope." : "Loading your assigned partners…"}</p>)}
+        {tab === "pipeline" && (partnerLoadError ? <p role="alert">{partnerLoadError}</p> : partners.length ? <PipelineDesigner onConfigure={openPipelineSource} partners={partners} /> : <p>{partnersLoaded ? "No partner access has been assigned. Ask an Admin to assign your partner scope." : "Loading your assigned partners…"}</p>)}
         {tab === "pipeline-runs" && <PipelineRunsPage partners={partners} onRunCreated={showNewRun} />}
         {tab === "run-monitoring" && <RunMetricsPanel initialRunId={newRunId} />}
         {tab === "lineage" && <LineageInspectorPanel />}

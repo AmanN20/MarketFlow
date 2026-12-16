@@ -98,7 +98,7 @@ export default function AdminPage() {
             <button key={id} aria-current={id===tab?"page":undefined} onClick={()=>setTab(id)}>{label}</button>)}</nav>
           <div className="admin-panel" key={tab}>
           {tab === "pipeline" ? (
-            <PipelineDesigner onConfigure={setTab} partners={partners} onRunCreated={showNewRun} />
+            <PipelineDesigner onConfigure={setTab} partners={partners} />
           ) : tab === "pipeline-runs" ? (
             <PipelineRunsPage partners={partners} onRunCreated={showNewRun} />
           ) : tab === "users" ? (

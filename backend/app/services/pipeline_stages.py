@@ -28,7 +28,7 @@ DEFAULT_STEPS = (
     "CLIENT_SUPPRESSION", "SEED_BUILD", "SELECTION", "SPOKEN_KEY",
     "FULFILMENT_QC", "OUTPUT",
 )
-REQUIRED_STEPS = ("INTAKE", "SUPPRESSION", "SELECTION", "SPOKEN_KEY", "FULFILMENT_QC", "OUTPUT")
+REQUIRED_STEPS = ("INTAKE", "FILE_STANDARDISATION", "SUPPRESSION", "SELECTION", "SPOKEN_KEY", "FULFILMENT_QC", "OUTPUT")
 ACTIONS = {"classify", "exclude_members", "exclude_product_owners"}
 
 
@@ -44,9 +44,11 @@ def validate_plan(steps, member_action, skipped_steps=(), custom_steps=()):
     if len(set(steps)) != len(steps):
         raise ValueError("A widget can appear only once in the pipeline.")
     if not set(REQUIRED_STEPS).issubset(steps):
-        raise ValueError("File Intake, Global Drops, Selection, Spoken Key, Fulfilment QC, and Output are required pipeline widgets.")
+        raise ValueError("File Intake, File Standardisation, Global Drops, Selection, Spoken Key, Fulfilment QC, and Output are required pipeline widgets.")
     if steps[0] != "INTAKE" or steps[-1] != "OUTPUT":
         raise ValueError("File Intake must be first and Output must be last.")
+    if len(steps) < 2 or steps[1] != "FILE_STANDARDISATION":
+        raise ValueError("File standardisation must be the second pipeline widget, immediately after File Intake.")
     skipped = set(skipped_steps or ())
     if len(skipped) != len(skipped_steps or ()):
         raise ValueError("A widget can be skipped only once.")

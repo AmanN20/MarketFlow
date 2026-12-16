@@ -4,11 +4,10 @@ import { Background, Controls, MarkerType, MiniMap, Position, ReactFlow, type No
 import { ArrowDown, ArrowUp, Check, ChevronDown, Database, Filter, GitBranch, Layers, ListFilter, Pause, Play, Search, Settings2, Trash2, Upload, Users } from "lucide-react";
 import WidgetInspector, { Widget, Configuration, Settings } from "./WidgetInspector";
 import "@xyflow/react/dist/style.css";
-import PartnerFileUploadPanel from "./PartnerFileUploadPanel";
 import "./PipelineDesigner.css";
 
 const sources: Record<string, string> = {
-  FILE_STANDARDISATION: "Uses the published file layout pinned at Intake to rename partner columns and emit a canonical FMG CSV before validation.",
+  FILE_STANDARDISATION: "Uses the layout selected at Intake and a published Validation ruleset to emit the canonical FMG CSV before validation.",
   MEDIA_LINK: "Uses the campaign selected for this pipeline and tags every record with its generated campaign code and offer code.",
   POST_AUDIT: "After NCOA move updates, apply any after-cleaning rules from the active client rules automatically. CASS handles address deliverability checks and ZIP+4.",
   SEED_BUILD: "Add controlled SD records to verify the mail file and pipeline filters. Upload and publish your partner's SD CSV, then choose the number of records and their spacing. SD records enter before filtering; rejected records remain in the rejects output and only passing records enter the mail file.",
@@ -55,17 +54,17 @@ type Plan = {stages: Stage[]; required_steps: string[]; skipped_steps: string[];
 const icons:Record<string,typeof Filter> = {Intake:Upload, "Rules & hygiene":Settings2, "Address hygiene":Settings2, Matching:Users, Suppression:Filter, "Selection & build":ListFilter, Output:Database};
 type Partner = {id: number; name: string; layout?: {version: number} | null};
 
-export default function PipelineDesigner({partners, onRunCreated,onConfigure}: {onConfigure:(tab:string)=>void; partners: Partner[]; onRunCreated: (id: string) => void}) {
+export default function PipelineDesigner({partners,onConfigure}: {onConfigure:(tab:string)=>void; partners: Partner[]}) {
   const [params,setParams]=useSearchParams();
   const chosen=Number(params.get("partner"));
   function choose(id:number){setParams(previous=>{const next=new URLSearchParams(previous);next.set("partner",String(id));return next;});}
   const partner = partners.find(p => p.id === chosen) ?? partners[0];
   return <section className="pd"><div className="pd-title"><div className="pd-symbol"><GitBranch/></div><div><h2>Pipeline Designer</h2><p>Configure and publish a mailing workflow for each partner.</p></div></div><label className="pd-partner">Partner <select value={partner?.id ?? ""} onChange={e => choose(Number(e.target.value))}>
     {partners.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
-  </select></label>{partner ? <Editor onConfigure={onConfigure} key={partner.id} partner={partner} onRunCreated={onRunCreated}/> : <p>Add a partner to design a pipeline.</p>}</section>;
+  </select></label>{partner ? <Editor onConfigure={onConfigure} key={partner.id} partner={partner}/> : <p>Add a partner to design a pipeline.</p>}</section>;
 }
 
-function Editor({partner, onRunCreated,onConfigure}: {onConfigure:(tab:string)=>void; partner: Partner; onRunCreated: (id: string) => void}) {
+function Editor({partner,onConfigure}: {onConfigure:(tab:string)=>void; partner: Partner}) {
   const [plan, setPlan] = useState<Plan | null>(null);
   const [selected, select] = useState("INTAKE");
   const [inspected, inspect] = useState<number | null>(null);
@@ -149,7 +148,6 @@ function Editor({partner, onRunCreated,onConfigure}: {onConfigure:(tab:string)=>
   const hasMediaLink=plan.steps.includes("MEDIA_LINK")&&!plan.skipped_steps.includes("MEDIA_LINK");
   const selectedMediaCampaignId=hasMediaLink?mediaCampaignSelection(plan.stage_settings.MEDIA_LINK)?.[0]:undefined;
   const pipelineCampaignId=selectedMediaCampaignId??plan.stage_settings.STATE_FILTER?.campaign_id;
-  const intakeCampaignIds=hasMediaLink?mediaCampaignSelection(plan.stage_settings.MEDIA_LINK):plan.stage_settings.STATE_FILTER?.campaign_id?[plan.stage_settings.STATE_FILTER.campaign_id]:undefined;
   const visualSteps=plan.steps.filter(step=>step!=="CASS"||!plan.steps.includes("HYGIENE"));
   const widget = library.find(w=>w.id===inspected) ?? bound(selected);
   const index = plan.steps.indexOf(widget.step);
@@ -253,7 +251,7 @@ function Editor({partner, onRunCreated,onConfigure}: {onConfigure:(tab:string)=>
     const Icon = icons[currentWidget.category] || Layers;
     const isSkipped = plan.skipped_steps.includes(step);
     const isRequired = plan.required_steps.includes(step);
-    const positionLocked = step === "INTAKE" || step === "OUTPUT" || Boolean(currentWidget.custom);
+    const positionLocked = step === "INTAKE" || step === "FILE_STANDARDISATION" || step === "OUTPUT" || Boolean(currentWidget.custom);
     const activeDependents = plan.steps.filter(other => widgetDependencies[other]?.includes(step) && !plan.skipped_steps.includes(other));
     const locked = isRequired || activeDependents.length > 0;
     const stop = (event: MouseEvent) => event.stopPropagation();
@@ -332,7 +330,6 @@ function Editor({partner, onRunCreated,onConfigure}: {onConfigure:(tab:string)=>
             update({steps,widgets,stage_settings});
           }}/>
         }
-        {widget.step === "INTAKE" && <div className="pd-upload"><PartnerFileUploadPanel fixedPartnerId={partner.id} allowedCampaignIds={intakeCampaignIds} layoutId={plan.stage_settings.INTAKE?.layout_id ?? plan.configuration.layouts.find(layout=>layout.active)?.id} canRun={!dirty && plan.status!=="DRAFT"} onConfigureLayout={()=>onConfigure("layout-management")} onRunCreated={onRunCreated} compact /></div>}
         {!widget.custom&&widget.step!=="SPOKEN_KEY"&&widget.step!=="FULFILMENT_QC"&&widget.step!=="MEDIA_LINK"&&widget.step!=="STATE_FILTER"&&widget.step!=="HYGIENE"&&widget.step!=="CASS"&&widget.step!=="NCOA"&&widget.step!=="UNIVERSE" && <button className="pd-source-link" disabled={busy} onClick={async()=>{
           if(dirty && !await save("draft")) return;
           const sourceTabs:Record<string,string>={SEED_BUILD:"seeds",INTAKE:"layout-management",SUPPRESSION:"suppression",CLIENT_SUPPRESSION:"suppression",MEMBER_MATCH:"suppression",OUTPUT:"run-monitoring"};

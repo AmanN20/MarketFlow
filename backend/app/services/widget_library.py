@@ -66,7 +66,7 @@ def validate_settings(db, step, settings):
         allowed[step] = {"list_ids"}
     if step == "MEMBER_MATCH":
         allowed[step] = {"action", "reference_id", "ruleset_id"}
-    if step in {"HYGIENE", "VALIDATION", "POST_AUDIT", "MATCH_KEY", "DEDUPLICATION", "SELECTION", "TOLERANCE"}:
+    if step in {"FILE_STANDARDISATION", "HYGIENE", "VALIDATION", "POST_AUDIT", "MATCH_KEY", "DEDUPLICATION", "SELECTION", "TOLERANCE"}:
         allowed[step] = {"ruleset_id"}
     if step == "VALIDATION":
         allowed[step] = {"ruleset_id", "threshold_ruleset_id"}
@@ -90,7 +90,7 @@ def validate_settings(db, step, settings):
         if not rule or rule.status != "PUBLISHED":
             raise ValueError("Select a published ruleset.")
         required_section = {
-            "VALIDATION": "VALIDATION", "POST_AUDIT": "VALIDATION",
+            "FILE_STANDARDISATION": "VALIDATION", "VALIDATION": "VALIDATION", "POST_AUDIT": "VALIDATION",
             "HYGIENE": "HYGIENE", "MATCH_KEY": "MATCHING", "MEMBER_MATCH": "MATCHING",
             "DEDUPLICATION": "MATCHING", "SELECTION": "SCORING",
             "TOLERANCE": "TOLERANCE",

@@ -34,8 +34,8 @@ export default function WidgetInspector({widget,config,settings,onChange,descrip
   widget:Widget;config:Configuration;settings:Settings;onChange:(s:Settings)=>void;description:string;intakeLayoutId?:number;partnerId?:number;selectedCampaignId?:number;qcCampaignId?:number;hasMediaLink?:boolean;onRefresh?:()=>void;cassSettings?:Settings;onCassChange?:(s:Settings)=>void;
 }) {
   const step=widget.step;
-  const ruleStep=["HYGIENE","VALIDATION","SELECTION","TOLERANCE","MEMBER_MATCH","DEDUPLICATION"].includes(step);
-  const neededSection=step==="TOLERANCE"?"TOLERANCE":(["VALIDATION","POST_AUDIT"].includes(step)?"VALIDATION":step==="HYGIENE"?"HYGIENE":["MEMBER_MATCH","DEDUPLICATION"].includes(step)?"MATCHING":"SCORING");
+  const ruleStep=["FILE_STANDARDISATION","HYGIENE","VALIDATION","SELECTION","TOLERANCE","MEMBER_MATCH","DEDUPLICATION"].includes(step);
+  const neededSection=step==="TOLERANCE"?"TOLERANCE":(["FILE_STANDARDISATION","VALIDATION","POST_AUDIT"].includes(step)?"VALIDATION":step==="HYGIENE"?"HYGIENE":["MEMBER_MATCH","DEDUPLICATION"].includes(step)?"MATCHING":"SCORING");
   const matchingRuleset=config.rulesets.find(r=>(r.section_key==="MATCHING"||r.section_key==="ALL")&&(r.partner_id==null||r.partner_id===partnerId));
   const availableRulesets=config.rulesets.filter(r=>["MEMBER_MATCH","DEDUPLICATION"].includes(step)?(r.section_key==="MATCHING"||r.section_key==="ALL"):(r.section_key||"ALL")==="ALL"||r.section_key===neededSection)
     .filter(r=>r.partner_id==null||r.partner_id===partnerId);
@@ -47,7 +47,7 @@ export default function WidgetInspector({widget,config,settings,onChange,descrip
   const validationRule=step==="VALIDATION"?(thresholdRule||rule):rule;
   // Older saved rules may include numeric character offsets from a text editor.
   // The worker consumes the named rule fields only.
-  const values=Object.fromEntries(Object.entries(validationRule?.[step as "HYGIENE"]||{}).filter(([key])=>!/^\d+$/.test(key)));
+  const values=Object.fromEntries(Object.entries(step==="FILE_STANDARDISATION"?validationRule?.VALIDATION||{}:validationRule?.[step as "HYGIENE"]||{}).filter(([key])=>!/^\d+$/.test(key)));
   const postalStep=step==="HYGIENE"?"CASS":step;
   const postalSettings=step==="HYGIENE"?(cassSettings||{}):settings;
   const onPostalChange=step==="HYGIENE"?(onCassChange||onChange):onChange;
@@ -120,6 +120,10 @@ export default function WidgetInspector({widget,config,settings,onChange,descrip
     </>}
     {step==="FILE_STANDARDISATION" && <>
       <p>The stage automatically uses the published file layout pinned at Intake. It renames partner columns to FMG field names and creates the standardized CSV used by the remaining pipeline.</p>
+      <label>Published Validation ruleset<select value={settings.ruleset_id||""} onChange={e=>onChange({...settings,ruleset_id:Number(e.target.value)||undefined})}>
+        <option value="">Use latest published Validation ruleset</option>{availableRulesets.filter(r=>r.section_key==="VALIDATION").map(r=><option key={r.id} value={r.id}>{r.display_name||`Validation v${r.version}`}</option>)}
+      </select></label>
+      {validationRule && <details><summary>Validation fields used for standardisation · v{validationRule.version}</summary><Values values={values}/></details>}
       {config.layouts.filter(l=>intakeLayoutId?l.id===intakeLayoutId:l.active).map(l=><details key={l.id} open><summary>{l.display_name} Â· source-to-standard mapping</summary><Values values={l.mapping}/></details>)}
       {!config.layouts.length && <p>No published partner layout is available. Intake needs an approved layout before a run can start.</p>}
     </>}
@@ -128,7 +132,7 @@ export default function WidgetInspector({widget,config,settings,onChange,descrip
       <p>Applies casing, spacing, street-type, directional, and apartment/unit formatting before postal verification.</p>
       <details><summary>Standardization defaults</summary><Values values={config.hygiene_defaults}/></details>
     </>}
-    {ruleStep && step!=="HYGIENE" && <>
+    {ruleStep && step!=="HYGIENE" && step!=="FILE_STANDARDISATION" && <>
       {step==="VALIDATION" ? <label>Published threshold ruleset<select value={settings.threshold_ruleset_id||""} onChange={e=>onChange({...settings,threshold_ruleset_id:Number(e.target.value)||undefined,ruleset_id:undefined})}>
         <option value="">Use effective threshold rules</option>{availableThresholdRulesets.map(r=><option key={r.id} value={r.id}>{r.display_name||`Ruleset v${r.version}`}{r.section_key&&r.section_key!=="ALL"?` Â· ${r.section_key.toLowerCase()}`:" Â· combined legacy thresholds"}</option>)}</select></label>
       : <label>{step==="TOLERANCE"?"Published threshold ruleset":["MEMBER_MATCH","DEDUPLICATION"].includes(step)?"Match key configuration":"Published ruleset"}<select value={settings.ruleset_id||""} onChange={e=>onChange({...settings,ruleset_id:Number(e.target.value)||undefined})}>
