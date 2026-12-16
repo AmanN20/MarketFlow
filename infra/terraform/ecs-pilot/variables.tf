@@ -38,12 +38,18 @@ variable "cache_node_type" {
 
 variable "worker_cpu" {
   type    = number
-  default = 512
+  default = 2048
 }
 
 variable "worker_memory" {
   type    = number
-  default = 2048
+  default = 8192
+}
+
+variable "worker_concurrency" {
+  type        = number
+  default     = 3
+  description = "Maximum number of pipeline jobs processed concurrently by the worker service."
 }
 
 variable "api_cpu" {

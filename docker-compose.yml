@@ -60,7 +60,7 @@ services:
       context: ./backend
       dockerfile: Dockerfile
     container_name: marketflow-worker
-    command: celery -A app.worker.celery_app worker --loglevel=info --concurrency=2
+    command: celery -A app.worker.celery_app worker --loglevel=info --concurrency=3
     env_file:
       - path: .env.example
         required: true

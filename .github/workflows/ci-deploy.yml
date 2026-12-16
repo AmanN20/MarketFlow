@@ -80,6 +80,9 @@ jobs:
       ECR_REPOSITORY: marketflow-pilot/backend
       WEB_BUCKET: marketflow-pilot-web-223258934601-ap-southeast-2
       CLOUDFRONT_DISTRIBUTION_ID: E1LTUZ8CSIL3Z1
+      WORKER_CPU: "2048"
+      WORKER_MEMORY: "8192"
+      WORKER_CONCURRENCY: "3"
     steps:
       - uses: actions/checkout@v4
       - uses: aws-actions/configure-aws-credentials@v4
@@ -104,10 +107,23 @@ jobs:
             family="marketflow-pilot-${service}"
             aws ecs describe-task-definition --task-definition "$family" \
               --query taskDefinition --output json > "/tmp/${service}-task-definition.json"
-            jq --arg image "$IMAGE" '
+            jq --arg image "$IMAGE" \
+              --arg service "$service" \
+              --arg worker_cpu "$WORKER_CPU" \
+              --arg worker_memory "$WORKER_MEMORY" \
+              --arg worker_concurrency "$WORKER_CONCURRENCY" '
               del(.taskDefinitionArn, .revision, .status, .requiresAttributes,
                   .compatibilities, .registeredAt, .registeredBy)
               | .containerDefinitions |= map(.image = $image)
+              | if $service == "worker" then
+                  .cpu = $worker_cpu
+                  | .memory = $worker_memory
+                  | .containerDefinitions |= map(
+                      if .name == "worker" then
+                        .command = ["celery", "-A", "app.worker.celery_app", "worker", "--loglevel=info", ("--concurrency=" + $worker_concurrency)]
+                      else . end
+                    )
+                else . end
             ' "/tmp/${service}-task-definition.json" > "/tmp/${service}-task-definition-new.json"
             task_definition=$(aws ecs register-task-definition \
               --cli-input-json "file:///tmp/${service}-task-definition-new.json" \

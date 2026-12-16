@@ -485,7 +485,7 @@ resource "aws_ecs_task_definition" "worker" {
     name        = "worker"
     image       = local.backend_image
     essential   = true
-    command     = ["celery", "-A", "app.worker.celery_app", "worker", "--loglevel=info", "--concurrency=1"]
+    command     = ["celery", "-A", "app.worker.celery_app", "worker", "--loglevel=info", "--concurrency=${var.worker_concurrency}"]
     environment = local.common_environment
     secrets     = local.secret_environment
     logConfiguration = { logDriver = "awslogs", options = {
