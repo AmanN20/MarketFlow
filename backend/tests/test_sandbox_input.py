@@ -3,6 +3,7 @@
 from app.api.v1.sandbox import (
     SandboxTolerance,
     _read_input,
+    _pinned_reference_ids,
     _reference_version_by_saved_id,
     _tolerance_results,
 )
@@ -58,3 +59,14 @@ def test_sandbox_resolves_saved_reference_id_as_string() -> None:
         assert resolved.id == reference.id
     finally:
         db.close()
+
+
+def test_sandbox_resolves_named_and_product_scoped_postal_reference_pins() -> None:
+    pinned = {
+        "CASS:GLOBAL:LIST:BASELINE": "11",
+        "CASS:TERM_LIFE_1:LIST:CAMPAIGN": "12",
+        "NCOA:GLOBAL:LIST:BASELINE": "21",
+    }
+
+    assert _pinned_reference_ids(pinned, "CASS", "TERM_LIFE_1") == ["12", "11"]
+    assert _pinned_reference_ids(pinned, "NCOA", "TERM_LIFE_1") == ["21"]

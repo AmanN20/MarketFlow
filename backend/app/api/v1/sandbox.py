@@ -38,6 +38,7 @@ from app.services.hygiene import standardize_records
 from app.services.cass import process_cass_records
 from app.services.ncoa import process_ncoa_records
 from app.services.match_key import generate_match_key
+from app.services.reference_scope import reference_key
 from app.services.suppression import find_suppression_reasons
 
 router = APIRouter(prefix="/api/v1/sandbox", tags=["Rules Sandbox"])
@@ -55,6 +56,18 @@ def _reference_version_by_saved_id(db: Session, reference_id: object) -> Referen
     return db.query(ReferenceVersion).filter(
         cast(ReferenceVersion.id, String) == str(reference_id)
     ).first()
+
+
+def _pinned_reference_ids(pinned: dict, ref_type: str, product_code: str | None) -> list[object]:
+    """Return legacy and scoped reference pins in most-specific-first order."""
+    keys = [ref_type]
+    product = product_code.strip().upper() if product_code else None
+    if product:
+        product_key = reference_key(ref_type, product)
+        keys.append(product_key)
+        keys.extend(sorted(key for key in pinned if key.startswith(f"{product_key}:LIST:")))
+    keys.extend(sorted(key for key in pinned if key.startswith(f"{ref_type}:GLOBAL:LIST:")))
+    return [pinned[key] for key in dict.fromkeys(keys) if pinned.get(key) is not None]
 
 METRICS = ("total_records", "valid_records", "rejected_records", "duplicate_records", "suppressed_records", "selected_records")
 
@@ -194,14 +207,25 @@ def _simulate(db: Session, run: Run, rules: SandboxSimulationRequest, frame: pl.
 
     standardized = [persisted_view(result.standardized_record) for result in standardize_records([persisted_view(row) for row in passed], rules.hygiene_rules or {})]
 
+    campaign = db.query(Campaign).filter(Campaign.id == run.campaign_id).first()
+    if campaign is None:
+        raise ValueError("Historical campaign is unavailable")
+    pinned = run.reference_version_ids if isinstance(run.reference_version_ids, dict) else {}
+
     def pinned_reference(ref_type: str) -> tuple[int, pl.DataFrame]:
-        version_id = (run.reference_version_ids or {}).get(ref_type)
-        version = _reference_version_by_saved_id(db, version_id) if version_id else None
-        if version is None:
+        candidates = _pinned_reference_ids(pinned, ref_type, run.product_code or campaign.product_code)
+        versions = [
+            version for candidate in candidates
+            if (version := _reference_version_by_saved_id(db, candidate)) is not None
+            and version.ref_type == ref_type
+        ]
+        version = max(versions, key=lambda item: (item.version_number, item.id), default=None)
+        storage_uri = pinned.get(f"{ref_type}_S3_KEY") or (version.storage_uri if version else None)
+        if not storage_uri:
             raise ValueError(f"Historical {ref_type} reference version is unavailable")
-        data = storage_client.get_bytes(version.storage_uri)
-        reference = pl.read_parquet(io.BytesIO(data)) if version.storage_uri.lower().endswith(".parquet") else pl.read_csv(io.BytesIO(data), infer_schema=False)
-        return version.id, reference
+        data = storage_client.get_bytes(storage_uri)
+        reference = pl.read_parquet(io.BytesIO(data)) if storage_uri.lower().endswith(".parquet") else pl.read_csv(io.BytesIO(data), infer_schema=False)
+        return (version.id if version else 0), reference
 
     cass_id, cass_reference = pinned_reference("CASS")
     cass_results = process_cass_records(standardized, cass_reference, reference_version_id=cass_id)
@@ -230,9 +254,6 @@ def _simulate(db: Session, run: Run, rules: SandboxSimulationRequest, frame: pl.
             survivors[key] = (row, completeness)
     duplicate_records = len(keyed) - len(survivors)
 
-    campaign = db.query(Campaign).filter(Campaign.id == run.campaign_id).first()
-    if campaign is None:
-        raise ValueError("Historical campaign is unavailable")
     target_states = {str(state).strip().upper() for state in (run.campaign_target_states_json or campaign.target_states_json or [])}
     eligible = []
     for key, (row, _) in survivors.items():
