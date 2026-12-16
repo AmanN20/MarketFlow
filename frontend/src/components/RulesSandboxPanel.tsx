@@ -50,6 +50,7 @@ export default function RulesSandboxPanel() {
   const [result, setResult] = useState<any>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [loadingDetails, setLoadingDetails] = useState(false);
 
   const headers = useMemo(() => ({ Authorization: `Bearer ${token()}`, "Content-Type": "application/json" }), []);
 
@@ -64,15 +65,27 @@ export default function RulesSandboxPanel() {
     setRunId(value);
     setResult(null);
     setDetails(null);
-    if (!value) return;
     setError("");
-    const response = await fetch(`/api/v1/sandbox/runs/${value}`, { headers });
-    const data = await response.json();
-    if (!response.ok) { setError(data.detail || "Unable to load the historical run"); return; }
-    setDetails(data);
-    const rules = data.ruleset || {};
-    setDraft({ validation: structuredClone(rules.validation_rules || {}), hygiene: structuredClone(rules.hygiene_rules || {}), matchKey: structuredClone(rules.match_key_config || {}), scoring: structuredClone(rules.scoring_config || {}) });
-    setTolerances(data.tolerances || []);
+    if (!value) return;
+    setLoadingDetails(true);
+    try {
+      const response = await fetch(`/api/v1/sandbox/runs/${encodeURIComponent(value)}`, { headers });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(data.detail || `Unable to load the historical run (HTTP ${response.status}).`);
+      }
+      if (!data || data.run_id !== value) {
+        throw new Error("The server returned details for a different run. Refresh the run list and try again.");
+      }
+      setDetails(data);
+      const rules = data.ruleset || {};
+      setDraft({ validation: structuredClone(rules.validation_rules || {}), hygiene: structuredClone(rules.hygiene_rules || {}), matchKey: structuredClone(rules.match_key_config || {}), scoring: structuredClone(rules.scoring_config || {}) });
+      setTolerances(data.tolerances || []);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Unable to load the selected run.");
+    } finally {
+      setLoadingDetails(false);
+    }
   }
 
   function editTolerance(index: number, key: string, value: string) {
@@ -115,6 +128,12 @@ export default function RulesSandboxPanel() {
         {runs.map((run) => <option key={run.run_id} value={run.run_id}>{run.run_id} — {run.raw_file_name} ({run.status})</option>)}
       </select>
       {runs.length === 0 && <p style={subStyle}>No historical runs with stored inputs are available yet.</p>}
+      {loadingDetails && <p role="status" style={subStyle}>Loading rules and run details…</p>}
+      {error && <p role="alert" style={errorStyle}>{error}</p>}
+      {details && <div style={runSummaryStyle}>
+        <strong>Selected run:</strong> {details.raw_file_name} · {details.status}<br />
+        {details.original?.total_records ?? 0} records · {details.original?.valid_records ?? 0} valid · {details.original?.rejected_records ?? 0} rejected · {details.original?.selected_records ?? 0} selected
+      </div>}
       {details && <p style={subStyle}>Pinned production context: ruleset v{details.ruleset?.version_number ?? "—"}; reference versions {details.reference_versions?.map((item: any) => `${item.type} v${item.version}`).join(", ") || "none recorded"}.</p>}
 
       {details && <>
@@ -129,7 +148,6 @@ export default function RulesSandboxPanel() {
         <div style={addRowStyle}><label style={labelStyle}>Pipeline step<select value={newStep} onChange={(event) => setNewStep(event.target.value)} style={inputStyle}>{toleranceSteps.map((step) => <option key={step} value={step}>{step}</option>)}</select></label><button type="button" onClick={addTolerance} style={secondaryButton}>Add threshold</button></div>
         <button type="button" onClick={simulate} disabled={busy} style={buttonStyle}>{busy ? "Simulating…" : "Run sandbox simulation"}</button>
       </>}
-      {error && <p style={errorStyle}>{error}</p>}
       {result && <Comparison result={result} />}
     </section>
   );
@@ -152,6 +170,7 @@ const secondaryButton: React.CSSProperties = { padding: "7px 10px", border: "1px
 const buttonStyle: React.CSSProperties = { marginTop: 16, padding: "10px 14px", border: 0, borderRadius: 5, background: "#162623", color: "#F6F4E8", fontWeight: 700, cursor: "pointer" };
 const safeStyle: React.CSSProperties = { alignSelf: "flex-start", padding: "7px 10px", borderRadius: 5, background: "#E5F7E9", color: "#137333", fontSize: 12, fontWeight: 700 };
 const errorStyle: React.CSSProperties = { color: "#A33A3A", background: "#FFF1F1", padding: 10, borderRadius: 5, fontSize: 13 };
+const runSummaryStyle: React.CSSProperties = { margin: "2px 0 12px", padding: 10, border: "1px solid #C0E1D2", borderRadius: 5, background: "#F2F8F2", color: "#334155", fontSize: 12.5, lineHeight: 1.6 };
 const tableStyle: React.CSSProperties = { width: "100%", borderCollapse: "collapse", fontSize: 12.5 };
 const cellStyle: React.CSSProperties = { padding: "9px 8px", textAlign: "left", borderBottom: "1px solid #D5DDD6" };
 const smallInputStyle: React.CSSProperties = { width: 80, padding: 6, border: "1px solid #A8B7AE", borderRadius: 4 };
