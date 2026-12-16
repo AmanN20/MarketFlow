@@ -5,6 +5,7 @@ Enterprise direct-mail marketing data processing platform delivering configurabl
 ---
 
 ## Documentation
+* [Presentation-friendly Architecture Overview](docs/architecture-presentation.md)
 * [Architecture Reference](docs/architecture.md)
 * [Agile Breakdown (Epics & Stories)](docs/agile-breakdown.md)
 * [Operations Runbook](docs/runbook.md)

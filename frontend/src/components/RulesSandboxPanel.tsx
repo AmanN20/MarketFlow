@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import RulesetFields from "./RulesetFields";
 
 type RuleSection = Record<string, unknown>;
@@ -40,6 +40,13 @@ function token() {
   return sessionStorage.getItem("mf_token") || "";
 }
 
+function requestHeaders() {
+  const accessToken = token();
+  return accessToken
+    ? { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" }
+    : null;
+}
+
 export default function RulesSandboxPanel() {
   const [runs, setRuns] = useState<SandboxRun[]>([]);
   const [runId, setRunId] = useState("");
@@ -52,14 +59,21 @@ export default function RulesSandboxPanel() {
   const [busy, setBusy] = useState(false);
   const [loadingDetails, setLoadingDetails] = useState(false);
 
-  const headers = useMemo(() => ({ Authorization: `Bearer ${token()}`, "Content-Type": "application/json" }), []);
-
   useEffect(() => {
+    const headers = requestHeaders();
+    if (!headers) {
+      setError("Your sign-in session is missing. Sign out and sign in again to load historical runs.");
+      return;
+    }
     fetch("/api/v1/sandbox/runs", { headers })
-      .then((response) => response.ok ? response.json() : Promise.reject(new Error("Unable to load historical runs")))
+      .then(async (response) => {
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.detail || `Unable to load historical runs (HTTP ${response.status}).`);
+        return data;
+      })
       .then(setRuns)
-      .catch((reason) => setError(reason.message));
-  }, [headers]);
+      .catch((reason) => setError(reason instanceof Error ? reason.message : "Unable to load historical runs."));
+  }, []);
 
   async function selectRun(value: string) {
     setRunId(value);
@@ -67,6 +81,11 @@ export default function RulesSandboxPanel() {
     setDetails(null);
     setError("");
     if (!value) return;
+    const headers = requestHeaders();
+    if (!headers) {
+      setError("Your sign-in session is missing. Sign out and sign in again, then reselect the run.");
+      return;
+    }
     setLoadingDetails(true);
     try {
       const response = await fetch(`/api/v1/sandbox/runs/${encodeURIComponent(value)}`, { headers });
@@ -101,6 +120,8 @@ export default function RulesSandboxPanel() {
     if (!runId) return;
     setBusy(true); setError(""); setResult(null);
     try {
+      const headers = requestHeaders();
+      if (!headers) throw new Error("Your sign-in session is missing. Sign out and sign in again before running the sandbox.");
       if (tolerances.some((row) => row.warn_threshold_pct === "" || row.stop_threshold_pct === "")) throw new Error("Enter warning and stop percentages for every draft threshold.");
       if (tolerances.some((row) => Number(row.stop_threshold_pct) < Number(row.warn_threshold_pct))) throw new Error("Each stop threshold must be at least its warning threshold.");
       const response = await fetch("/api/v1/sandbox/simulate", { method: "POST", headers, body: JSON.stringify({ run_id: runId, validation_rules: draft.validation, hygiene_rules: draft.hygiene, match_key_config: draft.matchKey, scoring_config: draft.scoring, tolerances }) });

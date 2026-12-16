@@ -55,7 +55,7 @@ try {
   else { npx playwright test }
   $testExitCode = $LASTEXITCODE
   if ($testExitCode -ne 0) { throw "Playwright reported failing test cases (exit code $testExitCode). See playwright/test-results and playwright/playwright-report." }
-  Write-Host "All 280 Playwright test cases passed (148 widget-registry + 132 application-wide across all role tabs)."
+  Write-Host "All 281 Playwright test cases passed (148 widget-registry + 132 application-wide + 1 end-to-end partner-to-run workflow)."
 } finally {
   if (-not $KeepServices) {
     docker compose -f $composeFile down --remove-orphans

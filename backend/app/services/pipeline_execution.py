@@ -929,6 +929,8 @@ def execute_pipeline(run_id: str) -> dict:
         binding = db.get(RunPipeline, run.id)
         version = db.get(PipelineVersion, binding.version_id) if binding else None
         skip = set(skipped_steps(db, version)) if version else set()
+        if version and ("VALIDATION" not in version.steps or "VALIDATION" in skip):
+            raise ValueError("Validation is required to create pipeline records. Enable the Validation widget and publish a new pipeline version.")
         steps = ordered_steps(step for step in version.steps if step not in skip) if version else DEFAULT_STEPS
 
         widgets = stage_settings(db, version)
