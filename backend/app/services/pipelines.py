@@ -2,7 +2,8 @@ from sqlalchemy.orm import Session
 
 from app.services.reference_scope import client_suppression_owner, reference_key
 from app.services.widget_library import bound_widgets
-from app.db.models import ClientInstructions, ClientSuppressionRecord, RunInstructions, PipelineConfiguration, PipelineVersion, ReferenceVersion, RunPipeline
+from app.db.models import ClientInstructions, ClientSuppressionRecord, RunInstructions, PipelineConfiguration, PipelineVersion, ReferenceVersion, RulesetVersion, RunPipeline
+from app.services.rulesets import published_ruleset_section_for
 
 def latest(db, partner_id, status=None):
     query = db.query(PipelineVersion).filter_by(partner_id=partner_id)
@@ -33,9 +34,24 @@ def pin_pipeline(db: Session, run, version):
     instructions = db.query(ClientInstructions.id).filter_by(partner_id=run.partner_id, status="PUBLISHED").order_by(ClientInstructions.id.desc()).first()
     if instructions:
         db.add(RunInstructions(run_id=run.id, instructions_id=instructions.id))
+    widgets = stage_settings(db, version) if version else {}
+    skipped = set(skipped_steps(db, version)) if version else set()
+    validation_active = version is None or (
+        "VALIDATION" in version.steps and "VALIDATION" not in skipped
+    )
+    selected_tolerance_id = None
+    if validation_active:
+        selected_tolerance_id = (
+            widgets.get("VALIDATION", {}).get("threshold_ruleset_id")
+            or widgets.get("TOLERANCE", {}).get("ruleset_id")
+        )
+    tolerance_ruleset = (
+        db.get(RulesetVersion, selected_tolerance_id)
+        if selected_tolerance_id
+        else published_ruleset_section_for(db, "TOLERANCE", run.partner_id)
+    )
+    run.tolerance_ruleset_version_id = tolerance_ruleset.id if tolerance_ruleset else run.ruleset_version_id
     if version:
-        widgets = stage_settings(db, version)
-        skipped = set(skipped_steps(db, version))
         pinned = dict(run.reference_version_ids or {})
         for step in ("CASS", "NCOA"):
             if step not in skipped and step in version.steps and step in widgets:

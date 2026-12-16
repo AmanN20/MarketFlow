@@ -3,6 +3,13 @@ from sqlalchemy import or_, text
 from app.db.models import PipelineWidget, ReferenceVersion, RulesetVersion, WidgetRelease
 from app.services.state_codes import STATE_NAME_TO_CODE
 
+TOLERANCE_CONFIGURABLE_STEPS = {
+    "FILE_STANDARDISATION", "VALIDATION", "HYGIENE", "CASS", "NCOA", "MEDIA_LINK",
+    "UNIVERSE", "MEMBER_MATCH", "PROSPECT_SPLIT", "SUPPRESSION", "STATE_FILTER",
+    "DEDUPLICATION", "CLIENT_SUPPRESSION", "SEED_BUILD", "SELECTION", "POST_AUDIT",
+    "SPOKEN_KEY", "FULFILMENT_QC", "OUTPUT",
+}
+
 # The implementation key identifies an existing worker handler. A release stores
 # the business-facing name and the configuration the handler will actually use.
 TEMPLATES = {
@@ -97,7 +104,7 @@ def validate_settings(db, step, settings):
         }[step]
         if (rule.section_key or "ALL") not in {"ALL", required_section}:
             raise ValueError(f"Select a published {required_section.lower()} ruleset for this pipeline stage.")
-    if step == "VALIDATION" and "threshold_ruleset_id" in settings:
+    if "threshold_ruleset_id" in settings:
         threshold_id = settings["threshold_ruleset_id"]
         threshold = db.get(RulesetVersion, threshold_id) if type(threshold_id) is int else None
         if not threshold or threshold.status != "PUBLISHED" or (threshold.section_key or "ALL") not in {"ALL", "TOLERANCE"}:
@@ -118,6 +125,8 @@ def validate_settings(db, step, settings):
         ids = settings.get("list_ids", [])
         if not isinstance(ids, list) or any(type(value) is not int for value in ids):
             raise ValueError("Choose published client suppression lists.")
+    if step in TOLERANCE_CONFIGURABLE_STEPS:
+        allowed.setdefault(step, set()).add("threshold_ruleset_id")
     if set(settings) - allowed.get(step, set()):
         raise ValueError("Unsupported widget setting.")
     if step == "STATE_FILTER" and ("states" in settings or "mode" in settings):

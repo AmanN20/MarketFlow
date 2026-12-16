@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.db.models import ApprovalRequest, PipelineVersion, Run, RunPipeline, RunStepMetric, ToleranceRule
 from app.services.pipelines import skipped_steps, stage_settings
+from app.services.rulesets import published_ruleset_section_for
 
 
 @dataclass(frozen=True)
@@ -44,13 +45,23 @@ def tolerance_rule_for(db: Session, run: Run, metric: RunStepMetric) -> Toleranc
     step_name = metric.step_name.strip().upper()
     binding = db.get(RunPipeline, run.id)
     pipeline = db.get(PipelineVersion, binding.version_id) if binding else None
-    if pipeline and ("TOLERANCE" not in pipeline.steps or "TOLERANCE" in skipped_steps(db, pipeline)):
-        return None
     pipeline_settings = stage_settings(db, pipeline) if pipeline else {}
     tolerance_settings = pipeline_settings.get("TOLERANCE", {})
     validation_settings = pipeline_settings.get("VALIDATION", {})
-    selected_ruleset_id = validation_settings.get("threshold_ruleset_id") or tolerance_settings.get("ruleset_id")
-    ruleset_version_id = selected_ruleset_id or run.ruleset_version_id
+    validation_active = pipeline is None or (
+        "VALIDATION" in pipeline.steps and "VALIDATION" not in skipped_steps(db, pipeline)
+    )
+    step_override = pipeline_settings.get(step_name, {}).get("threshold_ruleset_id")
+    selected_ruleset_id = step_override if not validation_active else None
+    selected_ruleset_id = selected_ruleset_id or (
+        run.tolerance_ruleset_version_id
+        or validation_settings.get("threshold_ruleset_id")
+        or tolerance_settings.get("ruleset_id")
+    )
+    if selected_ruleset_id is None:
+        selected_ruleset = published_ruleset_section_for(db, "TOLERANCE", run.partner_id)
+        selected_ruleset_id = selected_ruleset.id if selected_ruleset else run.ruleset_version_id
+    ruleset_version_id = selected_ruleset_id
     partner_rule = db.query(ToleranceRule).filter(
         ToleranceRule.ruleset_version_id == ruleset_version_id,
         ToleranceRule.partner_id == run.partner_id,

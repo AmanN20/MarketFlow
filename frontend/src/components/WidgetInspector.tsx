@@ -30,8 +30,8 @@ function Values({values}:{values:Record<string,unknown>}) {
 }
 function refLabel(r:Reference){return (r.name||r.file||r.type)+" Â· v"+r.version+" Â· "+(r.product||"Global")+" Â· "+r.rows.toLocaleString()+" rows";}
 
-export default function WidgetInspector({widget,config,settings,onChange,description,intakeLayoutId,partnerId,selectedCampaignId,qcCampaignId,hasMediaLink,onRefresh,cassSettings,onCassChange}:{
-  widget:Widget;config:Configuration;settings:Settings;onChange:(s:Settings)=>void;description:string;intakeLayoutId?:number;partnerId?:number;selectedCampaignId?:number;qcCampaignId?:number;hasMediaLink?:boolean;onRefresh?:()=>void;cassSettings?:Settings;onCassChange?:(s:Settings)=>void;
+export default function WidgetInspector({widget,config,settings,onChange,description,intakeLayoutId,partnerId,selectedCampaignId,qcCampaignId,hasMediaLink,onRefresh,cassSettings,onCassChange,showStepThreshold=false,toleranceSteps}:{
+  widget:Widget;config:Configuration;settings:Settings;onChange:(s:Settings)=>void;description:string;intakeLayoutId?:number;partnerId?:number;selectedCampaignId?:number;qcCampaignId?:number;hasMediaLink?:boolean;onRefresh?:()=>void;cassSettings?:Settings;onCassChange?:(s:Settings)=>void;showStepThreshold?:boolean;toleranceSteps?:string[];
 }) {
   const step=widget.step;
   const ruleStep=["FILE_STANDARDISATION","HYGIENE","VALIDATION","SELECTION","TOLERANCE","MEMBER_MATCH","DEDUPLICATION"].includes(step);
@@ -41,6 +41,9 @@ export default function WidgetInspector({widget,config,settings,onChange,descrip
     .filter(r=>r.partner_id==null||r.partner_id===partnerId);
   const availableThresholdRulesets=config.rulesets.filter(r=>(r.section_key||"ALL")==="ALL"||r.section_key==="TOLERANCE")
     .filter(r=>r.partner_id==null||r.partner_id===partnerId);
+  const localToleranceSteps=showStepThreshold
+    ?(toleranceSteps||(["FILE_STANDARDISATION","HYGIENE","CASS","NCOA","MEDIA_LINK","UNIVERSE","MEMBER_MATCH","PROSPECT_SPLIT","SUPPRESSION","STATE_FILTER","DEDUPLICATION","CLIENT_SUPPRESSION","SEED_BUILD","SELECTION","POST_AUDIT","SPOKEN_KEY","FULFILMENT_QC","OUTPUT"].includes(step)?[step]:[]))
+    :[];
   const pinnedRule=settings.ruleset_id?config.rulesets.find(r=>r.id===settings.ruleset_id):undefined;
   const rule=pinnedRule || config.rulesets.find(r=>r.version===config.ruleset && ((r.section_key||"ALL")==="ALL"||r.section_key===neededSection) && (r.partner_id==null||r.partner_id===partnerId));
   const thresholdRule=settings.threshold_ruleset_id?config.rulesets.find(r=>r.id===settings.threshold_ruleset_id):undefined;
@@ -132,7 +135,7 @@ export default function WidgetInspector({widget,config,settings,onChange,descrip
       <p>Applies casing, spacing, street-type, directional, and apartment/unit formatting before postal verification.</p>
       <details><summary>Standardization defaults</summary><Values values={config.hygiene_defaults}/></details>
     </>}
-    {ruleStep && step!=="HYGIENE" && step!=="FILE_STANDARDISATION" && <>
+    {ruleStep && step!=="HYGIENE" && step!=="FILE_STANDARDISATION" && !(step==="VALIDATION"&&showStepThreshold) && <>
       {step==="VALIDATION" ? <label>Published threshold ruleset<select value={settings.threshold_ruleset_id||""} onChange={e=>onChange({...settings,threshold_ruleset_id:Number(e.target.value)||undefined,ruleset_id:undefined})}>
         <option value="">Use effective threshold rules</option>{availableThresholdRulesets.map(r=><option key={r.id} value={r.id}>{r.display_name||`Ruleset v${r.version}`}{r.section_key&&r.section_key!=="ALL"?` Â· ${r.section_key.toLowerCase()}`:" Â· combined legacy thresholds"}</option>)}</select></label>
       : <label>{step==="TOLERANCE"?"Published threshold ruleset":["MEMBER_MATCH","DEDUPLICATION"].includes(step)?"Match key configuration":"Published ruleset"}<select value={settings.ruleset_id||""} onChange={e=>onChange({...settings,ruleset_id:Number(e.target.value)||undefined})}>
@@ -192,5 +195,21 @@ export default function WidgetInspector({widget,config,settings,onChange,descrip
     {step==="NCOA" && Object.keys(config.client_instructions).length>0 && <details open><summary>Published client instructions</summary><Values values={config.client_instructions}/></details>}
     {step==="OUTPUT" && <Values values={config.outputs}/>}
     {step==="TOLERANCE" && <>{!rules.length && <p>No thresholds configured for this ruleset. Create and publish them under Business Rules â†’ Threshold rules.</p>}{rules.length>0 && <details open><summary>Tolerance gates Â· {settings.ruleset_id?rule?.display_name:"effective baseline"}</summary>{rules.map((t,i)=><p key={i}>{t.step} / {t.scope} Â· {t.metric} Â· warn {t.warn}% / stop {t.stop}%</p>)}</details>}</>}
+    {localToleranceSteps.length>0 && <fieldset><legend>Stage tolerance rules</legend><p>Client Rules is skipped. Choose a published Tolerance ruleset for each stage, or use the run's default threshold rules.</p>{localToleranceSteps.map(toleranceStep=>{
+      const targetSettings=toleranceStep==="CASS"?(cassSettings||{}):settings;
+      const updateTarget=toleranceStep==="CASS"?(onCassChange||onChange):onChange;
+      const toleranceId=targetSettings.threshold_ruleset_id;
+      const options=config.rulesets.filter(r=>r.section_key==="TOLERANCE"&&(r.partner_id==null||r.partner_id===partnerId));
+      const selected=config.rulesets.find(r=>r.id===toleranceId);
+      const thresholdRows=(selected?.tolerance_rules||[]).filter(row=>row.step_name.toUpperCase()===toleranceStep&&(row.partner_id===partnerId||row.partner_id===null));
+      const threshold=thresholdRows.find(row=>row.partner_id===partnerId)||thresholdRows.find(row=>row.partner_id===null);
+      return <label key={toleranceStep}>{toleranceStep.replace(/_/g," ")} threshold ruleset<select value={toleranceId||""} onChange={event=>updateTarget({...targetSettings,threshold_ruleset_id:Number(event.target.value)||undefined})}>
+        <option value="">Use run's default threshold rules</option>{options.map(option=>{
+          const rows=(option.tolerance_rules||[]).filter(row=>row.step_name.toUpperCase()===toleranceStep&&(row.partner_id===partnerId||row.partner_id===null));
+          const item=rows.find(row=>row.partner_id===partnerId)||rows.find(row=>row.partner_id===null);
+          const suffix=item?` · warn ${item.warn_threshold_pct}% / stop ${item.stop_threshold_pct}%`:" · no threshold for this stage";
+          return <option key={option.id} value={option.id}>{option.display_name||`Tolerance v${option.version}`}{suffix}</option>;
+        })}</select>{toleranceId&&!threshold&&<small>The selected ruleset has no threshold row for {toleranceStep.replace(/_/g," ")}.</small>}{!options.length&&<small>No published Tolerance rulesets are available for this partner.</small>}</label>;
+    })}</fieldset>}
   </section>;
 }

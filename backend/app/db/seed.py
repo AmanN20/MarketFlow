@@ -151,6 +151,7 @@ def ensure_configuration_schema() -> None:
         },
         "runs": {
             "layout_version_id": "INTEGER",
+            "tolerance_ruleset_version_id": "INTEGER REFERENCES ruleset_versions(id)",
             "product_code": "VARCHAR(64)",
             "reference_version_ids": "JSON DEFAULT '{}'::json",
             "intake_rejection_reason": "TEXT",

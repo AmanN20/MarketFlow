@@ -212,6 +212,11 @@ def validate_stage(db, partner_id, step, settings, *, draft=False):
             ruleset = db.get(RulesetVersion, settings[key]) if type(settings[key]) is int else None
             if ruleset and ruleset.partner_id not in (None, partner_id):
                 raise ValueError("Select a ruleset published for this partner or a global ruleset.")
+            if key == "threshold_ruleset_id" and (
+                not ruleset or ruleset.status != "PUBLISHED"
+                or (ruleset.section_key or "ALL") not in {"ALL", "TOLERANCE"}
+            ):
+                raise ValueError("Select a published Tolerance ruleset for this pipeline stage.")
             if key == "ruleset_id" and step in {"MEMBER_MATCH", "DEDUPLICATION"} and ruleset and (ruleset.status != "PUBLISHED" or ruleset.section_key not in {"MATCHING", "ALL"}):
                 raise ValueError("Select a published matching ruleset for the match key.")
     if step in {"CASS", "NCOA"}:

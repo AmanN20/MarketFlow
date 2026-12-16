@@ -146,6 +146,8 @@ function Editor({partner,onConfigure}: {onConfigure:(tab:string)=>void; partner:
   const library = plan.library;
   const bound = (step:string) => library.find(w=>w.id===plan.widgets[step]) ?? library.find(w=>w.id===inspected&&w.step===step) ?? library.find(w=>w.step===step&&w.partner_id===partner.id) ?? library.find(w=>w.step===step && w.partner_id===null)!;
   const hasMediaLink=plan.steps.includes("MEDIA_LINK")&&!plan.skipped_steps.includes("MEDIA_LINK");
+  const showStepThreshold=!
+    (plan.steps.includes("VALIDATION")&&!plan.skipped_steps.includes("VALIDATION"));
   const selectedMediaCampaignId=hasMediaLink?mediaCampaignSelection(plan.stage_settings.MEDIA_LINK)?.[0]:undefined;
   const pipelineCampaignId=selectedMediaCampaignId??plan.stage_settings.STATE_FILTER?.campaign_id;
   const visualSteps=plan.steps.filter(step=>step!=="CASS"||!plan.steps.includes("HYGIENE"));
@@ -275,7 +277,7 @@ function Editor({partner,onConfigure}: {onConfigure:(tab:string)=>void; partner:
     const operationIncluded=renderPlan.steps.includes(step);
     return <section className="pd-operation" key={step}>
       <h4>{operationIndex+1}. {operation.name}</h4>
-      <WidgetInspector widget={operation} config={renderPlan.configuration} description={operation.custom?(operation.description||"Custom processing stage configured in the Widget Registry."):sources[step]} partnerId={partner.id} intakeLayoutId={renderPlan.stage_settings.INTAKE?.layout_id} selectedCampaignId={selectedMediaCampaignId} qcCampaignId={pipelineCampaignId} hasMediaLink={hasMediaLink} onRefresh={()=>void refreshPipelineConfiguration()}
+      <WidgetInspector widget={operation} config={renderPlan.configuration} description={operation.custom?(operation.description||"Custom processing stage configured in the Widget Registry."):sources[step]} partnerId={partner.id} intakeLayoutId={renderPlan.stage_settings.INTAKE?.layout_id} selectedCampaignId={selectedMediaCampaignId} qcCampaignId={pipelineCampaignId} hasMediaLink={hasMediaLink} showStepThreshold={showStepThreshold} onRefresh={()=>void refreshPipelineConfiguration()}
         settings={renderPlan.stage_settings[step]||(operation.custom?operation.settings:{})} onChange={settings=>{
           const steps=renderPlan.steps.includes(step)?[...renderPlan.steps]:insertAtStagePosition(renderPlan.steps,[step],renderPlan.stages);
           const widgets={...renderPlan.widgets};if(operation.custom)widgets[step]=operation.id;else delete widgets[step];
@@ -316,10 +318,10 @@ function Editor({partner,onConfigure}: {onConfigure:(tab:string)=>void; partner:
       <aside className="pd-right">
         <h3>{visualIndex+1}. {widget.name}</h3>
         {stage.name==="Address hygiene" ? <>
-          <WidgetInspector widget={bound("HYGIENE")} config={plan.configuration} description={sources.HYGIENE} partnerId={partner.id} intakeLayoutId={plan.stage_settings.INTAKE?.layout_id} cassSettings={plan.stage_settings.CASS||{}} onCassChange={cass=>updateAddressHygiene(plan.stage_settings.HYGIENE||{},cass)} onRefresh={()=>void refreshPipelineConfiguration()}
+          <WidgetInspector widget={bound("HYGIENE")} config={plan.configuration} description={sources.HYGIENE} partnerId={partner.id} intakeLayoutId={plan.stage_settings.INTAKE?.layout_id} showStepThreshold={showStepThreshold} toleranceSteps={stage.operations.includes("CASS")?["HYGIENE","CASS"]:["HYGIENE"]} cassSettings={plan.stage_settings.CASS||{}} onCassChange={cass=>updateAddressHygiene(plan.stage_settings.HYGIENE||{},cass)} onRefresh={()=>void refreshPipelineConfiguration()}
             settings={plan.stage_settings.HYGIENE||{}} onChange={hygiene=>updateAddressHygiene(hygiene,plan.stage_settings.CASS||{})}/>
           {stage.operations.filter(step=>!(["HYGIENE","CASS"].includes(step))).map((step,index)=>renderStageOperation(step,index))}
-        </> : stage.operations.length>1 ? stage.operations.map((step,index)=>renderStageOperation(step,index)) : <WidgetInspector widget={widget} config={plan.configuration} description={widget.custom?(widget.description||"Custom processing stage configured in the Widget Registry."):sources[widget.step]} partnerId={partner.id} intakeLayoutId={plan.stage_settings.INTAKE?.layout_id} selectedCampaignId={selectedMediaCampaignId} qcCampaignId={pipelineCampaignId} hasMediaLink={hasMediaLink} onRefresh={()=>void refreshPipelineConfiguration()}
+        </> : stage.operations.length>1 ? stage.operations.map((step,index)=>renderStageOperation(step,index)) : <WidgetInspector widget={widget} config={plan.configuration} description={widget.custom?(widget.description||"Custom processing stage configured in the Widget Registry."):sources[widget.step]} partnerId={partner.id} intakeLayoutId={plan.stage_settings.INTAKE?.layout_id} selectedCampaignId={selectedMediaCampaignId} qcCampaignId={pipelineCampaignId} hasMediaLink={hasMediaLink} showStepThreshold={showStepThreshold} onRefresh={()=>void refreshPipelineConfiguration()}
           settings={(!included && (widget.custom||widget.partner_id) ? widget.settings : plan.stage_settings[widget.step]) || (widget.step==="MEMBER_MATCH"?{action:plan.member_action}:{})}
           onChange={settings=>{
             const steps=plan.steps.includes(widget.step)?plan.steps:insertAtStagePosition(plan.steps,[widget.step],plan.stages);

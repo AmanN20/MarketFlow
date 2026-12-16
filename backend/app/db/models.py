@@ -343,6 +343,7 @@ class Run(Base):
     product_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     campaign_target_states_json: Mapped[list] = mapped_column(JSON, default=list)
     ruleset_version_id: Mapped[int] = mapped_column(ForeignKey("ruleset_versions.id"), nullable=False)
+    tolerance_ruleset_version_id: Mapped[int | None] = mapped_column(ForeignKey("ruleset_versions.id"), nullable=True)
     layout_version_id: Mapped[int | None] = mapped_column(ForeignKey("partner_layouts.id"), nullable=True, index=True)
     reference_version_ids: Mapped[dict] = mapped_column(JSON, default=dict)
     status: Mapped[str] = mapped_column(String(32), default="QUEUED", index=True)
