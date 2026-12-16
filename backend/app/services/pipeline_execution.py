@@ -11,6 +11,7 @@ import io
 import json
 import re
 import time
+from types import SimpleNamespace
 
 import polars as pl
 from openpyxl import load_workbook
@@ -70,6 +71,23 @@ MAIL_OUTPUT_FIELDS = (
 )
 
 REJECT_OUTPUT_FIELDS = MAIL_OUTPUT_FIELDS + ("rejected_step", "reason_code", "reason_codes")
+
+
+def _read_member_holdings_s3(key: str) -> list[dict[str, str]]:
+    data = storage_client.get_bytes(key)
+    reader = csv.DictReader(io.StringIO(data.decode("utf-8-sig"), newline=""), strict=True)
+    required = {"member_id", "product_code", "first_name", "last_name", "address_1", "city", "state", "zip"}
+    headers = reader.fieldnames or []
+    if len(headers) != len(set(headers)) or not required.issubset(headers):
+        raise ValueError("S3 member holdings CSV must include: " + ", ".join(sorted(required)))
+    rows = []
+    for row in reader:
+        if None in row or any(not (row.get(field) or "").strip() for field in required):
+            raise ValueError(f"S3 member holdings CSV has missing or extra values on row {reader.line_num}.")
+        rows.append({name: (value or "").strip() for name, value in row.items()})
+    if not rows:
+        raise ValueError("S3 member holdings CSV contains no records.")
+    return rows
 
 
 def _checkpoint(db, run: Run, step: str, *, counts: dict, started: float, artifact_uri: str | None = None) -> None:
@@ -597,6 +615,7 @@ def execute_pipeline(run_id: str) -> dict:
                 elif index >= prospect_count:
                     _lineage(db, record, "MEMBER_INPUT", {}, {
                         "population_id": population.id, "source_row": index - prospect_count + 2,
+                        "s3_key": universe_config.get("member_s3_key"),
                         "member_id": row["member_id"], "product": row["product_code"],
                     })
             _checkpoint(
@@ -920,6 +939,10 @@ def execute_pipeline(run_id: str) -> dict:
         if "UNIVERSE" in steps and universe_config.get("population_id"):
             population = db.query(MemberPopulation).filter_by(id=universe_config["population_id"],
                                                               partner_id=run.partner_id, status="PUBLISHED").one()
+        elif "UNIVERSE" in steps and universe_config.get("member_s3_key"):
+            member_rows = _read_member_holdings_s3(universe_config["member_s3_key"])
+            population = SimpleNamespace(id=None, filename=universe_config["member_s3_key"],
+                                         rows=member_rows, record_count=len(member_rows))
 
         def execute_universe():
             started = time.monotonic()

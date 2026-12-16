@@ -188,6 +188,13 @@ class SuppressionDatabaseSourcePayload(BaseModel):
     partner_id: int | None = Field(default=None, gt=0)
 
 
+class SuppressionS3SourcePayload(BaseModel):
+    key: str = Field(min_length=1, max_length=1024)
+    product_code: str | None = None
+    dataset_name: str | None = None
+    partner_id: int | None = Field(default=None, gt=0)
+
+
 def _serialize_ruleset(item: RulesetVersion, db: Session | None = None) -> dict:
     return {
         "id": item.id,
@@ -310,6 +317,41 @@ def _set_exclusion_rows_active(db: Session, ref_type: str, reference_version_id:
         db.query(model).filter(model.reference_version_id == reference_version_id).update({"is_active": active}, synchronize_session=False)
 
 
+def _s3_suppression_prefixes(ref_type: str, partner: Partner | None = None) -> list[str]:
+    names = {
+        "DECEASED": ["reference/global/deceased", "reference/deceased"],
+        "DO_NOT_MAIL": ["reference/global/do-not-mail", "reference/do-not-mail"],
+        "POLICYHOLDERS": ["reference/global/policyholders", "reference/policyholders"],
+        "PRIOR_RESPONDERS": ["reference/global/prior-responders", "reference/prior-responders"],
+        "CLIENT_SUPPRESSION": [],
+    }
+    prefixes = names.get(ref_type, [])
+    if partner:
+        partner_code = partner.code
+        partner_names = {
+            "POLICYHOLDERS": "policyholders",
+            "PRIOR_RESPONDERS": "prior-responders",
+            "CLIENT_SUPPRESSION": "client-suppression",
+        }
+        name = partner_names.get(ref_type)
+        if name:
+            prefixes = [f"reference/{partner_code}/{name}", *prefixes]
+    return prefixes
+
+
+def _s3_suppression_objects(ref_type: str, partner: Partner | None = None) -> list[str]:
+    if storage_client.backend != "s3" or ref_type not in EXCLUSION_TYPES:
+        return []
+    keys: set[str] = set()
+    for prefix in _s3_suppression_prefixes(ref_type, partner):
+        try:
+            keys.update(key for key in storage_client.list_keys(prefix)
+                        if key.startswith(prefix.rstrip("/") + "/") and key.lower().endswith(".csv"))
+        except Exception:
+            continue
+    return sorted(keys)
+
+
 @router.get("/reference-data")
 def list_reference_versions(
     current_user: User = Depends(require_roles("ADMIN", "DATA_OPS")),
@@ -335,6 +377,61 @@ def list_reference_versions(
         elif item.ref_type in PARTNER_SCOPED_OPTIONAL_LISTS:
             payload["partner_id"] = suppression_owner_partner_id(db, item)
     return serialized
+
+
+@router.get("/reference-data/{ref_type}/s3-sources")
+def list_s3_suppression_sources(
+    ref_type: str,
+    partner_id: int | None = None,
+    current_user: User = Depends(require_roles("ADMIN", "DATA_OPS")),
+    db: Session = Depends(get_db),
+) -> list[dict[str, str]]:
+    ref_type = ref_type.upper()
+    if ref_type not in EXCLUSION_TYPES:
+        raise HTTPException(status_code=400, detail="Unsupported suppression dataset")
+    partner = None
+    if ref_type in PARTNER_SCOPED_OPTIONAL_LISTS | {"CLIENT_SUPPRESSION"}:
+        if not partner_id:
+            return []
+        partner = db.get(Partner, partner_id)
+        if not partner:
+            raise HTTPException(status_code=404, detail="Partner not found")
+        enforce_partner_scope(current_user, partner_id)
+    return [{"key": key, "filename": key.rsplit("/", 1)[-1]} for key in _s3_suppression_objects(ref_type, partner)]
+
+
+@router.post("/reference-data/{ref_type}/from-s3", status_code=status.HTTP_201_CREATED)
+async def submit_s3_suppression_source(
+    ref_type: str,
+    payload: SuppressionS3SourcePayload,
+    current_user: User = Depends(require_roles("ADMIN", "DATA_OPS")),
+    db: Session = Depends(get_db),
+) -> dict:
+    ref_type = ref_type.upper()
+    if ref_type not in EXCLUSION_TYPES:
+        raise HTTPException(status_code=400, detail="Unsupported suppression dataset")
+    partner = db.get(Partner, payload.partner_id) if payload.partner_id else None
+    if ref_type in PARTNER_SCOPED_OPTIONAL_LISTS | {"CLIENT_SUPPRESSION"}:
+        if partner is None:
+            raise HTTPException(status_code=400, detail="Choose the partner that owns this list")
+        enforce_partner_scope(current_user, partner.id)
+    if payload.key not in _s3_suppression_objects(ref_type, partner):
+        raise HTTPException(status_code=400, detail="Choose a CSV from this dataset's S3 folder")
+    try:
+        data = storage_client.get_bytes(payload.key)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Could not read the selected S3 file") from exc
+    source_file = UploadFile(filename=payload.key.rsplit("/", 1)[-1], file=io.BytesIO(data))
+    return await upload_reference_data(
+        ref_type=ref_type,
+        file=source_file,
+        effective_from=None,
+        product_code=payload.product_code,
+        dataset_name=payload.dataset_name,
+        partner_id=payload.partner_id,
+        current_user=current_user,
+        db=db,
+    )
 
 
 @router.get("/suppression-products")

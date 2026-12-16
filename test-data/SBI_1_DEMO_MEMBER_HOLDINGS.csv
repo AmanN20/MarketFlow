@@ -1,0 +1,2 @@
+member_id,product_code,first_name,last_name,address_1,city,state,zip
+DEMO-SBI1-001,DEMO_ONLY_PRODUCT,Demo,Member Test,999 TEST DATA LANE,Testville,CA,00000

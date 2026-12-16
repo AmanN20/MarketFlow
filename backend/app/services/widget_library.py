@@ -59,7 +59,7 @@ def validate_settings(db, step, settings):
     if step == "MEDIA_LINK":
         allowed[step] = {"media_id", "campaign_id", "campaign_ids"}
     if step == "UNIVERSE":
-        allowed[step] = {"population_id", "max_member_records"}
+        allowed[step] = {"population_id", "member_s3_key", "max_member_records"}
     if step == "SEED_BUILD":
         allowed[step] = {"seed_id", "quantity", "interval", "cap_mode"}
     if step == "CLIENT_SUPPRESSION":

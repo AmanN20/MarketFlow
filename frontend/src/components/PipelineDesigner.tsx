@@ -213,6 +213,7 @@ function Editor({partner, onRunCreated,onConfigure}: {onConfigure:(tab:string)=>
     }
     if(step==="UNIVERSE") {
       const population=config.member_populations.find(s=>s.id===settings.population_id);
+      if(settings.member_s3_key) return `S3 holdings · ${String(settings.member_s3_key).split("/").pop()} · up to ${(settings.max_member_records??1000).toLocaleString()} additions`;
       return population?`${population.rows.toLocaleString()} holdings · up to ${(settings.max_member_records??1000).toLocaleString()} additions`:"Choose member holdings";
     }
     if(step==="INTAKE") return settings.layout_id?(config.layouts.find(l=>l.id===settings.layout_id)?.display_name||"Published layout"):config.layouts.length+" approved layouts";

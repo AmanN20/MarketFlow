@@ -11,6 +11,7 @@ export type Configuration = {
   seed_files:{id:number;rows:number;filename:string}[];
 
   member_populations:{id:number;rows:number;filename:string}[];
+  member_s3_files:{key:string;filename:string}[];
   landing:string;delivery_schedule:string;layouts:{id:number;version:number;display_name:string;active:boolean;intake?:Record<string,unknown>;format:string;mapping:Record<string,string>}[];
   campaigns:{id:number;name:string;campaign_code?:string|null;offer_code?:string|null;product:string;states:string[];cap:number;control_pct:number;drop_date:string;schedule:string|null}[];
   ruleset:number|null;rulesets:Rule[];references:Reference[];s3_references:{CASS:string[];NCOA:string[]};
@@ -101,8 +102,12 @@ export default function WidgetInspector({widget,config,settings,onChange,descrip
       <p>QC also checks the output column structure and confirms the mailing count does not exceed the campaign limit.</p>
     </>}
     {step==="UNIVERSE" && <>
-      <label>Published member holdings file<select value={settings.population_id||""} onChange={e=>onChange({...settings,population_id:Number(e.target.value)||undefined,max_member_records:settings.max_member_records??1000})}>
-        <option value="">Select a member file</option>{config.member_populations.map(s=><option key={s.id} value={s.id}>{s.filename} / v{s.id} / {s.rows} rows</option>)}</select></label>
+      <label>Member holdings file<select value={settings.member_s3_key?`s3:${settings.member_s3_key}`:settings.population_id?`db:${settings.population_id}`:""} onChange={e=>{const value=e.target.value;onChange({...settings,population_id:value.startsWith("db:")?Number(value.slice(3))||undefined:undefined,member_s3_key:value.startsWith("s3:")?value.slice(3):undefined,max_member_records:settings.max_member_records??1000})}}>
+        <option value="">Select a member file</option>
+        {config.member_s3_files.length>0&&<optgroup label="S3 member holdings">{config.member_s3_files.map(file=><option key={file.key} value={`s3:${file.key}`}>{file.key}</option>)}</optgroup>}
+        {config.member_populations.length>0&&<optgroup label="Previously uploaded files">{config.member_populations.map(s=><option key={s.id} value={`db:${s.id}`}>{s.filename} / v{s.id} / {s.rows} rows</option>)}</optgroup>}
+      </select></label>
+      <p>Upload a CSV to <code>reference/&lt;partner-code&gt;/member-holdings/</code> in the configured S3 bucket, then refresh this page to see it here.</p>
       <label>Maximum existing-customer records to add<input type="number" min="0" step="1" value={settings.max_member_records??1000} onChange={e=>onChange({...settings,max_member_records:Number(e.target.value)})}/></label>
       <p>Prospects already in the incoming file do not count toward this limit. Existing customers who own the campaign product are excluded; other-product customers can be added up to this limit.</p>
     </>}

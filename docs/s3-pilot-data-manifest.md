@@ -15,6 +15,12 @@ This manifest records synthetic fixtures found in the workspace. It includes hea
 | SD addresses | ICICI | `test-data/ICICI_SD_FILE_RECORDS_TEST.csv` | 5 | `ce48e83a9a34c4058279d1a869132504b84b9596ff9da2de2db8476dec74c05a` | `reference/ICICI/sd-records/v1/records.csv` |
 | Intake prospect file | ICICI | `test-data/ICICI_PROSPECTS_20261215.csv` | 10 | `fbfcd1ba606cab4b37c922b25778377556a9e55f300b9728ed198deea1850da0` | `landing/ICICI/ICICI_PROSPECTS_20261215.csv` |
 | Intake prospect file | AXIS | `test-data/AXIS_PROSPECTS_20261214.csv` | 16 | `eb3ca303a3c112b91270d71a3fa4e2ef8806db014b1dd1ba37be0ce00669b918` | `landing/AXIS/AXIS_PROSPECTS_20261214.csv` |
+| Demo-only deceased suppression (synthetic) | Global/demo | `test-data/DEMO_ONLY_DECEASED_SUPPRESSION.csv` | 1 | — | `reference/global/deceased/demo-only/DEMO_ONLY_DECEASED_SUPPRESSION.csv` |
+| Demo-only policyholders (synthetic) | Global/demo | `test-data/DEMO_ONLY_POLICYHOLDERS.csv` | 1 | — | `reference/global/policyholders/demo-only/DEMO_ONLY_POLICYHOLDERS.csv` |
+| Demo-only do-not-mail (synthetic) | Global/demo | `test-data/DEMO_ONLY_DO_NOT_MAIL.csv` | 1 | — | `reference/global/do-not-mail/demo-only/DEMO_ONLY_DO_NOT_MAIL.csv` |
+| Demo-only prior responders (synthetic) | Global/demo | `test-data/DEMO_ONLY_PRIOR_RESPONDERS.csv` | 1 | — | `reference/global/prior-responders/demo-only/DEMO_ONLY_PRIOR_RESPONDERS.csv` |
+| Demo-only client suppression (synthetic) | SBI_1 | `test-data/SBI_1_DEMO_CLIENT_SUPPRESSION.csv` | 1 | — | `reference/SBI_1/client-suppression/demo-only/SBI_1_DEMO_CLIENT_SUPPRESSION.csv` |
+| Demo-only member holdings (synthetic) | SBI_1 | `test-data/SBI_1_DEMO_MEMBER_HOLDINGS.csv` | 1 | — | `reference/SBI_1/member-holdings/demo-only/SBI_1_DEMO_MEMBER_HOLDINGS.csv` |
 
 ## Duplicate fixtures: upload one copy only
 
@@ -30,4 +36,4 @@ This manifest records synthetic fixtures found in the workspace. It includes hea
 
 The repo does not contain canonical CSV files for the current global deceased, do-not-mail, prior-responder, or FMG policyholder datasets. The suppression inventory is represented by database reference/list rows and must be exported from the application database with its scope and approval history, then reviewed before any S3 upload. Do not create synthetic replacements that appear to be approved global safeguard lists.
 
-The AXIS/ICICI member, JIT, and SD files above are staged candidates. Pipeline widgets still need S3 version selection and run pinning for member holdings, global/partner suppression, and SD records; uploading them does not by itself make those widgets consume them. CASS and NCOA already support direct S3 object selection.
+The AXIS/ICICI member, JIT, and SD files above are staged candidates. Universe assembly lists CSV member holdings from `reference/{partner-code}/member-holdings/`; upload the member file under the exact configured partner code. Suppression submission lists files from the documented global/partner prefixes and imports the selected file into the approval workflow. SD files still require database registration. CASS and NCOA also support direct S3 object selection.

@@ -73,6 +73,17 @@ def s3_postal_objects(ref_type):
         return []
 
 
+def s3_member_objects(partner):
+    if storage_client.backend != "s3":
+        return []
+    prefix = f"reference/{partner.code}/member-holdings"
+    try:
+        return sorted(key for key in storage_client.list_keys(prefix)
+                      if key.startswith(prefix + "/") and key.lower().endswith(".csv"))
+    except Exception:
+        return []
+
+
 def state(db, partner_id):
     current = latest(db, partner_id)
     published = latest(db, partner_id, "PUBLISHED")
@@ -117,6 +128,7 @@ def state(db, partner_id):
                 "client_instructions": {"version": csi.id, **csi.flags} if csi else {},
                 "seed_files": [{"id": x.id, "filename": x.filename, "rows": x.record_count} for x in db.query(SeedAddressFile.id, SeedAddressFile.filename, SeedAddressFile.record_count).filter_by(partner_id=partner_id, status="PUBLISHED").order_by(SeedAddressFile.id.desc())],
                 "member_populations": [{"id": x.id, "filename": x.filename, "rows": x.record_count} for x in db.query(MemberPopulation.id, MemberPopulation.filename, MemberPopulation.record_count).filter_by(partner_id=partner_id, status="PUBLISHED").order_by(MemberPopulation.id.desc())],
+                "member_s3_files": [{"key": key, "filename": key.rsplit("/", 1)[-1]} for key in s3_member_objects(partner)],
                 "hygiene_defaults": {"prefixes": hygiene.DEFAULT_PREFIXES, "suffixes": hygiene.DEFAULT_SUFFIXES,
                     "directionals": hygiene.DEFAULT_DIRECTIONALS, "street_abbreviations": hygiene.DEFAULT_STREET_ABBREVIATIONS,
                     "unit_abbreviations": hygiene.DEFAULT_UNIT_ABBREVIATIONS, "unit_designators": hygiene.DEFAULT_UNIT_DESIGNATORS,
@@ -188,6 +200,22 @@ def validate_stage(db, partner_id, step, settings, *, draft=False):
             reference = db.get(ReferenceVersion, reference_id) if type(reference_id) is int else None
             if not reference or reference.ref_type != step or reference.status != "PUBLISHED" or not reference.is_active or reference.partner_id not in (None, partner_id):
                 raise ValueError("Select an active postal reference published globally or for this partner.")
+    if step == "UNIVERSE":
+        s3_key = settings.get("member_s3_key")
+        population_id = settings.get("population_id")
+        if s3_key and population_id is not None:
+            raise ValueError("Choose either a database member file or an S3 object, not both.")
+        if s3_key:
+            partner = db.get(Partner, partner_id)
+            prefix = f"reference/{partner.code}/member-holdings/"
+            if (not isinstance(s3_key, str) or not s3_key.startswith(prefix)
+                    or not s3_key.lower().endswith(".csv") or s3_key not in s3_member_objects(partner)):
+                raise ValueError(f"Choose a CSV object under {prefix}.")
+            if set(settings) - {"member_s3_key", "max_member_records"}:
+                raise ValueError("Unexpected file configuration.")
+            if "max_member_records" in settings and (type(settings["max_member_records"]) is not int or settings["max_member_records"] < 0):
+                raise ValueError("Maximum existing-customer records must be a non-negative whole number.")
+            return
     files = {"UNIVERSE": (MemberPopulation, "population_id"), "SEED_BUILD": (SeedAddressFile, "seed_id")}
     if step in files:
         if step == "SEED_BUILD" and not settings:

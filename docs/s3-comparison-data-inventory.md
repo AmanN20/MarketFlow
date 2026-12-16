@@ -24,8 +24,10 @@ This is the planned inventory of reference datasets that the pipeline compares w
 
 ## Current implementation status
 
-- Direct S3 object selection and run pinning are implemented for CASS and NCOA under their reference prefixes.
-- Member holdings, FMG policyholders, global suppression lists, partner suppression lists, and SD records are currently represented by database records. Moving their source files to S3 and loading/pinning them from there is planned; removing the Member populations upload page does not migrate that data by itself.
+- Direct S3 object selection is implemented for CASS and NCOA under their reference prefixes.
+- Universe assembly can list and read CSV holdings directly from `reference/{partner-code}/member-holdings/`. The selected object key is saved in the pipeline configuration; runs read that key directly. Previously uploaded database member files remain selectable for backward compatibility.
+- Suppression submission can discover CSV sources under the dataset S3 prefixes and import the chosen object into the existing validation and approval workflow. Approved lists remain database-backed for run-time matching.
+- SD records are still represented by database records; direct S3 selection is planned.
 - Campaigns, pipeline versions, rulesets, file layouts, and S3 object metadata remain application configuration. They are not comparison tables and should stay in the database.
 - Use versioned object keys (for example, `.../v3/records.csv` or immutable content-addressed keys), plus a database manifest containing dataset type, owner/scope, version, checksum, row count, approval state, and object key. Avoid overwriting a published object in place.
 
@@ -33,6 +35,8 @@ This is the planned inventory of reference datasets that the pipeline compares w
 
 1. Provision the S3 prefixes above and define encryption, access, retention, and lifecycle policy.
 2. Export each currently published database dataset to a versioned S3 object; validate headers, row count, and checksum before marking it available.
-3. Change pipeline configuration to select a published S3 dataset version and pin its object key to each run.
+3. Change pipeline configuration to select a published S3 dataset version and pin its object key to each run. Universe assembly currently uses the configured S3 key directly; CASS and NCOA also support this.
 4. Update the comparison services to stream/read the pinned object, preserving the existing match-key behavior and partner scoping.
-5. Keep database metadata and approval history. The Member populations upload page has been removed; migrate its published holdings into S3 and enable S3 version selection in Universe Assembly as a follow-up before removing the database-backed runtime path.
+5. Keep database metadata and approval history for datasets that need formal ownership, approval, and row-count tracking. Universe assembly supports direct S3 selection alongside the legacy database-backed path.
+
+Suppression source prefixes are `reference/global/deceased/`, `reference/global/do-not-mail/`, `reference/global/policyholders/`, and `reference/global/prior-responders/`. Partner-owned optional lists can also be placed under `reference/{partner-code}/policyholders/`, `reference/{partner-code}/prior-responders/`, and `reference/{partner-code}/client-suppression/`. The submission page imports a selected CSV and creates a pending approval request; raw S3 presence alone does not activate a suppression list for runs.

@@ -10,6 +10,7 @@ type RequestItem = {
   created_at: string;
 };
 type ActiveList = { id: number; ref_type: string; partner_id?: number | null; product_code: string | null; dataset_name: string | null; version_number: number; record_count: number; status: string; is_active: boolean };
+type S3Source = { key: string; filename: string };
 type PartnerOption = { id: number; name: string };
 const TYPES: { value: SuppressionType; label: string; description: string }[] = [
   { value: "POLICYHOLDERS", label: "Existing policyholders", description: "People who already hold policies." },
@@ -23,8 +24,10 @@ export default function SuppressionManagementPanel({ currentUserId, currentRole 
   const [type, setType] = useState<SuppressionType>("DECEASED");
   const [productCode, setProductCode] = useState("");
   const [listName, setListName] = useState("");
-  const [sourceMode, setSourceMode] = useState<"upload" | "database">("database");
+  const [sourceMode, setSourceMode] = useState<"upload" | "database" | "s3">("database");
   const [sourceId, setSourceId] = useState("");
+  const [s3Sources, setS3Sources] = useState<S3Source[]>([]);
+  const [s3SourceKey, setS3SourceKey] = useState("");
   const [busy, setBusy] = useState(false);
   const [products, setProducts] = useState<string[]>([]);
   const [partners, setPartners] = useState<PartnerOption[]>([]);
@@ -60,6 +63,17 @@ export default function SuppressionManagementPanel({ currentUserId, currentRole 
     return () => window.removeEventListener("marketflow:suppression-request-decided", handleDecision);
   }, [currentUserId]);
 
+  useEffect(() => {
+    setS3Sources([]); setS3SourceKey(""); setSourceId("");
+    const query = partnerId ? `?partner_id=${encodeURIComponent(partnerId)}` : "";
+    fetch(`/api/v1/reference-data/${type}/s3-sources${query}`, { headers: headers() })
+      .then(async response => {
+        if (!response.ok) throw new Error("Could not list S3 suppression files.");
+        setS3Sources(await response.json());
+      })
+      .catch(() => setS3Sources([]));
+  }, [type, partnerId]);
+
   const sourceOptions = activeLists.filter((item) => item.ref_type === type && (item.product_code === null || item.product_code === productCode)
     && (!(["POLICYHOLDERS", "PRIOR_RESPONDERS"].includes(type)) || item.partner_id == null || String(item.partner_id) === partnerId));
   const globalDataset = type === "DECEASED" || type === "DO_NOT_MAIL";
@@ -92,14 +106,15 @@ export default function SuppressionManagementPanel({ currentUserId, currentRole 
 
   async function createFromDatabase() {
     setError(""); setMessage("");
-    if (!sourceId) return setError("Choose an approved database list to copy.");
+    if (sourceId.startsWith("s3:")) return createFromS3(sourceId.slice(3));
+    if (!sourceId.startsWith("db:")) return setError("Choose an approved database list or S3 file.");
     if (partnerScopedDataset && !partnerId) return setError("Choose the partner that owns this optional suppression list.");
     if (!globalDataset && !listName.trim()) return setError("Enter a name for the new list.");
     setBusy(true);
     try {
       const response = await fetch("/api/v1/suppression-lists/from-database", {
         method: "POST", headers: { ...headers(), "Content-Type": "application/json" },
-        body: JSON.stringify({ source_reference_version_id: Number(sourceId), dataset_name: globalDataset ? "GLOBAL" : listName.trim(), product_code: globalDataset ? null : productCode || null, partner_id: partnerScopedDataset ? Number(partnerId) : null }),
+        body: JSON.stringify({ source_reference_version_id: Number(sourceId.slice(3)), dataset_name: globalDataset ? "GLOBAL" : listName.trim(), product_code: globalDataset ? null : productCode || null, partner_id: partnerScopedDataset ? Number(partnerId) : null }),
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result.detail || "Could not save the database list.");
@@ -111,15 +126,36 @@ export default function SuppressionManagementPanel({ currentUserId, currentRole 
     finally { setBusy(false); }
   }
 
+  async function createFromS3(key = s3SourceKey) {
+    setError(""); setMessage("");
+    if (!key) return setError("Choose an S3 file.");
+    if (partnerScopedDataset && !partnerId) return setError("Choose the partner that owns this suppression list.");
+    if (!globalDataset && !listName.trim()) return setError("Enter a name for the new list.");
+    setBusy(true);
+    try {
+      const response = await fetch(`/api/v1/reference-data/${type}/from-s3`, {
+        method: "POST", headers: { ...headers(), "Content-Type": "application/json" },
+        body: JSON.stringify({ key, dataset_name: globalDataset ? "GLOBAL" : listName.trim(), product_code: globalDataset ? null : productCode || null, partner_id: partnerScopedDataset ? Number(partnerId) : null }),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.detail || "Could not submit the S3 suppression file.");
+      setMessage(`${result.dataset_name} v${result.version_number} was copied from S3 and submitted for ${currentRole === "ADMIN" ? "Operations" : "Admin"} approval.`);
+      setS3SourceKey("");
+      window.dispatchEvent(new Event("marketflow:suppression-request-submitted"));
+      await refresh();
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "Could not submit the S3 file."); }
+    finally { setBusy(false); }
+  }
+
   return <section style={panel}>
     <div style={{ display: "flex", justifyContent: "space-between" }}>
       <div><h2 style={{ margin: 0, fontSize: 16 }}>Suppression List Submission</h2>
-        <p style={hint}>Update global safeguards or create optional lists from an approved database source or file. {currentRole === "ADMIN" ? "Operations" : "Admin"} must approve each update before new runs use it.</p></div>
+        <p style={hint}>Update global safeguards or create optional lists from an approved database source, an S3 CSV, or an uploaded file. {currentRole === "ADMIN" ? "Operations" : "Admin"} must approve each update before new runs use it.</p></div>
       <FileUp size={20} color="#162623" />
     </div>
-    {!clientDataset && <div style={modeBar}><button type="button" onClick={() => setSourceMode("database")} style={modeButton(sourceMode === "database")}>Use existing database list</button><button type="button" onClick={() => setSourceMode("upload")} style={modeButton(sourceMode === "upload")}>Upload a file</button></div>}
+    <div style={modeBar}>{!clientDataset && <button type="button" onClick={() => setSourceMode("database")} style={modeButton(sourceMode === "database")}>Use existing database list</button>}<button type="button" onClick={() => setSourceMode("s3")} style={modeButton(sourceMode === "s3")}>Choose an S3 file</button><button type="button" onClick={() => setSourceMode("upload")} style={modeButton(sourceMode === "upload")}>Upload a file</button></div>
     <div style={grid}>
-      <label style={label}>Dataset<select value={type} onChange={(event) => { setType(event.target.value as SuppressionType); setSourceId(""); if (["DECEASED", "DO_NOT_MAIL", "CLIENT_SUPPRESSION"].includes(event.target.value)) setProductCode(""); if (event.target.value === "CLIENT_SUPPRESSION") setSourceMode("upload"); }} style={input}>
+      <label style={label}>Dataset<select value={type} onChange={(event) => { setType(event.target.value as SuppressionType); setSourceId(""); if (["DECEASED", "DO_NOT_MAIL", "CLIENT_SUPPRESSION"].includes(event.target.value)) setProductCode(""); if (event.target.value === "CLIENT_SUPPRESSION") setSourceMode("s3"); }} style={input}>
         {TYPES.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
       </select></label>
       {partnerScopedDataset && <label style={label}>Partner<select value={partnerId} onChange={(event) => setPartnerId(event.target.value)} style={input}><option value="">Select partner</option>{partners.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>}
@@ -129,8 +165,9 @@ export default function SuppressionManagementPanel({ currentUserId, currentRole 
       </select></label>}
       {sourceMode === "upload" && <label style={uploadButton}>Upload file<input type="file" accept=".csv,.parquet,.xlsx" disabled={partnerScopedDataset && !partnerId} onChange={(event) => void upload(event)} style={{ display: "none" }} /></label>}
     </div>
-    {sourceMode === "database" && <div style={{ display: "grid", gap: 10, marginTop: 12 }}><label style={label}>Approved database source<select value={sourceId} onChange={(event) => setSourceId(event.target.value)} style={input}><option value="">Select a source list</option>{sourceOptions.map((item) => <option key={item.id} value={item.id}>{item.dataset_name || "Legacy list"} · v{item.version_number} · {item.record_count} rows · {item.product_code || "All products"}</option>)}</select>{sourceOptions.length === 0 && <span style={hint}>No approved database source is available for this dataset and product.</span>}</label><button type="button" disabled={busy} onClick={() => void createFromDatabase()} style={{ ...actionButton, justifySelf: "start" }}>{busy ? "Saving..." : "Save database list"}</button></div>}
-    <p style={hint}>{TYPES.find((item) => item.value === type)?.description} {globalDataset ? "This global dataset applies to every new run. Upload a complete replacement or copy the approved database source; the previous version remains available for historical runs." : "Use the same list name for a new version, or a different name for another optional list."}</p>
+    {sourceMode === "database" && !clientDataset && <div style={{ display: "grid", gap: 10, marginTop: 12 }}><label style={label}>Approved database or S3 source<select value={sourceId} onChange={(event) => { setSourceId(event.target.value); if (event.target.value.startsWith("s3:")) setS3SourceKey(event.target.value.slice(3)); }} style={input}><option value="">Select a source list</option>{sourceOptions.length > 0 && <optgroup label="Approved database lists">{sourceOptions.map((item) => <option key={item.id} value={`db:${item.id}`}>{item.dataset_name || "Legacy list"} · v{item.version_number} · {item.record_count} rows · {item.product_code || "All products"}</option>)}</optgroup>}{s3Sources.length > 0 && <optgroup label="S3 CSV files">{s3Sources.map((item) => <option key={item.key} value={`s3:${item.key}`}>{item.key}</option>)}</optgroup>}</select>{sourceOptions.length === 0 && s3Sources.length === 0 && <span style={hint}>No approved database list or S3 CSV is available for this dataset{partnerScopedDataset ? " and partner" : ""}.</span>}</label><button type="button" disabled={busy || !sourceId} onClick={() => void createFromDatabase()} style={{ ...actionButton, justifySelf: "start" }}>{busy ? "Saving..." : sourceId.startsWith("s3:") ? "Submit S3 file for approval" : "Save database list"}</button></div>}
+    {sourceMode === "s3" && <div style={{ display: "grid", gap: 10, marginTop: 12 }}><label style={label}>S3 CSV source<select value={s3SourceKey} onChange={(event) => setS3SourceKey(event.target.value)} style={input}><option value="">Select an S3 file</option>{s3Sources.map((item) => <option key={item.key} value={item.key}>{item.key}</option>)}</select>{s3Sources.length === 0 && <span style={hint}>No CSV files found in the configured S3 folder for this dataset{partnerScopedDataset ? " and partner" : ""}.</span>}</label><button type="button" disabled={busy || !s3SourceKey} onClick={() => void createFromS3()} style={{ ...actionButton, justifySelf: "start" }}>{busy ? "Submitting..." : "Submit S3 file for approval"}</button></div>}
+    <p style={hint}>{TYPES.find((item) => item.value === type)?.description} {globalDataset ? "This global dataset applies to every new run. Submit a complete replacement from S3, upload a file, or copy the approved database source; the previous version remains available for historical runs." : "Use the same list name for a new version, or a different name for another optional list."}</p>
     {error && <p role="alert" style={errorStyle}>{error}</p>}{message && <p role="status" style={successStyle}>{message}</p>}
     <h3 style={{ fontSize: 14, marginTop: 18 }}>My submissions</h3>
     <div style={{ overflowX: "auto" }}><table style={table}><thead><tr style={{ background: "#E5EEE4" }}>

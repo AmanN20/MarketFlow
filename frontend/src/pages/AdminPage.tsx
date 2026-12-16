@@ -32,7 +32,7 @@ interface PartnerSummary {
 }
 const sections = {
   Configure: [
-    ["partners","Partners"], ["layout-management","File layouts"], ["configuration","Business rules"],
+    ["partners","Partners"], ["layout-management","File layouts"], ["configuration","Business rules"], ["member-populations","Member populations"],
     ["postal","Postal references"], ["widget-registry","Widget registry"], ["suppression","Suppression lists"], ["seeds","SD file records"],
   ],
   Review: [["layout-approvals","Layout approvals"],["sandbox","Rules sandbox"],["ruleset-approvals","Ruleset approvals"],["suppression-approvals","Suppression approvals"],["run-approvals","Run decisions"]],
@@ -113,6 +113,8 @@ export default function AdminPage() {
             <ConfigurationManagementPanel section={tab==="postal"?"postal":"rules"} />
           ) : tab === "seeds" ? (
             <MemberPopulationPanel seeds partners={partners}/>
+          ) : tab === "member-populations" ? (
+            <MemberPopulationPanel partners={partners}/>
           ) : tab === "widget-registry" ? (
             <WidgetRegistryPanel partners={partners} isAdmin />
           ) : tab === "suppression" ? (
