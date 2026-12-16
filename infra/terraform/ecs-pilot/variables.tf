@@ -38,12 +38,12 @@ variable "cache_node_type" {
 
 variable "worker_cpu" {
   type    = number
-  default = 2048
+  default = 4096
 }
 
 variable "worker_memory" {
   type    = number
-  default = 8192
+  default = 16384
 }
 
 variable "worker_concurrency" {

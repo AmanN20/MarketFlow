@@ -80,8 +80,8 @@ jobs:
       ECR_REPOSITORY: marketflow-pilot/backend
       WEB_BUCKET: marketflow-pilot-web-223258934601-ap-southeast-2
       CLOUDFRONT_DISTRIBUTION_ID: E1LTUZ8CSIL3Z1
-      WORKER_CPU: "2048"
-      WORKER_MEMORY: "8192"
+      WORKER_CPU: "4096"
+      WORKER_MEMORY: "16384"
       WORKER_CONCURRENCY: "3"
     steps:
       - uses: actions/checkout@v4
