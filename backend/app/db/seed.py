@@ -149,6 +149,9 @@ def ensure_configuration_schema() -> None:
             "published_by": "INTEGER",
             "published_at": "TIMESTAMP WITH TIME ZONE",
         },
+        "tolerance_rules": {
+            "partner_id": "INTEGER REFERENCES partners(id)",
+        },
         "runs": {
             "layout_version_id": "INTEGER",
             "tolerance_ruleset_version_id": "INTEGER REFERENCES ruleset_versions(id)",
