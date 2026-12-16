@@ -34,7 +34,7 @@ from app.db.models import (
 from app.db.session import get_db
 from app.services.audit import log_audit
 from app.services.storage import storage_client
-from app.services.reference_scope import GLOBAL_SAFEGUARD_TYPES, NEW_RUN_SUPPRESSION_TYPES, PRODUCT_SCOPED_TYPES, client_suppression_owner, suppression_owner_partner_id
+from app.services.reference_scope import GLOBAL_SAFEGUARD_TYPES, NEW_RUN_SUPPRESSION_TYPES, PRODUCT_SCOPED_TYPES, client_suppression_owner, client_suppression_storage_key, suppression_owner_partner_id
 
 router = APIRouter(prefix="/api/v1", tags=["Rules & Reference Data"])
 RULESET_SECTIONS = {"ALL", "VALIDATION", "HYGIENE", "MATCHING", "SCORING", "TOLERANCE"}
@@ -464,6 +464,8 @@ async def upload_reference_data(
         raise HTTPException(status_code=400, detail="Inactive bank customer lists are no longer used for new runs")
     if ref_type in PARTNER_SCOPED_OPTIONAL_LISTS and partner_id is None:
         raise HTTPException(status_code=400, detail="Choose the partner that owns this optional suppression list")
+    if ref_type == "CLIENT_SUPPRESSION" and partner_id is None:
+        raise HTTPException(status_code=400, detail="Choose the partner that owns this client suppression list")
     if ref_type in {"CLIENT_SUPPRESSION", "CASS", "NCOA"} | PARTNER_SCOPED_OPTIONAL_LISTS and partner_id is not None:
         if not partner_id or not db.query(Partner.id).filter(Partner.id == partner_id).first():
             raise HTTPException(status_code=400, detail="Select a valid partner for this reference data")
@@ -514,7 +516,8 @@ async def upload_reference_data(
     safe_name = re.sub(r"[^A-Za-z0-9_.-]", "_", file.filename or f"{ref_type.lower()}.csv")
     object_key = f"reference/{ref_type.lower()}/v{version}_{safe_name}"
     if ref_type == "CLIENT_SUPPRESSION":
-        object_key = f"partners/{partner_id}/{object_key}"
+        partner = db.get(Partner, partner_id)
+        object_key = client_suppression_storage_key(partner.code, dataset_name, version, file.filename)
     storage_uri = storage_client.put_bytes(object_key, data)
     try:
         effective = datetime.fromisoformat(effective_from) if effective_from else datetime.now(timezone.utc)

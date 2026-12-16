@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.security import enforce_partner_scope, require_roles
+from app.core.logging import logger
 from app.db.models import ClientInstructions, CustomWidgetDefinition, SeedAddressFile, MemberPopulation, Campaign, PartnerLayout, PipelineConfiguration, ToleranceRule, Partner, PipelineVersion, PipelineWidget, ReferenceVersion, RulesetVersion, User, WidgetRelease
 from app.db.session import get_db
 from app.services.widget_library import TEMPLATES, bound_widgets, catalog, resolve_widgets, serialize_widget, validate_settings
@@ -16,7 +17,7 @@ from app.services.rulesets import published_ruleset_for
 from app.services.pipeline_stages import DEFAULT_STEPS, REQUIRED_STEPS, PIPELINE_STAGES, validate_plan
 from app.services.pipelines import latest, skipped_steps, stage_settings
 from app.services.storage import storage_client
-from app.services.reference_scope import client_suppression_owner, suppression_owner_partner_id
+from app.services.reference_scope import client_suppression_owner, client_suppression_storage_key, suppression_owner_partner_id
 from app.services.state_codes import STATE_NAME_TO_CODE
 from app.services.custom_widgets import validate_settings as validate_custom_settings, validate_source as validate_custom_source
 
@@ -84,12 +85,40 @@ def s3_member_objects(partner):
         return []
 
 
+def migrate_client_suppression_objects(db, partner):
+    """Move legacy client-list objects under the partner-code reference prefix."""
+    if storage_client.backend != "s3":
+        return
+    changed = False
+    versions = db.query(ReferenceVersion).filter_by(
+        ref_type="CLIENT_SUPPRESSION", partner_id=partner.id, status="PUBLISHED", is_active=True
+    ).all()
+    for reference in versions:
+        key = client_suppression_storage_key(
+            partner.code, reference.dataset_name, reference.version_number, reference.original_file_name
+        )
+        target_uri = f"s3://{storage_client.bucket}/{key}"
+        if reference.storage_uri == target_uri:
+            continue
+        try:
+            content = storage_client.get_bytes(reference.storage_uri)
+            reference.storage_uri = storage_client.put_bytes(key, content)
+            changed = True
+        except Exception as exc:
+            logger.warning("client_suppression_storage_migration_failed", reference_id=reference.id,
+                           partner_id=partner.id, error_type=type(exc).__name__)
+    if changed:
+        db.commit()
+
+
 def state(db, partner_id):
     current = latest(db, partner_id)
     published = latest(db, partner_id, "PUBLISHED")
     rules = published_ruleset_for(db, partner_id=partner_id)
     refs = db.query(ReferenceVersion).filter_by(is_active=True, status="PUBLISHED").order_by(ReferenceVersion.id).all()
     partner = db.get(Partner, partner_id)
+    if partner:
+        migrate_client_suppression_objects(db, partner)
     campaigns = db.query(Campaign).filter_by(partner_id=partner_id).order_by(Campaign.id).all()
     products = {c.product_code for c in campaigns}
     suppression_types = {"DECEASED", "DO_NOT_MAIL", "PRIOR_RESPONDERS", "POLICYHOLDERS"}

@@ -1,6 +1,7 @@
 """Select immutable reference versions for a campaign product."""
 
 from collections.abc import Mapping
+import re
 
 from sqlalchemy.orm import Session
 
@@ -11,6 +12,12 @@ PRODUCT_SCOPED_TYPES = {"POLICYHOLDERS", "DECEASED", "DO_NOT_MAIL", "PRIOR_RESPO
 NEW_RUN_SUPPRESSION_TYPES = {"POLICYHOLDERS", "DECEASED", "DO_NOT_MAIL", "PRIOR_RESPONDERS"}
 GLOBAL_SAFEGUARD_TYPES = {"DECEASED", "DO_NOT_MAIL"}
 OPTIONAL_SUPPRESSION_TYPES = {"POLICYHOLDERS", "PRIOR_RESPONDERS"}
+
+
+def client_suppression_storage_key(partner_code: str, dataset_name: str | None, version: int, filename: str | None) -> str:
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "-", (dataset_name or "list").lower()).strip("-") or "list"
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]", "_", filename or "client-suppression.csv")
+    return f"reference/{partner_code}/client-suppression/{slug}/v{version}_{safe_name}"
 
 
 def client_suppression_owner(db: Session, reference: ReferenceVersion) -> int | None:

@@ -170,14 +170,19 @@ export default function WidgetInspector({widget,config,settings,onChange,descrip
         })}{!globalSuppressionLists.length&&<p>No published suppression lists are available for this partner.</p>}</fieldset>
       </details>
       <button type="button" onClick={onRefresh} disabled={!onRefresh}>Refresh published lists</button>
-      <fieldset><legend>Published client suppression lists</legend>
+    </>}
+    {step==="CLIENT_SUPPRESSION" && <>
+      <h4>Published client suppression lists</h4>
+      <p>Select the approved opt-out, do-not-mail, or just-in-time lists for this partner.</p>
+      <fieldset><legend>Available lists</legend>
         {config.references.filter(r=>r.type==="CLIENT_SUPPRESSION"&&r.partner_id===partnerId).map(r=>{
           const selected=settings.list_ids?.includes(r.id)||false;
           return <label key={r.id} className="pd-list-option"><input type="checkbox" checked={selected} onChange={e=>onChange({...settings,list_ids:e.target.checked?[...(settings.list_ids||[]),r.id]:(settings.list_ids||[]).filter(id=>id!==r.id)})}/>
-            <span><strong>{r.name||"Client suppression list"} Â· v{r.version}</strong><br/><small>{r.rows.toLocaleString()} records Â· uploaded file {r.file||"â€”"}</small></span></label>;
+            <span><strong>{r.name||"Client suppression list"} / v{r.version}</strong><br/><small>{r.rows.toLocaleString()} records / uploaded file {r.file||"—"}</small></span></label>;
         })}
-        {!config.references.some(r=>r.type==="CLIENT_SUPPRESSION"&&r.partner_id===partnerId)&&<p>No published client lists for this partner. Upload and approve one in Suppression Lists.</p>}
+        {!config.references.some(r=>r.type==="CLIENT_SUPPRESSION"&&r.partner_id===partnerId)&&<p>No approved client lists for this partner. Submit and approve one in Suppression Lists, then refresh the pipeline configuration.</p>}
       </fieldset>
+      <button type="button" onClick={onRefresh} disabled={!onRefresh}>Refresh published lists</button>
     </>}
     {campaigns && <><h4>Campaign settings</h4>{config.campaigns.length?config.campaigns.map(c=><details key={c.id} open><summary>{c.name} Â· {c.product}</summary><Values values={{"Campaign code":c.campaign_code,"Offer code":c.offer_code,"Target states":c.states?.length?c.states:"All states","Mail quantity":c.cap,"Control group":c.control_pct+"%","Drop date":c.drop_date,"Run schedule":c.schedule||"Manual"}}/></details>):<p>No campaigns configured for this partner.</p>}</>}
     {step==="NCOA" && Object.keys(config.client_instructions).length>0 && <details open><summary>Published client instructions</summary><Values values={config.client_instructions}/></details>}
