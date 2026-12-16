@@ -25,5 +25,8 @@ def published_ruleset_section_for(db: Session, section_key: str, partner_id: int
 
 
 def published_ruleset_for(db: Session, at: datetime | None = None, partner_id: int | None = None) -> RulesetVersion | None:
-    """Return the independent Validation ruleset used to validate an incoming file."""
-    return published_ruleset_section_for(db, "VALIDATION", partner_id)
+    """Prefer independent Validation rules, retaining compatibility with legacy databases."""
+    return (
+        published_ruleset_section_for(db, "VALIDATION", partner_id)
+        or published_ruleset_section_for(db, "ALL", partner_id)
+    )
