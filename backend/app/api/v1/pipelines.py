@@ -15,7 +15,7 @@ from app.services.pipeline_execution import MAIL_OUTPUT_FIELDS, REJECT_OUTPUT_FI
 from app.services.audit import log_audit
 from app.services.rulesets import published_ruleset_for
 from app.services.pipeline_stages import DEFAULT_STEPS, REQUIRED_STEPS, PIPELINE_STAGES, validate_plan
-from app.services.pipelines import latest, skipped_steps, stage_settings
+from app.services.pipelines import AGE_SOURCE_KEY, latest, skipped_steps, stage_settings
 from app.services.storage import storage_client
 from app.services.reference_scope import client_suppression_owner, client_suppression_storage_key, suppression_owner_partner_id
 from app.services.state_codes import STATE_NAME_TO_CODE
@@ -430,7 +430,9 @@ def write_pipeline(partner_id: int, action: Literal["draft", "validate", "publis
     version = PipelineVersion(partner_id=partner_id, steps=plan.steps, member_action=plan.member_action, status=status)
     db.add(version)
     db.flush()
-    saved_settings = dict(plan.stage_settings or {})
+    saved_settings = (dict(plan.stage_settings) if plan.stage_settings is not None
+                      else {step: w.settings or {} for step, w in widgets.items()})
+    saved_settings[AGE_SOURCE_KEY] = "VALIDATION"
     saved_settings["__skipped_steps__"] = plan.skipped_steps
     db.add(PipelineConfiguration(pipeline_id=version.id, stages=saved_settings))
     db.add_all([PipelineWidget(pipeline_id=version.id, step=step, widget_id=w.id) for step, w in widgets.items()])

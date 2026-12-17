@@ -45,7 +45,7 @@ from app.services.ncoa import process_ncoa_records
 from app.services.notifications import notify_run_event
 from app.services.storage import storage_client
 from app.services.suppression import suppress_client_records, suppress_run
-from app.services.pipelines import skipped_steps, stage_settings
+from app.services.pipelines import skipped_steps, stage_settings, validation_age_rules
 from app.services.pipeline_stages import DEFAULT_STEPS, ordered_steps
 from app.services.tolerance import evaluate_run_tolerances
 from app.services.rulesets import published_ruleset_section_for
@@ -589,13 +589,7 @@ def execute_pipeline(run_id: str) -> dict:
             if seed_file:
                 rows.extend({**row, "partner_customer_id": f"SEED-{seed_file.id}-{i}"} for i, row in enumerate(seed_file.rows, 1))
             rules = dict(widget_rules("VALIDATION").validation_rules_json or {})
-            threshold_ruleset_id = widgets.get("VALIDATION", {}).get("threshold_ruleset_id")
-            if threshold_ruleset_id:
-                threshold_ruleset = db.get(RulesetVersion, threshold_ruleset_id)
-                threshold_validation = (threshold_ruleset.validation_rules_json or {}) if threshold_ruleset else {}
-                for age_field in ("min_age", "max_age"):
-                    if age_field in threshold_validation:
-                        rules[age_field] = threshold_validation[age_field]
+            rules = validation_age_rules(db, version, widgets, ruleset, rules)
             results = validate_records(rows, rules)
             for index, rule, matches in triggered_rules(rows, rules.get("phase_rules", []), "before"):
                 reason = f"BEFORE_RULE_{index}"

@@ -448,6 +448,7 @@ def test_published_partner_pipeline_is_pinned_and_executes_member_match():
 
 def test_pipeline_saves_existing_configuration_without_widget_publication():
     from app.db.models import PipelineConfiguration, RunPipeline, WidgetRelease
+    from app.services.pipelines import AGE_SOURCE_KEY
 
     with TestClient(app) as client:
         headers = _login(client, "admin@marketflow.local")
@@ -474,7 +475,9 @@ def test_pipeline_saves_existing_configuration_without_widget_publication():
         assert upload.status_code == 202, upload.text
         with SessionLocal() as db:
             binding = db.get(RunPipeline, upload.json()["run_id"])
-            assert db.get(PipelineConfiguration, binding.version_id).stages == {**settings, "__skipped_steps__": ["UNIVERSE"]}
+            assert db.get(PipelineConfiguration, binding.version_id).stages == {
+                **settings, "__skipped_steps__": ["UNIVERSE"], AGE_SOURCE_KEY: "VALIDATION",
+            }
             assert upload.json()["layout_version_id"] == layout["id"]
             assert db.query(WidgetRelease).count() == releases
         restore = {"base_id": saved.json()["id"], "steps": original["steps"], "stage_settings": settings,

@@ -5,6 +5,27 @@ from app.services.widget_library import bound_widgets
 from app.db.models import ClientInstructions, ClientSuppressionRecord, RunInstructions, PipelineConfiguration, PipelineVersion, ReferenceVersion, RulesetVersion, RunPipeline
 from app.services.rulesets import published_ruleset_section_for
 
+AGE_SOURCE_KEY = "__age_source__"
+
+
+def validation_age_rules(db, version, widgets, intake_ruleset, rules):
+    """Override only age bounds for new versions. Older versions retain Widget 3 settings."""
+    config = db.get(PipelineConfiguration, version.id) if version else None
+    if not config or (config.stages or {}).get(AGE_SOURCE_KEY) != "VALIDATION":
+        return rules
+    validation_id = (widgets.get("FILE_STANDARDISATION", {}).get("ruleset_id")
+                     or widgets.get("VALIDATION", {}).get("ruleset_id"))
+    source = db.get(RulesetVersion, validation_id) if validation_id else intake_ruleset
+    if not source or (source.section_key or "ALL") not in {"VALIDATION", "ALL"}:
+        raise ValueError("The pipeline's Validation ruleset is unavailable.")
+    limits = source.validation_rules_json or {}
+    result = dict(rules)
+    for field in ("min_age", "max_age"):
+        result.pop(field, None)
+        if field in limits:
+            result[field] = limits[field]
+    return result
+
 def latest(db, partner_id, status=None):
     query = db.query(PipelineVersion).filter_by(partner_id=partner_id)
     if status:
@@ -17,7 +38,8 @@ def stage_settings(db, version):
         return {}
     configuration = db.get(PipelineConfiguration, version.id)
     if configuration:
-        return {step: settings for step, settings in (configuration.stages or {}).items() if step != "__skipped_steps__"}
+        return {step: settings for step, settings in (configuration.stages or {}).items()
+                if step not in {"__skipped_steps__", AGE_SOURCE_KEY}}
     return {step: w.settings for step, w in bound_widgets(db, version.id).items()}
 
 

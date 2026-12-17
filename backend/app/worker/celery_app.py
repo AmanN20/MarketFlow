@@ -52,10 +52,12 @@ def process_pipeline(run_id: str) -> dict:
 
         with SessionLocal() as db:
             run = db.get(Run, run_id)
-            if run and run.status not in {"COMPLETED", "REJECTED_INTAKE", "REJECTED_BY_USER", "NEEDS_REVIEW"}:
+            if run and run.status not in {"COMPLETED", "REJECTED_INTAKE", "REJECTED_BY_USER", "NEEDS_REVIEW", "FAILED"}:
+                from app.services.run_reports import prepare_report
                 run.status = "FAILED"
                 run.failure_reason = f"Pipeline worker failed: {exc}"[:1000]
                 db.commit()
+                prepare_report(db, run)
         raise
 
 

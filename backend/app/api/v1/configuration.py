@@ -11,7 +11,7 @@ from pathlib import PurePath
 
 import polars as pl
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile, status
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
@@ -102,6 +102,13 @@ class RulesetTolerancePayload(BaseModel):
 
 
 class RulesetPayload(BaseModel):
+    @model_validator(mode="after")
+    def separate_age_limits(self):
+        if self.section_key == "TOLERANCE":
+            self.validation_rules = {key: value for key, value in self.validation_rules.items()
+                                     if key not in {"min_age", "max_age"}}
+        return self
+
     @field_validator("validation_rules")
     @classmethod
     def check_phase_rules(cls, value):

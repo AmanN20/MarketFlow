@@ -1,4 +1,8 @@
+import base64
 import uuid
+from unittest.mock import Mock
+
+import httpx
 
 from fastapi.testclient import TestClient
 
@@ -6,6 +10,9 @@ from app.db.models import Campaign, Partner, ProspectRecord, RulesetVersion, Run
 from app.db.session import SessionLocal
 from app.main import app
 from app.api.v1.runs import describe_reason
+from app.core.config import settings
+from app.services.notifications import notify_run_event
+from app.services.storage import storage_client
 
 
 def _login(client: TestClient, email: str) -> dict:
@@ -14,6 +21,51 @@ def _login(client: TestClient, email: str) -> dict:
     )
     assert response.status_code == 200, response.text
     return {"Authorization": f"Bearer {response.json()['access_token']}"}
+
+
+def test_partner_pdf_and_confirmation(monkeypatch):
+    monkeypatch.setattr(settings, "sendgrid_sender_email", "sender@example.com")
+    monkeypatch.setattr(settings, "sendgrid_api_key", "local-test")
+    monkeypatch.setattr(settings, "notification_webhook_url", "")
+    transport = Mock(return_value=httpx.Response(202))
+    monkeypatch.setattr("app.services.report_email.httpx.post", transport)
+    with SessionLocal() as db:
+        partner = Partner(code=uuid.uuid4().hex[:12], name="Report partner",
+                          contacts_json={"primary_email": "reports@example.com"})
+        db.add(partner)
+        db.flush()
+        campaign = Campaign(partner_id=partner.id, name="Report campaign", product_code="LIFE",
+                            max_mail_quantity=50, control_group_pct=0, drop_date="2026-12-31")
+        db.add(campaign)
+        db.flush()
+        run = Run(partner_id=partner.id, campaign_id=campaign.id,
+                  ruleset_version_id=db.query(RulesetVersion).first().id,
+                  raw_file_name="report.csv", raw_file_uri="raw/report.csv",
+                  raw_checksum_sha256=uuid.uuid4().hex * 2, status="COMPLETED")
+        db.add(run)
+        db.flush()
+        run_id = run.id
+        notify_run_event(db, run, "RUN_COMPLETED")
+        db.commit()
+        pdf = storage_client.get_bytes(f"runs/{run_id}/report-COMPLETED.pdf")
+        assert pdf.startswith(b"%PDF-")
+        transport.assert_not_called()
+
+    with TestClient(app) as client:
+        admin = _login(client, "admin@marketflow.local")
+        viewer = _login(client, "viewer@marketflow.local")
+        url = f"/api/v1/runs/{run_id}/report"
+        assert client.get(url + ".pdf", headers=admin).content == pdf
+        assert client.get(url + ".pdf", headers=viewer).status_code == 403
+        confirmation = {"status": "COMPLETED", "recipient": "other@example.com"}
+        assert client.post(url + "/email", headers=admin, json=confirmation).status_code == 409
+        transport.assert_not_called()
+        confirmation["recipient"] = "reports@example.com"
+        assert client.post(url + "/email", headers=admin, json=confirmation).status_code == 202
+        transport.assert_called_once()
+        payload = transport.call_args.kwargs["json"]
+        assert payload["personalizations"] == [{"to": [{"email": "reports@example.com"}]}]
+        assert base64.b64decode(payload["attachments"][0]["content"]) == pdf
 
 
 def test_run_report_reconciles_outputs_and_reason_breakdown() -> None:

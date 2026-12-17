@@ -12,6 +12,16 @@ export class WorkspacePage {
   }
 
   async openSection(group: string, label: string, workflowName: RegExp = /workflow/i) {
+    if (label === "Postal references") {
+      await this.openSection("Pipelines", "Pipeline Designer", workflowName);
+      const search = this.page.getByLabel("Search stages");
+      for (const [stage, dataset] of [["Address hygiene", "CASS"], ["NCOA move update", "NCOA"]]) {
+        await search.fill(stage);
+        await this.page.locator(".pd-library").getByRole("button", { name: new RegExp(stage, "i") }).first().click();
+        await expect(this.page.getByLabel(`${dataset} dataset`)).toBeVisible();
+      }
+      return;
+    }
     await this.page.getByRole("navigation", { name: workflowName }).getByRole("button", { name: group, exact: true }).click();
     await this.page.getByRole("navigation", { name: new RegExp(`${group} sections`, "i") }).getByRole("button", { name: label, exact: true }).click();
     await expect(this.page.getByRole("navigation", { name: new RegExp(`${group} sections`, "i") }).getByRole("button", { name: label, exact: true })).toHaveAttribute("aria-current", "page");

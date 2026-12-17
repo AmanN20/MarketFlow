@@ -23,3 +23,5 @@ httpx==0.28.1
 ruff==0.8.4
 usaddress==0.5.16
 normalizer-usps==0.1.0
+reportlab==4.4.4
+email-validator==2.3.0
