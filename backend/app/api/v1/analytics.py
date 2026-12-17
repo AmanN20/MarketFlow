@@ -69,7 +69,10 @@ def partner_trends(
         query = query.filter(Run.received_date >= start)
     if end:
         query = query.filter(Run.received_date <= end)
-    runs = query.order_by(Run.received_date, Run.created_at).limit(limit).all()
+    # Select the newest created runs first, including uploads with older received dates.
+    # Present those selected runs chronologically in the trend graph.
+    runs = query.order_by(Run.created_at.desc(), Run.id.desc()).limit(limit).all()
+    runs.sort(key=lambda item: (item[0].received_date, item[0].created_at, item[0].id))
 
     run_ids = [run.id for run, _ in runs]
     metrics = (
@@ -114,6 +117,7 @@ def partner_trends(
             {
                 "run_id": run.id,
                 "received_date": run.received_date,
+                "created_at": run.created_at.isoformat() if run.created_at else None,
                 "status": run.status,
                 "overall_error_rate_pct": overall_rate,
                 "tolerance_breaches": breach_steps,
