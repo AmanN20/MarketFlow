@@ -22,6 +22,8 @@ class Settings(BaseSettings):
     sftp_private_key: str = ""
     sftp_port: int = 22
     notification_webhook_url: str = ""
+    sendgrid_api_key: str = ""
+    sendgrid_sender_email: str = ""
     pii_encryption_key: str = "dev-only-pii-key-change-in-production"
     slow_run_threshold_minutes: int = 30
     retention_days: int = 90

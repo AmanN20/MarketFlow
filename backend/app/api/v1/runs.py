@@ -11,7 +11,7 @@ from uuid import uuid4
 
 import polars as pl
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 from openpyxl import load_workbook
 from sqlalchemy import case, func
@@ -29,6 +29,8 @@ from app.services.tolerance import displayed_tolerance_status, evaluate_run_tole
 from app.services.file_intake import check_file, check_width, policy_for, prospect_filename_error, read_csv, resolve_layout
 from app.services.storage import storage_client
 from app.services.notifications import notify_run_event
+from app.services.report_email import delivery_options, send_pdf
+from app.services.run_reports import OUTCOMES, report_bytes
 from app.services.rulesets import published_ruleset_for
 from app.services.reference_scope import GLOBAL_SAFEGUARD_TYPES, NEW_RUN_SUPPRESSION_TYPES, OPTIONAL_SUPPRESSION_TYPES, pinned_reference_versions, selected_reference_versions
 from app.worker.celery_app import process_pipeline
@@ -969,7 +971,11 @@ def get_run_report(
             stages[-1]["skipped"] = all(operation in skipped for operation in stages[-1]["operations"])
         else:
             stages.append({"name": name, "operations": [step], "skipped": step in skipped})
+    delivery = None
+    if user.role in {"ADMIN", "DATA_OPS"} and run.status in OUTCOMES and not run.data_purged:
+        delivery = delivery_options(db.get(Partner, run.partner_id))
     return {
+        "delivery": delivery,
         "stages": stages,
         "run_id": run.id,
         "status": run.status,
@@ -987,6 +993,65 @@ def get_run_report(
             step: dict(reasons) for step, reasons in rejects_by_step_and_reason.items()
         },
     }
+
+
+def _report_run(db: Session, user: User, run_id: str, *, lock=False) -> Run:
+    query = db.query(Run).filter_by(id=run_id)
+    run = (query.with_for_update() if lock else query).first()
+    if not run:
+        raise HTTPException(404, "Run not found")
+    enforce_partner_scope(user, run.partner_id)
+    if run.data_purged or run.status not in OUTCOMES:
+        raise HTTPException(409, "Reports require a finished run with retained data.")
+    return run
+
+
+def _pdf(db: Session, run: Run) -> bytes:
+    try:
+        return report_bytes(db, run)
+    except Exception as exc:
+        raise HTTPException(503, "Could not prepare the PDF. Please try again later.") from exc
+
+
+@router.get("/{run_id}/report.pdf")
+def download_report_pdf(
+    run_id: str, user: User = Depends(require_roles("ADMIN", "DATA_OPS")),
+    db: Session = Depends(get_db),
+):
+    run = _report_run(db, user, run_id)
+    return Response(_pdf(db, run), media_type="application/pdf", headers={
+        "Content-Disposition": f'attachment; filename="run-{run.id}.pdf"',
+        "Cache-Control": "private, no-store",
+    })
+
+
+class ReportConfirmation(BaseModel):
+    recipient: str
+    status: str
+
+
+@router.post("/{run_id}/report/email", status_code=202)
+def email_run_report(
+    run_id: str, confirmation: ReportConfirmation,
+    user: User = Depends(require_roles("ADMIN", "DATA_OPS")), db: Session = Depends(get_db),
+):
+    run = _report_run(db, user, run_id, lock=True)
+    partner = db.get(Partner, run.partner_id)
+    options = delivery_options(partner)
+    if options["issue"]:
+        raise HTTPException(409, options["issue"])
+    if confirmation.recipient != options["recipient"] or confirmation.status != run.status:
+        raise HTTPException(409, "Run or contact changed. Refresh and confirm again.")
+    outcome = send_pdf(run, options["recipient"], _pdf(db, run))
+    log_audit(db, user_id=user.id, entity_type="RUN", entity_id=run.id,
+              action="RUN_REPORT_EMAIL_" + outcome,
+              new_value={"partner_id": run.partner_id, "status": run.status})
+    db.commit()
+    if outcome == "UNKNOWN":
+        raise HTTPException(504, "Delivery status unknown. Check SendGrid before resending.")
+    if outcome == "REJECTED":
+        raise HTTPException(502, "SendGrid rejected the email. Check sender and account settings.")
+    return {"status": outcome}
 
 
 @router.get("/{run_id}/downloads/{file_kind}")

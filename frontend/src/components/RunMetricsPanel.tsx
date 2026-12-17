@@ -1,11 +1,71 @@
 import { useEffect, useState } from "react";
-import { Download, RefreshCw } from "lucide-react";
+import { Download, Mail, RefreshCw } from "lucide-react";
 
 interface Run { pipeline_version_id?: number; run_id: string; run_number: number; partner_id: number; partner_name: string | null; partner_code: string | null; campaign_id: number; campaign_name: string | null; product_code: string | null; raw_file_name: string; received_date: string; status: string; current_step: string; created_at: string | null; }
 interface Metric { step_name: string; metric_name: string; in_count: number; passed_count: number; changed_count: number; rejected_count: number; tolerance_status: string; rate_pct: number; stop_threshold_pct: number | null; reason_breakdown: Record<string, number>; }
 interface RecordResult { record_id: string; input_row: number; status: string; final_step: string; reason_code: string | null; reason_codes: string[]; reason_details?: string[]; values: Record<string, string | null>; }
 interface RunReport { run_id: string; stages: {name:string;operations:string[];skipped?:boolean}[]; metrics: Metric[]; status: string; raw_in: number; final_mail_count: number; reject_count: number; pending_count: number; output_ready: boolean; reconciliation: { expected_reject_count: number | null; reconciled: boolean | null }; rejects_by_step_and_reason: Record<string, Record<string, number>>; }
 interface RunApproval { id: number; run_id: string; status: string; payload: { requested_decision?: string }; comment: string | null; }
+
+interface RunReport {
+  delivery?: { recipient: string | null; issue: string | null } | null;
+}
+
+function PartnerReport({ run, delivery }: { run: Run; delivery: NonNullable<RunReport["delivery"]> }) {
+  const [busy, setBusy] = useState<"pdf" | "email" | null>(null);
+  const [message, setMessage] = useState("");
+  const [accepted, setAccepted] = useState(false);
+  const { recipient, issue } = delivery;
+
+  async function submit(action: "pdf" | "email") {
+    const email = action === "email";
+    if (busy) return;
+    if (email && (!recipient || issue || !window.confirm(
+      `Email the ${run.status.replace(/_/g, " ").toLowerCase()} run #${run.run_number} PDF to ${run.partner_name} at ${recipient}?`
+    ))) return;
+    setBusy(action);
+    setMessage("");
+    try {
+      const response = await fetch(`/api/v1/runs/${run.run_id}/report${email ? "/email" : ".pdf"}`, {
+        method: email ? "POST" : "GET",
+        headers: { Authorization: `Bearer ${sessionStorage.getItem("mf_token") || ""}`, "Content-Type": "application/json" },
+        body: email ? JSON.stringify({ recipient, status: run.status }) : undefined,
+      });
+      if (!response.ok) {
+        const error = await response.json();
+        setMessage(typeof error.detail === "string" ? error.detail : "Unable to process the report.");
+      } else if (email) {
+        setAccepted(true);
+        setMessage(`SendGrid accepted the report for delivery to ${recipient}.`);
+      } else {
+        const link = document.createElement("a");
+        link.href = URL.createObjectURL(await response.blob());
+        link.download = `run-${run.run_id}.pdf`;
+        link.click();
+        window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+      }
+    } catch {
+      setMessage(email ? "Delivery status unknown. Check SendGrid before resending." : "Could not download the PDF.");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return <section style={reportStyle} aria-label="Partner report">
+    <strong>Partner report</strong>
+    <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", marginTop: 8 }}>
+      <button type="button" style={downloadButton} disabled={!!busy} onClick={() => void submit("pdf")}>
+        <Download size={14} />{busy === "pdf" ? "Preparing PDF…" : "Download PDF"}
+      </button>
+      <button type="button" style={{ ...downloadButton, opacity: issue || busy ? 0.6 : 1, cursor: issue || busy ? "default" : "pointer" }}
+        disabled={!!busy || !!issue} onClick={() => void submit("email")}>
+        <Mail size={14} />{busy === "email" ? "Sending…" : accepted ? "Email again" : "Email report"}
+      </button>
+      <span>{run.partner_name}{recipient && ` · ${recipient}`}</span>
+    </div>
+    <div role="status" style={descriptionStyle}>{message || issue}</div>
+  </section>;
+}
 
 export default function RunMetricsPanel({ initialRunId = "" }: { initialRunId?: string }) {
   const [runs, setRuns] = useState<Run[]>([]);
@@ -110,6 +170,8 @@ export default function RunMetricsPanel({ initialRunId = "" }: { initialRunId?: 
     </div>
     {selectedRun && <div style={runIdentityStyle}>Run #{String(selectedRun.run_number).padStart(4, "0")} · {selectedRun.campaign_name || `Campaign ${selectedRun.campaign_id}`} · created {selectedRun.created_at ? new Date(selectedRun.created_at).toLocaleString() : selectedRun.received_date} · ID <code>{selectedRun.run_id}</code> ? Pipeline {selectedRun.pipeline_version_id ? 'v' + selectedRun.pipeline_version_id : 'Standard'}</div>}
     {selectedRun && report?.run_id === selectedRun.run_id && <PipelineWaterfall run={selectedRun} stages={report.stages} />}
+    {selectedRun && report?.run_id === selectedRun.run_id && report.status === selectedRun.status && report.delivery &&
+      <PartnerReport key={selectedRun.run_id} run={selectedRun} delivery={report.delivery} />}
     {error && <div style={errorStyle}>{error}</div>}
     {selected && <>
       {selectedRun?.status === "NEEDS_REVIEW" && <div style={reviewBox}><strong>Stop threshold breached</strong><p style={descriptionStyle}>{stopMetric && stopMetric.stop_threshold_pct !== null ? `${stopMetric.step_name} ${stopMetric.metric_name.replace("_", " ")}: ${stopMetric.rejected_count} of ${stopMetric.in_count} (${stopMetric.rate_pct}%) exceeded the ${stopMetric.stop_threshold_pct}% stop limit. ` : ""}A different Admin or Operations user must approve the decision.</p>{!approvalsLoaded ? <p style={descriptionStyle}>Checking approval status…</p> : pendingApproval ? <p role="status" style={descriptionStyle}>Request #{pendingApproval.id} to {pendingApproval.payload.requested_decision === "APPROVE" ? "continue" : "reject"} this run is awaiting review. Check Run Approvals for the checker decision.</p> : <>{lastDecidedApproval?.status === "REJECTED" && <p role="status" style={descriptionStyle}>Request #{lastDecidedApproval.id} was declined by the checker. {lastDecidedApproval.comment || "You may submit a new request."}</p>}<textarea value={reviewComment} onChange={(event) => setReviewComment(event.target.value)} placeholder="Explain the review decision" style={textareaStyle} /><div style={{ display: "flex", gap: 8, marginTop: 8 }}><button type="button" disabled={submittingDecision} onClick={() => void submitDecision("APPROVE")} style={primaryButton}>Request continuation</button><button type="button" disabled={submittingDecision} onClick={() => void submitDecision("REJECT")} style={rejectButton}>Request rejection</button></div></>}</div>}

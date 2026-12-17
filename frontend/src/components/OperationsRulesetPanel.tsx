@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import RulesetFields, { type RuleSectionKey } from "./RulesetFields";
-import ThresholdRulesFields, { type ThresholdRule } from "./ThresholdRulesFields";
+import ThresholdRulesFields, { withoutAgeLimits, type ThresholdRule } from "./ThresholdRulesFields";
 
 type Rules = Record<string, unknown>;
 interface Ruleset {
@@ -101,15 +101,15 @@ export default function OperationsRulesetPanel({ userId }: { userId: number }) {
     if (activeSection === "SCORING" && Array.isArray(form.scoring.age_bands) && form.scoring.age_bands.some((band) => { const item = band as Record<string, unknown>; return Number(item.min_age) > Number(item.max_age); })) { setError("Each age band needs a valid age range."); return; }
     if (activeSection === "TOLERANCE" && form.toleranceRules.some((rule) => rule.stop_threshold_pct < rule.warn_threshold_pct)) { setError("Each stop threshold must be at least its warning threshold."); return; }
     if (activeSection === "TOLERANCE" && new Set(form.toleranceRules.map((rule) => rule.step_name)).size !== form.toleranceRules.length) { setError("Each pipeline step can have only one threshold rule."); return; }
-    if (activeSection === "TOLERANCE" && form.validation.min_age !== undefined && form.validation.max_age !== undefined && Number(form.validation.min_age) > Number(form.validation.max_age)) { setError("Minimum age must not exceed maximum age."); return; }
     setBusy(true);
     try {
+      const sectionKey = selectedId ? (selected?.section_key || "ALL") : activeSection;
       const response = await fetch(selectedId ? `/api/v1/rulesets/${selectedId}` : "/api/v1/rulesets", {
         method: selectedId ? "PUT" : "POST",
         headers: { ...headers(), "Content-Type": "application/json" },
         body: JSON.stringify({
-          section_key: selectedId ? (selected?.section_key || "ALL") : activeSection,
-          validation_rules: form.validation,
+          section_key: sectionKey,
+          validation_rules: sectionKey === "TOLERANCE" ? withoutAgeLimits(form.validation) : form.validation,
           hygiene_rules: form.hygiene,
           match_key_config: form.matchKey,
           scoring_config: form.scoring,
@@ -154,7 +154,7 @@ export default function OperationsRulesetPanel({ userId }: { userId: number }) {
       <div><h3 style={heading}>{selected ? `Version ${selected.version_number}` : "New draft"}</h3>
         {!canEdit && <p style={hint}>This version is read only. Create a new draft to propose changes.</p>}
         <fieldset disabled={!canEdit || busy} style={{ border: 0, padding: 0, margin: 0 }}>
-          {activeSection === "TOLERANCE" ? <ThresholdRulesFields value={form.toleranceRules} minAge={form.validation.min_age === undefined ? "" : String(form.validation.min_age)} maxAge={form.validation.max_age === undefined ? "" : String(form.validation.max_age)} onAgeChange={(field,value) => { setForm(current=>({...current,validation:{...current.validation,[field]:value===""?undefined:Number(value)}})); setDirty(true); }} onChange={(toleranceRules) => { setForm((current) => ({ ...current, toleranceRules: toleranceRules.map(rule=>({...rule,metric_name:"reject_rate"})) })); setDirty(true); }} /> : <RulesetFields form={form} sectionKey={activeSection} onChange={(change) => { setForm((current) => ({ ...current, ...change })); setDirty(true); }} />}
+          {activeSection === "TOLERANCE" ? <ThresholdRulesFields value={form.toleranceRules} onChange={(toleranceRules) => { setForm((current) => ({ ...current, toleranceRules: toleranceRules.map(rule=>({...rule,metric_name:"reject_rate"})) })); setDirty(true); }} /> : <RulesetFields form={form} sectionKey={activeSection} onChange={(change) => { setForm((current) => ({ ...current, ...change })); setDirty(true); }} />}
         </fieldset>
         {canEdit && <div style={{ display: "flex", gap: 8, marginTop: 16, alignItems: "center" }}><button type="button" disabled={busy} onClick={() => void save()} style={primary}>Save draft</button>{selected && <button type="button" disabled={busy || dirty} onClick={() => void submit()} style={secondary}>Submit for Admin approval</button>}{selected && dirty && <span style={hint}>Save changes before submitting.</span>}</div>}
       </div>

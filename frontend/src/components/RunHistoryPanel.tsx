@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { thresholdRuleSteps } from "./ThresholdRulesFields";
 
 interface RunSummary {
   run_id: string;
@@ -11,6 +12,18 @@ interface RunSummary {
   created_at: string | null;
   counts: { input: number; mail: number; rejected: number; pending: number };
   tolerance_breaches: { step_name: string; status: string }[];
+}
+
+function ToleranceBadges({ items }: { items: RunSummary["tolerance_breaches"] }) {
+  const notices = items.filter(item =>
+    item.status !== "NOT_CONFIGURED" || thresholdRuleSteps.includes(item.step_name),
+  );
+  if (!notices.length) return <span style={badge("N/A")}>No alerts</span>;
+  return <>{notices.map(item =>
+    <span key={`${item.step_name}-${item.status}`} style={badge(item.status)}>
+      {item.step_name} {item.status === "NOT_CONFIGURED" ? "No threshold set" : item.status}
+    </span>,
+  )}</>;
 }
 
 export default function RunHistoryPanel() {
@@ -53,7 +66,7 @@ export default function RunHistoryPanel() {
     {invalidDateRange && <div role="alert" style={errorStyle}>Received to must be on or after Received from.</div>}
     {error && <div style={errorStyle}>{error}</div>}
     <div style={{ overflowX: "auto" }}><table style={tableStyle}><thead><tr style={headerRow}><th style={thStyle}>Run</th><th style={thStyle}>Partner</th><th style={thStyle}>Campaign</th><th style={thStyle}>Status</th><th style={thStyle}>Input</th><th style={thStyle}>Final mail</th><th style={thStyle}>Rejected</th><th style={thStyle}>Awaiting outcome</th><th style={thStyle}>Tolerance</th></tr></thead><tbody>
-      {runs.map((run) => <tr key={run.run_id} style={bodyRow}><td style={tdStyle}>{run.run_id.slice(0, 8)}<div style={mutedStyle}>{run.received_date}</div></td><td style={tdStyle}>{run.partner_name || `Partner #${run.partner_id}`}</td><td style={tdStyle}>{run.campaign_name || `Campaign #${run.campaign_id}`}</td><td style={tdStyle}><span style={statusBadge(run.status)}>{run.status}</span></td><td style={tdStyle}>{run.counts.input}</td><td style={tdStyle}>{run.status === "COMPLETED" ? run.counts.mail : "Pending"}</td><td style={tdStyle}>{run.counts.rejected}</td><td style={tdStyle}>{run.counts.pending}</td><td style={tdStyle}>{run.tolerance_breaches.length ? run.tolerance_breaches.map((item) => <span key={`${item.step_name}-${item.status}`} style={badge(item.status)}>{item.step_name} {item.status === "NOT_CONFIGURED" ? "Not configured" : item.status}</span>) : <span style={badge("OK")}>OK</span>}</td></tr>)}
+      {runs.map((run) => <tr key={run.run_id} style={bodyRow}><td style={tdStyle}>{run.run_id.slice(0, 8)}<div style={mutedStyle}>{run.received_date}</div></td><td style={tdStyle}>{run.partner_name || `Partner #${run.partner_id}`}</td><td style={tdStyle}>{run.campaign_name || `Campaign #${run.campaign_id}`}</td><td style={tdStyle}><span style={statusBadge(run.status)}>{run.status}</span></td><td style={tdStyle}>{run.counts.input}</td><td style={tdStyle}>{run.status === "COMPLETED" ? run.counts.mail : "Pending"}</td><td style={tdStyle}>{run.counts.rejected}</td><td style={tdStyle}>{run.counts.pending}</td><td style={tdStyle}><ToleranceBadges items={run.tolerance_breaches} /></td></tr>)}
       {!runs.length && <tr><td colSpan={9} style={emptyCell}>No runs match the selected filters.</td></tr>}
     </tbody></table></div>
   </section>;

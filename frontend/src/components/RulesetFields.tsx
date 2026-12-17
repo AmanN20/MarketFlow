@@ -21,31 +21,16 @@ export default function RulesetFields({ form, onChange, sectionKey = "VALIDATION
   const set = (section: SectionKey, key: string, value: unknown) => onChange({ [section]: { ...form[section], [key]: value } });
   const remove = (section: SectionKey, key: string) => { const next = { ...form[section] }; delete next[key]; onChange({ [section]: next }); };
   const numeric = (section: SectionKey, key: string, value: string) => value === "" ? remove(section, key) : set(section, key, Number(value));
-  const phaseRules = Array.isArray(form.validation.phase_rules) ? form.validation.phase_rules.map(map) : [];
-  const changeRule = (i:number,key:string,value:string|number)=>set("validation","phase_rules",phaseRules.map((r,j)=>i===j?{...r,[key]:value}:r));
   const bands = Array.isArray(form.scoring.age_bands) ? form.scoring.age_bands.map(map) : [];
   const setBand = (index: number, key: string, value: string) => set("scoring", "age_bands", bands.map((band, i) => i === index ? { ...band, [key]: key === "name" ? value : Number(value) } : band));
 
   return <>
-    {sectionKey === "VALIDATION" && <>
+    {sectionKey === "VALIDATION" &&
     <section style={card}><h4 style={{ margin: "0 0 12px" }}>Validation</h4>
       <TagList title="Required fields" values={list(form.validation.required_fields)} suggestions={fieldChoices} onChange={(value) => set("validation", "required_fields", value)} />
       <div style={{ ...grid, marginTop: 12 }}><NumberInput title="Minimum age" value={form.validation.min_age} onChange={(value) => numeric("validation", "min_age", value)} /><NumberInput title="Maximum age" value={form.validation.max_age} onChange={(value) => numeric("validation", "max_age", value)} /></div>
       <TagList title="Values treated as junk" values={list(form.validation.junk_values)} onChange={(value) => set("validation", "junk_values", value)} />
-      <label style={{ ...label, marginTop: 12, display: "flex", alignItems: "center" }}><input type="checkbox" checked={Object.prototype.hasOwnProperty.call(form.validation, "valid_state_codes")} onChange={(event) => event.target.checked ? set("validation", "valid_state_codes", stateCodes) : remove("validation", "valid_state_codes")} /> Customize valid state codes</label>
-      {Object.prototype.hasOwnProperty.call(form.validation, "valid_state_codes") && <StateCheckboxes title="Valid state codes" description="Only selected states pass validation." values={list(form.validation.valid_state_codes)} onChange={(value) => set("validation", "valid_state_codes", value)} />}
-    </section>
-
-    <section style={card}><h4>Validation rules</h4>
-      <p style={hint}>A rule runs before address cleaning when the percentage of matching rows exceeds its threshold. Address updates from NCOA are handled in the NCOA move update stage.</p>
-      {phaseRules.map((r,i)=><fieldset key={i} style={grid}><legend>Rule {i+1}</legend>
-        {Object.entries({phase:["before"],field:["first_name","last_name","address_1","city","state","zip","dob"],condition:["blank","equals"],action:["alert","drop"]}).map(([k,choices])=><label key={k} style={label}>{k}<select style={input} value={k==="phase"?"before":String(r[k])} onChange={e=>changeRule(i,k,e.target.value)}>{choices.map(c=><option key={c}>{c}</option>)}</select></label>)}
-        {r.condition==="equals" && <label style={label}>Value<input style={input} value={String(r.value||"")} onChange={e=>changeRule(i,"value",e.target.value)}/></label>}
-        <label style={label}>More than (%)<input style={input} type="number" min="0" max="100" step="any" value={Number(r.threshold)} onChange={e=>changeRule(i,"threshold",Number(e.target.value))}/></label>
-        <button type="button" style={button} onClick={()=>set("validation","phase_rules",phaseRules.filter((_,j)=>j!==i))}>Remove rule</button></fieldset>)}
-      <button type="button" style={button} onClick={()=>set("validation","phase_rules",[...phaseRules,{phase:"before",field:"address_1",condition:"blank",action:"alert",threshold:1}])}>Add rule</button>
-    </section>
-    </>}
+    </section>}
     {sectionKey === "HYGIENE" && <section style={card}><h4 style={{ margin: "0 0 5px" }}>Hygiene</h4>
       <p style={hint}>Automatic cleanup applies to every run: name and city casing, extra spaces, full state names, common street and direction abbreviations, and apartment or suite details.</p>
       <p style={hint}>Postal address verification and ZIP+4 assignment happen in the CASS stage.</p>

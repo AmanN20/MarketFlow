@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.db.models import Notification, Partner, Run, User
+from app.services.run_reports import prepare_report
 
 
 def _authorized_recipients(db: Session, partner_id: int) -> list[User]:
@@ -49,6 +50,8 @@ def notify_run_event(
     db: Session, run: Run, event_type: str, *, step_name: str | None = None
 ) -> int:
     """Persist one idempotent in-app notification per authorized recipient."""
+    if event_type in {"RUN_COMPLETED", "RUN_FAILED", "RUN_REJECTED"}:
+        prepare_report(db, run)
     event_key = f"{event_type}:{step_name or 'RUN'}"
     payload = _payload(run, event_type, step_name)
     now = datetime.now(timezone.utc)

@@ -43,6 +43,21 @@ The scheduled Celery task runs once per day. Purging removes raw/input/output ob
 
 If an object store is temporarily unavailable, the purge logs the object-delete failure and still removes database PII. Resolve the storage issue and verify the audit summary; do not restore customer data from logs.
 
+## Partner PDF reports
+
+Admin and Data Operations can select a finished run in run monitoring, download its PDF, and confirm **Email report**. The only destination is the active run partner's saved contact email. No email is sent automatically. Completed, failed and rejected runs receive encrypted summaries under the run storage prefix. Existing retained runs generate a missing PDF on demand. A run waiting for review is still in progress.
+
+For local Compose, create `sendgrid.env.local` in the repository root (ignored by Git). Set the two variables below privately. Use a SendGrid key with Mail Send permission and a verified sender address. Only the API container needs them.
+
+```dotenv
+SENDGRID_API_KEY=
+SENDGRID_SENDER_EMAIL=
+```
+
+After changing those settings, recreate the local pilot API and web proxy with `docker compose --env-file pilot.env.local -f compose.pilot.yml up -d --force-recreate --no-deps backend web`. For ECS, configure the same variables through Secrets Manager references on the API task definition before enabling email. Local credentials do not propagate to AWS.
+
+An ACCEPTED audit entry means SendGrid accepted the request, not that the inbox received it. Check SendGrid activity before resending after an UNKNOWN result. REJECTED indicates a non-202 response. No contact address or PDF content is included in these audit entries.
+
 ## Notification delivery
 
 In-app notifications are persisted for authorized users. If `NOTIFICATION_WEBHOOK_URL` is configured, the same PII-free event payload is sent to that endpoint. Webhook delivery failure does not fail a pipeline run; inspect notification history for `FAILED` delivery status.

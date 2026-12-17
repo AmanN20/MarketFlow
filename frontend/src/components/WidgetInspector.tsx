@@ -50,7 +50,7 @@ export default function WidgetInspector({widget,config,settings,onChange,descrip
   const validationRule=step==="VALIDATION"?(thresholdRule||rule):rule;
   // Older saved rules may include numeric character offsets from a text editor.
   // The worker consumes the named rule fields only.
-  const values=Object.fromEntries(Object.entries(step==="FILE_STANDARDISATION"?validationRule?.VALIDATION||{}:validationRule?.[step as "HYGIENE"]||{}).filter(([key])=>!/^\d+$/.test(key)));
+  const values=Object.fromEntries(Object.entries(step==="FILE_STANDARDISATION"?validationRule?.VALIDATION||{}:validationRule?.[step as "HYGIENE"]||{}).filter(([key])=>(step!=="VALIDATION" || !["min_age","max_age"].includes(key)) && !/^\d+$/.test(key)));
   const postalStep=step==="HYGIENE"?"CASS":step;
   const postalSettings=step==="HYGIENE"?(cassSettings||{}):settings;
   const onPostalChange=step==="HYGIENE"?(onCassChange||onChange):onChange;
@@ -143,7 +143,7 @@ export default function WidgetInspector({widget,config,settings,onChange,descrip
       }
       {step==="VALIDATION" && <>
         {thresholdRule && <details open><summary>Thresholds Â· {thresholdRule.display_name}</summary>
-          <p>Age filter: {String(thresholdRule.VALIDATION?.min_age??"No minimum")} to {String(thresholdRule.VALIDATION?.max_age??"No maximum")} years.</p>
+          <p>New pipeline versions use the Validation ruleset for age limits.</p>
           {(thresholdRule.tolerance_rules||[]).filter(t=>t.partner_id===partnerId||t.partner_id===null).map((t,i)=><p key={i}>{t.step_name} rejection rate Â· warn {t.warn_threshold_pct}% / stop {t.stop_threshold_pct}%</p>)}</details>}
         {!availableThresholdRulesets.some(r=>r.section_key==="TOLERANCE") && <p>No published threshold rulesets are available for this partner. Publish one under Business Rules â†’ Threshold rules.</p>}</>}
       {!(["MEMBER_MATCH","DEDUPLICATION"].includes(step)) && <><h4>Configured values{validationRule?" Â· v"+validationRule.version:""}</h4>
