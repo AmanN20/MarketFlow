@@ -1,4 +1,6 @@
-import { FormEvent, Fragment, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
+
+interface RunOption { run_id: string; run_number: number; partner_id: number; partner_name: string | null; partner_code: string | null; raw_file_name: string; received_date: string; status: string; }
 
 interface LineageEvent {
   id: number;
@@ -26,44 +28,49 @@ interface LineageRecord {
 }
 
 export default function LineageInspectorPanel() {
-  const [recordId, setRecordId] = useState("");
   const [runId, setRunId] = useState("");
-  const [fileName, setFileName] = useState("");
   const [partnerId, setPartnerId] = useState("");
+  const [runs, setRuns] = useState<RunOption[]>([]);
   const [records, setRecords] = useState<LineageRecord[]>([]);
   const [selected, setSelected] = useState<LineageRecord | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
 
-  async function search(event: FormEvent) {
-    event.preventDefault();
-    const params = new URLSearchParams();
-    if (recordId.trim()) params.set("record_id", recordId.trim());
-    if (runId.trim()) params.set("run_id", runId.trim());
-    if (fileName.trim()) params.set("file_name", fileName.trim());
-    if (partnerId.trim()) params.set("partner_id", partnerId.trim());
-    if (!params.toString()) { setError("Enter at least one search value."); return; }
-    setLoading(true); setError(""); setSelected(null);
-    try {
-      const token = sessionStorage.getItem("mf_token") || "";
-      const response = await fetch(`/api/v1/lineage?${params.toString()}`, { headers: { Authorization: `Bearer ${token}` } });
-      const body = await response.json();
-      if (!response.ok) throw new Error(body.detail || "Unable to search lineage");
-      setRecords(body.records || []);
-      if (!body.records?.length) setError("No records matched the search.");
-    } catch (reason) { setError(reason instanceof Error ? reason.message : "Unable to search lineage"); }
-    finally { setLoading(false); }
-  }
+  useEffect(() => {
+    const controller = new AbortController();
+    const headers = { Authorization: `Bearer ${sessionStorage.getItem("mf_token") || ""}` };
+    fetch("/api/v1/runs?limit=500", { headers, signal: controller.signal })
+      .then(async response => { if (!response.ok) throw new Error("Unable to load partners and runs."); return response.json(); })
+      .then(setRuns)
+      .catch(reason => { if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "Unable to load runs."); });
+    return () => controller.abort();
+  }, []);
+
+  useEffect(() => {
+    setRecords([]); setSelected(null); setError("");
+    if (!partnerId || !runId) { setLoading(false); return; }
+    const controller = new AbortController();
+    const params = new URLSearchParams({ partner_id: partnerId, run_id: runId });
+    setLoading(true);
+    fetch(`/api/v1/lineage?${params}`, { headers: { Authorization: `Bearer ${sessionStorage.getItem("mf_token") || ""}` }, signal: controller.signal })
+      .then(async response => { const body = await response.json(); if (!response.ok) throw new Error(body.detail || "Unable to load lineage."); return body; })
+      .then(body => { setRecords(body.records || []); if (!body.records?.length) setError("No records found for this run."); })
+      .catch(reason => { if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "Unable to load lineage."); })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [partnerId, runId]);
+
+  const partners = Array.from(new Map(runs.map(run => [run.partner_id, run])).values()).sort((a, b) => (a.partner_name || "").localeCompare(b.partner_name || ""));
+  const partnerRuns = runs.filter(run => String(run.partner_id) === partnerId);
 
   return <section style={panelStyle}>
     <div style={headerStyle}><div><h2 style={headingStyle}>Lineage Inspector</h2><p style={descriptionStyle}>Trace a record from raw input to its final mailed, rejected, suppressed, or selected outcome.</p></div><span style={badgeStyle}>Read-only</span></div>
-    <form onSubmit={search} style={searchGrid}>
-      <Field label="Record ID" value={recordId} onChange={setRecordId} placeholder="Exact record UUID" />
-      <Field label="Run ID" value={runId} onChange={setRunId} placeholder="Historical pipeline run" />
-      <Field label="File name" value={fileName} onChange={setFileName} placeholder="e.g. partner-file.csv" />
-      <Field label="Partner ID" value={partnerId} onChange={setPartnerId} placeholder="e.g. 12" />
-      <button type="submit" style={primaryButton} disabled={loading}>{loading ? "Searching..." : "Search lineage"}</button>
-    </form>
+    <div style={searchGrid}>
+      <label style={labelStyle}>Partner<select style={inputStyle} value={partnerId} onChange={event => { setPartnerId(event.target.value); setRunId(""); }}><option value="">Select a partner</option>{partners.map(partner => <option key={partner.partner_id} value={partner.partner_id}>{partner.partner_name || `Partner #${partner.partner_id}`}{partner.partner_code ? ` (${partner.partner_code})` : ""}</option>)}</select></label>
+      <label style={labelStyle}>Run<select style={inputStyle} value={runId} disabled={!partnerId} onChange={event => setRunId(event.target.value)}><option value="">Select a run</option>{partnerRuns.map(run => <option key={run.run_id} value={run.run_id}>#{String(run.run_number).padStart(4, "0")} · {run.raw_file_name} · {run.received_date} · {run.status}</option>)}</select></label>
+    </div>
+    {loading && <p role="status" style={descriptionStyle}>Loading record lineage...</p>}
+    {runId && records.length === 100 && <p style={descriptionStyle}>Showing the first 100 records in this run.</p>}
     {error && <div style={errorStyle}>{error}</div>}
     {records.length > 0 && <div style={{ overflowX: "auto", marginTop: 16 }}><table style={tableStyle}><thead><tr style={headerRow}><th style={thStyle}>Record</th><th style={thStyle}>Run / file</th><th style={thStyle}>Final status</th><th style={thStyle}>Reason</th><th style={thStyle}>Action</th></tr></thead><tbody>{records.map((item) => {
       const expanded = selected?.record_id === item.record_id;
@@ -73,10 +80,6 @@ export default function LineageInspectorPanel() {
       </Fragment>;
     })}</tbody></table></div>}
   </section>;
-}
-
-function Field({ label, value, onChange, placeholder }: { label: string; value: string; onChange: (value: string) => void; placeholder: string }) {
-  return <label style={labelStyle}>{label}<input value={value} onChange={(event) => onChange(event.target.value)} placeholder={placeholder} style={inputStyle} /></label>;
 }
 
 function LineageDetail({ item }: { item: LineageRecord }) {
@@ -109,7 +112,6 @@ const badgeStyle: React.CSSProperties = { padding: "5px 9px", borderRadius: 12, 
 const searchGrid: React.CSSProperties = { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 10, alignItems: "end" };
 const labelStyle: React.CSSProperties = { display: "grid", gap: 5, color: "#334155", fontSize: 12, fontWeight: 600 };
 const inputStyle: React.CSSProperties = { padding: "8px 9px", border: "1px solid #CBD5E1", borderRadius: 4, fontSize: 12.5 };
-const primaryButton: React.CSSProperties = { padding: "8px 11px", border: "1px solid #162623", borderRadius: 5, background: "#162623", color: "#F6F4E8", fontSize: 12, fontWeight: 600, cursor: "pointer" };
 const errorStyle: React.CSSProperties = { padding: 10, marginTop: 12, background: "#FDECEC", border: "1px solid #DC9B9B", color: "#8B2C2C", borderRadius: 5, fontSize: 12.5 };
 const tableStyle: React.CSSProperties = { width: "100%", borderCollapse: "collapse", fontSize: 12.5 };
 const headerRow: React.CSSProperties = { background: "#E5EEE4", textAlign: "left" };

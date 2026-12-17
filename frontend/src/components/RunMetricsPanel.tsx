@@ -4,7 +4,7 @@ import { Download, RefreshCw } from "lucide-react";
 interface Run { pipeline_version_id?: number; run_id: string; run_number: number; partner_id: number; partner_name: string | null; partner_code: string | null; campaign_id: number; campaign_name: string | null; product_code: string | null; raw_file_name: string; received_date: string; status: string; current_step: string; created_at: string | null; }
 interface Metric { step_name: string; metric_name: string; in_count: number; passed_count: number; changed_count: number; rejected_count: number; tolerance_status: string; rate_pct: number; stop_threshold_pct: number | null; reason_breakdown: Record<string, number>; }
 interface RecordResult { record_id: string; input_row: number; status: string; final_step: string; reason_code: string | null; reason_codes: string[]; reason_details?: string[]; values: Record<string, string | null>; }
-interface RunReport { run_id: string; stages: {name:string;operations:string[];skipped?:boolean}[]; status: string; raw_in: number; final_mail_count: number; reject_count: number; pending_count: number; output_ready: boolean; reconciliation: { expected_reject_count: number | null; reconciled: boolean | null }; rejects_by_step_and_reason: Record<string, Record<string, number>>; }
+interface RunReport { run_id: string; stages: {name:string;operations:string[];skipped?:boolean}[]; metrics: Metric[]; status: string; raw_in: number; final_mail_count: number; reject_count: number; pending_count: number; output_ready: boolean; reconciliation: { expected_reject_count: number | null; reconciled: boolean | null }; rejects_by_step_and_reason: Record<string, Record<string, number>>; }
 interface RunApproval { id: number; run_id: string; status: string; payload: { requested_decision?: string }; comment: string | null; }
 
 export default function RunMetricsPanel({ initialRunId = "" }: { initialRunId?: string }) {
@@ -14,7 +14,6 @@ export default function RunMetricsPanel({ initialRunId = "" }: { initialRunId?: 
   const [productFilter, setProductFilter] = useState("");
   const [metrics, setMetrics] = useState<Metric[]>([]);
   const [report, setReport] = useState<RunReport | null>(null);
-  const [records, setRecords] = useState<RecordResult[]>([]);
   const [reviewComment, setReviewComment] = useState("");
   const [approvals, setApprovals] = useState<RunApproval[]>([]);
   const [approvalsLoaded, setApprovalsLoaded] = useState(false);
@@ -37,23 +36,17 @@ export default function RunMetricsPanel({ initialRunId = "" }: { initialRunId?: 
   const outputUnavailable = report !== null && ["FAILED", "REJECTED_INTAKE", "REJECTED_BY_USER"].includes(report.status);
 
   async function refreshRuns() {
-    const response = await fetch("/api/v1/runs", { headers: headers() });
+    const response = await fetch("/api/v1/runs?limit=25", { headers: headers() });
     if (response.ok) setRuns(await response.json());
   }
-  async function refreshMetrics(runId: string) {
-    if (!runId) { setMetrics([]); return; }
-    const response = await fetch(`/api/v1/runs/${runId}/metrics`, { headers: headers() });
-    if (response.ok) setMetrics((await response.json()).metrics);
-  }
-  async function refreshRecords(runId: string) {
-    if (!runId) { setRecords([]); return; }
-    const response = await fetch(`/api/v1/runs/${runId}/records?limit=500`, { headers: headers() });
-    if (response.ok) setRecords((await response.json()).records);
-  }
   async function refreshReport(runId: string) {
-    if (!runId) { setReport(null); return; }
+    if (!runId) { setReport(null); setMetrics([]); return; }
     const response = await fetch(`/api/v1/runs/${runId}/report`, { headers: headers() });
-    if (response.ok) setReport(await response.json());
+    if (response.ok) {
+      const data = await response.json();
+      setReport(data);
+      setMetrics(data.metrics || []);
+    }
   }
   async function refreshApprovals() {
     const response = await fetch("/api/v1/runs/approvals", { headers: headers() });
@@ -61,17 +54,24 @@ export default function RunMetricsPanel({ initialRunId = "" }: { initialRunId?: 
     else { setApprovalsLoaded(false); setError("Unable to load run approval status. Refresh before requesting another decision."); }
   }
   useEffect(() => { void refreshRuns(); }, []);
-  useEffect(() => { void refreshMetrics(selected); void refreshRecords(selected); void refreshReport(selected); if (selected) { setApprovalsLoaded(false); void refreshApprovals(); } }, [selected]);
+  useEffect(() => {
+    setReport(null);
+    setMetrics([]);
+    setError("");
+    void refreshReport(selected);
+    if (selected) { setApprovalsLoaded(false); void refreshApprovals(); }
+    else { setApprovals([]); }
+  }, [selected]);
   useEffect(() => {
     if (!selected || !selectedRun || ["COMPLETED", "FAILED", "REJECTED_INTAKE", "REJECTED_BY_USER"].includes(selectedRun.status)) return;
-    const timer = window.setInterval(() => { void refreshRuns(); void refreshMetrics(selected); void refreshRecords(selected); void refreshReport(selected); if (selectedRun.status === "NEEDS_REVIEW") void refreshApprovals(); }, 3000);
+    const timer = window.setInterval(() => { void refreshRuns(); void refreshReport(selected); if (selectedRun.status === "NEEDS_REVIEW") void refreshApprovals(); }, 5000);
     return () => window.clearInterval(timer);
   }, [selected, selectedRun?.status, selectedRun?.current_step]);
 
   async function evaluate() {
     if (!selected) return;
     const response = await fetch(`/api/v1/runs/${selected}/evaluate-tolerances`, { method: "POST", headers: headers() });
-    if (!response.ok) setError(await response.text()); else { setError(""); setMetrics((await response.json()).metrics); await refreshRuns(); }
+    if (!response.ok) setError(await response.text()); else { setError(""); await Promise.all([refreshReport(selected), refreshRuns()]); }
   }
   async function submitDecision(decision: "APPROVE" | "REJECT") {
     if (!selected || !reviewComment.trim()) { setError("A decision comment is required."); return; }
@@ -116,36 +116,69 @@ export default function RunMetricsPanel({ initialRunId = "" }: { initialRunId?: 
       {selectedRun?.status === "COMPLETED" && stopMetric && <div style={reviewBox}><strong>Completed run exceeded a stop threshold</strong><p style={descriptionStyle}>{stopMetric.step_name} rejected {stopMetric.rejected_count} of {stopMetric.in_count} records ({stopMetric.rate_pct}%), above the {stopMetric.stop_threshold_pct}% stop limit. Check this run's layout and review history before using its output. Re-upload the original file to process it with the corrected gate.</p></div>}
       {report && <div style={reportStyle}><strong>{report.output_ready ? "Run reconciliation" : outputUnavailable ? "Run stopped before output" : "Run progress (output pending)"}</strong><div style={reportGrid}><span>Raw input <b>{report.raw_in}</b></span><span>Rejected so far <b>{report.reject_count}</b></span><span>Awaiting outcome <b>{report.pending_count}</b></span><span>Final mail <b>{report.output_ready ? report.final_mail_count : outputUnavailable ? "Unavailable" : "Pending"}</b></span><span style={{ color: report.reconciliation.reconciled === null ? "#92400E" : report.reconciliation.reconciled ? "#166534" : "#991B1B" }}>{report.reconciliation.reconciled === null ? outputUnavailable ? "Reconciliation unavailable" : "Reconciliation pending" : report.reconciliation.reconciled ? "Reconciled" : "Needs investigation"}</span></div></div>}
       <div style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap", marginTop: 12 }}><button type="button" onClick={() => void evaluate()} style={primaryButton}>Evaluate tolerances</button>{selectedRun?.status === "COMPLETED" && <div style={{ display: "flex", gap: 8 }}><button type="button" onClick={() => void downloadOutput("mail")} style={downloadButton}><Download size={13} /> Final mail file</button><button type="button" onClick={() => void downloadOutput("rejects")} style={downloadButton}><Download size={13} /> Reject file</button></div>}</div>
-      <div style={{ overflowX: "auto", marginTop: 14 }}><table style={tableStyle}><thead><tr style={headerRow}><th style={thStyle}>Step</th><th style={thStyle}>In</th><th style={thStyle}>Passed</th><th style={thStyle}>Changed</th><th style={thStyle}>Rejected</th><th style={thStyle}>Tolerance</th><th style={thStyle}>Reasons</th></tr></thead><tbody>{metrics.map((metric) => <MetricRow key={`${metric.step_name}-${metric.metric_name}`} metric={metric} records={records.filter((record) => record.final_step === metric.step_name)} />)}{metrics.length === 0 && <tr><td colSpan={7} style={emptyCell}>No completed step metrics for this run yet.</td></tr>}</tbody></table></div>
+      <div style={{ overflowX: "auto", marginTop: 14 }}><table style={tableStyle}><thead><tr style={headerRow}><th style={thStyle}>Step</th><th style={thStyle}>In</th><th style={thStyle}>Passed</th><th style={thStyle}>Changed</th><th style={thStyle}>Rejected</th><th style={thStyle}>Tolerance</th><th style={thStyle}>Reasons</th></tr></thead><tbody>{metrics.map((metric) => <MetricRow key={`${selected}-${metric.step_name}-${metric.metric_name}`} metric={metric} runId={selected} />)}{metrics.length === 0 && <tr><td colSpan={7} style={emptyCell}>{selected ? "Loading run metrics..." : "Select a run to view its metrics."}</td></tr>}</tbody></table></div>
     </>}
   </section>;
 }
 
-function MetricRow({ metric, records }: { metric: Metric; records: RecordResult[] }) {
+function MetricRow({ metric, runId }: { metric: Metric; runId: string }) {
   const [expanded, setExpanded] = useState(false);
+  const [records, setRecords] = useState<RecordResult[]>([]);
+  const [loadingRecords, setLoadingRecords] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+  async function toggleExpanded() {
+    const next = !expanded;
+    setExpanded(next);
+    if (!next || loaded || loadingRecords) return;
+    setLoadingRecords(true);
+    try {
+      const params = new URLSearchParams({ step: metric.step_name, limit: "200" });
+      const response = await fetch(`/api/v1/runs/${runId}/records?${params}`, { headers: { Authorization: `Bearer ${sessionStorage.getItem("mf_token") || ""}` } });
+      if (response.ok) setRecords((await response.json()).records || []);
+    } catch {
+      setRecords([]);
+    } finally {
+      setLoaded(true);
+      setLoadingRecords(false);
+    }
+  }
   return <>
-    <tr style={{ ...bodyRow, cursor: "pointer" }} onClick={() => setExpanded((value) => !value)} aria-expanded={expanded}>
-      <td style={tdStyle}><span style={expandIcon}>{expanded ? "▾" : "▸"}</span>{metric.step_name}</td><td style={tdStyle}>{metric.in_count}</td><td style={tdStyle}>{metric.passed_count}</td><td style={tdStyle}>{metric.changed_count}</td><td style={tdStyle}>{metric.rejected_count}</td><td style={tdStyle}><span title={metric.tolerance_status === "NOT_CONFIGURED" ? "This stage ran, but no warning or stop threshold is configured for it." : undefined} style={statusStyle(metric.tolerance_status)}>{metric.tolerance_status === "NOT_CONFIGURED" ? "No threshold" : metric.tolerance_status}</span>{metric.stop_threshold_pct !== null && <div style={toleranceDetail}>{metric.rate_pct}% / stop &gt; {metric.stop_threshold_pct}%</div>}</td><td style={tdStyle}>{Object.entries(metric.reason_breakdown).map(([reason, count]) => `${reason}: ${count}`).join(", ") || (records.length ? `${records.length} affected record${records.length === 1 ? "" : "s"}` : "—")}</td>
+    <tr style={{ ...bodyRow, cursor: "pointer" }} onClick={() => void toggleExpanded()} aria-expanded={expanded}>
+      <td style={tdStyle}><span style={expandIcon}>{expanded ? "▾" : "▸"}</span>{metric.step_name}</td><td style={tdStyle}>{metric.in_count}</td><td style={tdStyle}>{metric.passed_count}</td><td style={tdStyle}>{metric.changed_count}</td><td style={tdStyle}>{metric.rejected_count}</td><td style={tdStyle}><span title={metric.tolerance_status === "NOT_CONFIGURED" ? "This stage ran, but no warning or stop threshold is configured for it." : undefined} style={statusStyle(metric.tolerance_status)}>{metric.tolerance_status === "NOT_CONFIGURED" ? "No threshold" : metric.tolerance_status}</span>{metric.stop_threshold_pct !== null && <div style={toleranceDetail}>{metric.rate_pct}% / stop &gt; {metric.stop_threshold_pct}%</div>}</td><td style={tdStyle}>{Object.entries(metric.reason_breakdown).map(([reason, count]) => `${reason}: ${count}`).join(", ") || (metric.rejected_count ? `${metric.rejected_count} affected record${metric.rejected_count === 1 ? "" : "s"}` : "—")}</td>
     </tr>
-    {expanded && <tr><td colSpan={7} style={expandedCell}>{records.length === 0 ? <span style={noRecords}>No record-level outcomes are associated with this stage.</span> : <div style={recordTableWrap}><table style={recordTable}><thead><tr><th style={detailTh}>Input row</th><th style={detailTh}>Status</th><th style={detailTh}>Record data</th><th style={detailTh}>Reason</th></tr></thead><tbody>{records.map((record) => <tr key={record.record_id}><td style={detailTd}>{record.input_row}</td><td style={detailTd}>{record.status}</td><td style={detailTd}>{Object.entries(record.values || {}).filter(([, value]) => value).map(([key, value]) => `${key}: ${value}`).join(" · ") || "—"}</td><td style={detailTd}>{record.reason_details?.join(" ") || record.reason_code || record.reason_codes?.join(", ") || "No rejection reason"}</td></tr>)}</tbody></table></div>}</td></tr>}
+    {expanded && <tr><td colSpan={7} style={expandedCell}>{loadingRecords ? <span style={noRecords}>Loading record details...</span> : records.length === 0 ? <span style={noRecords}>No record-level outcomes are associated with this stage.</span> : <div style={recordTableWrap}><table style={recordTable}><thead><tr><th style={detailTh}>Input row</th><th style={detailTh}>Status</th><th style={detailTh}>Record data</th><th style={detailTh}>Reason</th></tr></thead><tbody>{records.map((record) => <tr key={record.record_id}><td style={detailTd}>{record.input_row}</td><td style={detailTd}>{record.status}</td><td style={detailTd}>{Object.entries(record.values || {}).filter(([, value]) => value).map(([key, value]) => `${key}: ${value}`).join(" · ") || "—"}</td><td style={detailTd}>{record.reason_details?.join(" ") || record.reason_code || record.reason_codes?.join(", ") || "No rejection reason"}</td></tr>)}</tbody></table></div>}</td></tr>}
   </>;
 }
 
 function PipelineWaterfall({ run, stages }: { run: Run; stages: RunReport["stages"] }) {
   const [records, setRecords] = useState<RecordResult[]>([]);
   const [expanded, setExpanded] = useState<string | null>(null);
+  const [loadingRecords, setLoadingRecords] = useState(false);
   const currentIndex = Math.max(0, stages.findIndex(stage=>stage.operations.includes(run.current_step)));
   const terminal = run.status === "COMPLETED";
   const selectedStage=stages.find(stage=>stage.operations.join("+")===expanded);
   const selectedRecords=selectedStage?records.filter(record=>selectedStage.operations.includes(record.final_step)):[];
   const progress = terminal ? 100 : Math.round((currentIndex / (Math.max(1, stages.length - 1))) * 100);
-  useEffect(() => {
-    const authToken = sessionStorage.getItem("mf_token") || "";
-    fetch(`/api/v1/runs/${run.run_id}/records?limit=500`, { headers: { Authorization: `Bearer ${authToken}` } })
-      .then((response) => response.ok ? response.json() : { records: [] })
-      .then((data) => setRecords(data.records || []))
-      .catch(() => setRecords([]));
-  }, [run.run_id, run.current_step, run.status]);
+  useEffect(() => { setRecords([]); setExpanded(null); }, [run.run_id]);
+  async function toggleStage(stage: RunReport["stages"][number]) {
+    const stageKey = stage.operations.join("+");
+    if (expanded === stageKey) { setExpanded(null); return; }
+    setExpanded(stageKey);
+    setLoadingRecords(true);
+    try {
+      const authToken = sessionStorage.getItem("mf_token") || "";
+      const responses = await Promise.all(stage.operations.map(async (step) => {
+        const params = new URLSearchParams({ step, limit: "200" });
+        const response = await fetch(`/api/v1/runs/${run.run_id}/records?${params}`, { headers: { Authorization: `Bearer ${authToken}` } });
+        return response.ok ? (await response.json()).records as RecordResult[] : [];
+      }));
+      setRecords(responses.flat());
+    } catch {
+      setRecords([]);
+    } finally {
+      setLoadingRecords(false);
+    }
+  }
   return <div style={waterfallStyle} aria-label="Pipeline progress">
     <div style={waterfallHeader}><strong>Pipeline progress — click a stage for record details</strong><span style={statusStyle(run.status === "NEEDS_REVIEW" || run.status === "FAILED" ? "STOP" : "OK")}>{run.status}</span></div>
     <div style={progressTrack}><div style={{ ...progressFill, width: `${progress}%`, background: run.status === "FAILED" || run.status === "NEEDS_REVIEW" ? "#D97706" : "#236B55" }} /></div>
@@ -156,10 +189,10 @@ function PipelineWaterfall({ run, stages }: { run: Run; stages: RunReport["stage
       const stageKey=stage.operations.join("+");
       const isExpanded = expanded === stageKey;
       return <div key={stageKey} style={stageItem}>
-        <button type="button" aria-expanded={isExpanded} title={`Show ${stage.name} details`} onClick={() => setExpanded(isExpanded ? null : stageKey)} style={stageButton}><div style={stageDot(done, current, failed)}>{stage.skipped ? "–" : done ? "✓" : index + 1}</div><span style={{ ...stageLabel, fontWeight: current ? 700 : 500 }}>{stage.name}{stage.skipped ? " · skipped" : ""}</span><small style={stageCount}>{isExpanded?"Hide details":"View details"}</small></button>
+        <button type="button" aria-expanded={isExpanded} title={`Show ${stage.name} details`} onClick={() => void toggleStage(stage)} style={stageButton}><div style={stageDot(done, current, failed)}>{stage.skipped ? "–" : done ? "✓" : index + 1}</div><span style={{ ...stageLabel, fontWeight: current ? 700 : 500 }}>{stage.name}{stage.skipped ? " · skipped" : ""}</span><small style={stageCount}>{isExpanded?"Hide details":"View details"}</small></button>
       </div>;
     })}</div>
-    {selectedStage&&<div style={stageDetails}><strong>{selectedStage.name} details</strong>{selectedRecords.length?selectedRecords.slice(0,100).map(record=><div key={record.record_id} style={recordRow}><strong>Row {record.input_row}</strong><span>{record.status}</span><span>{record.reason_code||"No rejection reason"}</span></div>):<span style={noRecords}>No records stopped at this stage.</span>}</div>}
+    {selectedStage&&<div style={stageDetails}><strong>{selectedStage.name} details</strong>{loadingRecords?<span style={noRecords}>Loading record details...</span>:selectedRecords.length?selectedRecords.slice(0,100).map(record=><div key={record.record_id} style={recordRow}><strong>Row {record.input_row}</strong><span>{record.status}</span><span>{record.reason_code||"No rejection reason"}</span></div>):<span style={noRecords}>No records stopped at this stage.</span>}</div>}
     <div style={waterfallCaption}>{terminal ? "All pipeline stations completed. Expand a stage to inspect affected records." : `Currently processing: ${run.current_step.replace("_", " ")}.`}</div>
   </div>;
 }

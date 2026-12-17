@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Upload
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 from openpyxl import load_workbook
-from sqlalchemy import func
+from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
 from app.core.security import enforce_partner_scope, get_accessible_partner_ids, mask_pii_record, require_roles
@@ -780,18 +780,40 @@ def list_runs(
         query = query.filter(Run.received_date <= date_to.isoformat())
 
     runs = query.limit(limit).all()
+    if not runs:
+        return []
+
+    run_ids = [run.id for run, _ in runs]
+    partner_ids = {run.partner_id for run, _ in runs}
+    campaign_ids = {run.campaign_id for run, _ in runs}
+    partners = {item.id: item for item in db.query(Partner).filter(Partner.id.in_(partner_ids)).all()}
+    campaigns = {item.id: item for item in db.query(Campaign).filter(Campaign.id.in_(campaign_ids)).all()}
+    metrics_by_run: dict[str, list[RunStepMetric]] = defaultdict(list)
+    for metric in db.query(RunStepMetric).filter(RunStepMetric.run_id.in_(run_ids)).all():
+        metrics_by_run[metric.run_id].append(metric)
+    counts_by_run = {
+        run_id: {"total": total or 0, "mail": mailed or 0, "rejected": rejected or 0, "pending": pending or 0}
+        for run_id, total, mailed, rejected, pending in db.query(
+            ProspectRecord.run_id,
+            func.count(ProspectRecord.id),
+            func.sum(case((ProspectRecord.status == "MAILED", 1), else_=0)),
+            func.sum(case((ProspectRecord.status.notin_(["MAILED", "PASSED"]), 1), else_=0)),
+            func.sum(case((ProspectRecord.status == "PASSED", 1), else_=0)),
+        ).filter(ProspectRecord.run_id.in_(run_ids)).group_by(ProspectRecord.run_id).all()
+    }
+
     result = []
     for run, run_number in runs:
-        partner = db.query(Partner).filter(Partner.id == run.partner_id).first()
-        campaign = db.query(Campaign).filter(Campaign.id == run.campaign_id).first()
-        metrics = db.query(RunStepMetric).filter(RunStepMetric.run_id == run.id).all()
-        records = db.query(ProspectRecord).filter(ProspectRecord.run_id == run.id).all()
+        partner = partners.get(run.partner_id)
+        campaign = campaigns.get(run.campaign_id)
+        metrics = metrics_by_run.get(run.id, [])
+        run_counts = counts_by_run.get(run.id, {"total": 0, "mail": 0, "rejected": 0, "pending": 0})
         intake = next((metric for metric in metrics if metric.step_name == "INTAKE"), None)
-        tolerance_breaches = []
-        for metric in metrics:
-            metric_status = displayed_tolerance_status(tolerance_rule_for(db, run, metric), metric)
-            if metric_status in {"WARN", "STOP", "NOT_CONFIGURED"}:
-                tolerance_breaches.append({"step_name": metric.step_name, "status": metric_status})
+        tolerance_breaches = [
+            {"step_name": metric.step_name, "status": metric.tolerance_status}
+            for metric in metrics
+            if metric.tolerance_status in {"WARN", "STOP", "NOT_CONFIGURED"}
+        ]
         result.append({
             **_serialize_run(run),
             "run_number": run_number,
@@ -800,10 +822,10 @@ def list_runs(
             "partner_code": partner.code if partner else None,
             "campaign_name": campaign.name if campaign else None,
             "counts": {
-                "input": intake.in_count if intake else len(records),
-                "mail": sum(record.status == "MAILED" for record in records),
-                "rejected": sum(record.status not in {"MAILED", "PASSED"} for record in records),
-                "pending": sum(record.status == "PASSED" for record in records),
+                "input": intake.in_count if intake else run_counts["total"],
+                "mail": run_counts["mail"],
+                "rejected": run_counts["rejected"],
+                "pending": run_counts["pending"],
             },
             "tolerance_breaches": tolerance_breaches,
         })
@@ -845,6 +867,11 @@ def get_run_records(
     if step:
         query = query.filter(ProspectRecord.final_step == step.upper())
     records = query.limit(limit).all()
+    lineages_by_record: dict[str, list[RecordLineage]] = defaultdict(list)
+    if records:
+        record_ids = [record.id for record in records]
+        for item in db.query(RecordLineage).filter(RecordLineage.record_id.in_(record_ids)).order_by(RecordLineage.id).all():
+            lineages_by_record[item.record_id].append(item)
     result = []
     for record in records:
         values = {
@@ -855,7 +882,7 @@ def get_run_records(
             "state": record.state,
             "zip_code": record.zip_code,
         }
-        lineage = db.query(RecordLineage).filter(RecordLineage.record_id == record.id).order_by(RecordLineage.id).all()
+        lineage = lineages_by_record.get(record.id, [])
         reason_codes = record.reason_codes_json or []
         result.append({
             "record_id": record.id,
@@ -886,19 +913,39 @@ def get_run_report(
     enforce_partner_scope(user, run.partner_id)
 
     metrics = db.query(RunStepMetric).filter(RunStepMetric.run_id == run_id).order_by(RunStepMetric.id).all()
-    records = db.query(ProspectRecord).filter(ProspectRecord.run_id == run_id).all()
+    record_counts = db.query(
+        func.count(ProspectRecord.id),
+        func.sum(case((ProspectRecord.status == "MAILED", 1), else_=0)),
+        func.sum(case((ProspectRecord.status == "PASSED", 1), else_=0)),
+    ).filter(ProspectRecord.run_id == run_id).one()
+    rejected_rows = db.query(
+        ProspectRecord.final_step,
+        ProspectRecord.reason_code,
+        func.count(ProspectRecord.id),
+    ).filter(
+        ProspectRecord.run_id == run_id,
+        ProspectRecord.status.notin_(["MAILED", "PASSED"]),
+    ).group_by(ProspectRecord.final_step, ProspectRecord.reason_code).all()
     intake = next((metric for metric in metrics if metric.step_name == "INTAKE"), None)
-    final_mail_count = sum(record.status == "MAILED" for record in records)
-    pending_count = sum(record.status == "PASSED" for record in records)
+    record_total, final_mail_count, pending_count = record_counts
+    final_mail_count = final_mail_count or 0
+    pending_count = pending_count or 0
     rejects_by_step_and_reason: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
-    for record in records:
-        if record.status in {"MAILED", "PASSED"}:
-            continue
-        reason = record.reason_code or ((record.reason_codes_json or ["UNKNOWN"])[0])
-        rejects_by_step_and_reason[record.final_step][reason] += 1
+    for step_name, reason_code, count in rejected_rows:
+        reason = reason_code or "UNKNOWN"
+        rejects_by_step_and_reason[step_name][reason] += count
+    missing_reason_rows = db.query(ProspectRecord.final_step, ProspectRecord.reason_codes_json).filter(
+        ProspectRecord.run_id == run_id,
+        ProspectRecord.status.notin_(["MAILED", "PASSED"]),
+        ProspectRecord.reason_code.is_(None),
+    ).all()
+    for step_name, reason_codes in missing_reason_rows:
+        fallback_reason = (reason_codes or ["UNKNOWN"])[0]
+        rejects_by_step_and_reason[step_name]["UNKNOWN"] -= 1
+        rejects_by_step_and_reason[step_name][fallback_reason] += 1
 
     total_rejects = sum(sum(reasons.values()) for reasons in rejects_by_step_and_reason.values())
-    raw_in = intake.in_count if intake else len(records)
+    raw_in = intake.in_count if intake else record_total
     output_ready = run.status == "COMPLETED"
     binding = run.pipeline_binding
     pipeline = db.get(PipelineVersion, binding.version_id) if binding else None
