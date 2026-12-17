@@ -57,15 +57,28 @@ export default function PartnerTrendsPanel() {
 
 function PartnerTrendCard({ partner, steps }: { partner: PartnerTrend; steps: string[] }) {
   return <div style={cardStyle}><div style={cardHeader}><div><strong>{partner.partner_name}</strong><code style={{ marginLeft: 8 }}>{partner.partner_code}</code></div><span style={mutedStyle}>{partner.points.length} run{partner.points.length === 1 ? "" : "s"}</span></div>
+    <p style={descriptionStyle}>Right-hand values show the latest run in the selected date range. No data means the run did not record that stage.</p>
     {steps.map((step) => <TrendLine key={step} label={step} points={partner.points} />)}
     <div style={{ overflowX: "auto", marginTop: 12 }}><table style={tableStyle}><thead><tr><th style={thStyle}>Date</th><th style={thStyle}>Run</th><th style={thStyle}>Overall max error</th><th style={thStyle}>Tolerance</th><th style={thStyle}>Status</th></tr></thead><tbody>{partner.points.map((point) => <tr key={point.run_id}><td style={tdStyle}>{point.received_date}</td><td style={tdStyle}><code>{point.run_id.slice(0, 8)}</code></td><td style={tdStyle}>{point.overall_error_rate_pct.toFixed(2)}%</td><td style={tdStyle}>{point.tolerance_breaches.length ? point.tolerance_breaches.join(", ") : "OK"}</td><td style={tdStyle}>{point.status}</td></tr>)}</tbody></table></div>
   </div>;
 }
 
 function TrendLine({ label, points }: { label: string; points: Point[] }) {
-  const width = 560; const height = 54; const max = Math.max(10, ...points.map((point) => point.metrics[label]?.error_rate_pct || 0));
-  const coords = points.map((point, index) => { const x = points.length === 1 ? width / 2 : (index / (points.length - 1)) * width; const y = height - ((point.metrics[label]?.error_rate_pct || 0) / max) * (height - 8); return `${x},${y}`; });
-  return <div style={trendRow}><div style={trendLabel}>{label}</div><svg viewBox={`0 0 ${width} ${height}`} style={svgStyle} role="img" aria-label={`${label} error rate trend`}>{coords.length > 1 && <polyline points={coords.join(" ")} fill="none" stroke="#236B55" strokeWidth="2" />}{coords.map((coord, index) => { const [x, y] = coord.split(","); return <circle key={`${coord}-${index}`} cx={x} cy={y} r="3" fill={points[index].metrics[label]?.tolerance_status === "STOP" ? "#B42318" : "#236B55"} />; })}</svg><span style={rateLabel}>{(points[points.length - 1]?.metrics[label]?.error_rate_pct || 0).toFixed(2)}%</span></div>;
+  const width = 560; const height = 54; const max = Math.max(10, ...points.map((point) => point.metrics[label]?.error_rate_pct ?? 0));
+  const coords = points.map((point, index) => {
+    const metric = point.metrics[label];
+    if (!metric) return null;
+    const x = points.length === 1 ? width / 2 : (index / (points.length - 1)) * width;
+    const y = height - (metric.error_rate_pct / max) * (height - 8);
+    return { x, y, metric, point };
+  });
+  const latest = points[points.length - 1];
+  const metric = latest?.metrics[label];
+  return <div style={trendRow}><div style={trendLabel}>{label}</div><svg viewBox={`0 0 ${width} ${height}`} style={svgStyle} role="img" aria-label={`${label} error rate trend`}>{coords.map((coord, index) => {
+    if (!coord) return null;
+    const previous = coords[index - 1];
+    return <g key={coord.point.run_id}>{previous && <line x1={previous.x} y1={previous.y} x2={coord.x} y2={coord.y} stroke="#236B55" strokeWidth="2" />}<circle cx={coord.x} cy={coord.y} r="3" fill={coord.metric.tolerance_status === "STOP" ? "#B42318" : "#236B55"}><title>{`${coord.point.received_date} · ${coord.metric.error_rate_pct.toFixed(2)}% · run ${coord.point.run_id}`}</title></circle></g>;
+  })}</svg><span style={rateLabel} title={latest ? `Latest run: ${latest.run_id}` : "No runs"}>{metric ? `${metric.error_rate_pct.toFixed(2)}%` : "No data"}</span></div>;
 }
 
 const panelStyle: React.CSSProperties = { background: "#FFFFFF", border: "1px solid #D5DDD6", borderRadius: 8, padding: 20, boxShadow: "0 1px 2px rgba(15,23,42,0.04)" };
@@ -78,10 +91,10 @@ const filtersStyle: React.CSSProperties = { display: "grid", gridTemplateColumns
 const labelStyle: React.CSSProperties = { display: "grid", gap: 5, color: "#334155", fontSize: 12, fontWeight: 600 };
 const inputStyle: React.CSSProperties = { border: "1px solid #B8C6BD", borderRadius: 5, padding: "8px 9px", color: "#0F172A", background: "#FFFFFF" };
 const buttonStyle: React.CSSProperties = { border: "1px solid #162623", background: "#162623", color: "#F6F4E8", borderRadius: 5, padding: "7px 11px", fontSize: 12, fontWeight: 600, cursor: "pointer" };
-const trendRow: React.CSSProperties = { display: "grid", gridTemplateColumns: "130px minmax(240px, 1fr) 60px", alignItems: "center", gap: 8, borderTop: "1px solid #E2E8F0", padding: "7px 0" };
+const trendRow: React.CSSProperties = { display: "grid", gridTemplateColumns: "minmax(100px, 130px) minmax(0, 1fr) 90px", alignItems: "center", gap: 8, borderTop: "1px solid #E2E8F0", padding: "7px 0" };
 const trendLabel: React.CSSProperties = { fontSize: 11, color: "#334155", fontWeight: 700 };
 const svgStyle: React.CSSProperties = { width: "100%", height: 42, background: "#F1F6F0", borderRadius: 4 };
-const rateLabel: React.CSSProperties = { textAlign: "right", color: "#236B55", fontSize: 12, fontWeight: 700 };
+const rateLabel: React.CSSProperties = { textAlign: "right", color: "#14543F", fontSize: 14, fontWeight: 700, whiteSpace: "nowrap" };
 const tableStyle: React.CSSProperties = { width: "100%", borderCollapse: "collapse", fontSize: 12 };
 const thStyle: React.CSSProperties = { padding: "8px 10px", textAlign: "left", background: "#E5EEE4", color: "#334155" };
 const tdStyle: React.CSSProperties = { padding: "8px 10px", borderTop: "1px solid #E2E8F0", color: "#1E293B" };
