@@ -2,6 +2,7 @@ import { ReactNode, useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { Database, LogOut, ShieldCheck } from "lucide-react";
 import { AuthUser, ROLE_PORTALS, UserRole } from "../types/auth";
+import { clearAuthSession } from "../lib/authSession";
 
 interface RoleLayoutProps {
   expectedRole: UserRole;
@@ -21,6 +22,7 @@ export default function RoleLayout({
   const navigate = useNavigate();
   const [user, setUser] = useState<AuthUser | null>(null);
   const [mismatchRole, setMismatchRole] = useState<UserRole | null>(null);
+  const [authWarning, setAuthWarning] = useState("");
 
   const portal = ROLE_PORTALS.find((p) => p.role === expectedRole)!;
 
@@ -31,30 +33,49 @@ export default function RoleLayout({
       return;
     }
 
+    const cachedUser = sessionStorage.getItem("mf_user");
+    if (cachedUser) {
+      try {
+        const parsed = JSON.parse(cachedUser) as AuthUser;
+        if (parsed.role === expectedRole) setUser(parsed);
+      } catch {
+        // The API response below remains the source of truth.
+      }
+    }
+
     fetch("/api/v1/auth/me", {
       headers: { Authorization: `Bearer ${token}` },
     })
       .then((res) => {
-        if (!res.ok) throw new Error("Session expired");
+        if (res.status === 401) {
+          clearAuthSession();
+          navigate(`/login/${portal.slug}`);
+          return null;
+        }
+        if (!res.ok) {
+          setAuthWarning("The server could not verify your session. Your sign-in is saved; retry when the service is available.");
+          return null;
+        }
         return res.json();
       })
-      .then((data: AuthUser) => {
+      .then((data: AuthUser | null) => {
+        if (!data) return;
         if (data.role !== expectedRole) {
           setMismatchRole(data.role);
         } else {
           setUser(data);
+          sessionStorage.setItem("mf_user", JSON.stringify(data));
+          localStorage.setItem("mf_user", JSON.stringify(data));
+          setAuthWarning("");
         }
       })
       .catch(() => {
-        sessionStorage.removeItem("mf_token");
-        sessionStorage.removeItem("mf_user");
-        navigate(`/login/${portal.slug}`);
+        setAuthWarning("The server is temporarily unavailable. Your sign-in is saved; retry when the service is available.");
       });
   }, [expectedRole, navigate, portal.slug]);
 
   function handleLogout() {
-    sessionStorage.removeItem("mf_token");
-    sessionStorage.removeItem("mf_user");
+    clearAuthSession();
     navigate(`/login/${portal.slug}`);
   }
 
@@ -199,6 +220,7 @@ export default function RoleLayout({
       </header>
 
       <main style={{ maxWidth: 1120, margin: "0 auto", padding: "28px 24px" }}>
+        {authWarning && <div role="status" style={{ marginBottom: 14, padding: "10px 12px", borderRadius: 6, background: "#FFF7ED", border: "1px solid #FDBA74", color: "#9A3412", fontSize: 13 }}>{authWarning}</div>}
         {children(user)}
       </main>
     </div>

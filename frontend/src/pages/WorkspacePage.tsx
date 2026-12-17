@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Check, Database, LogOut, ShieldCheck } from "lucide-react";
 import { AuthUser, ROLE_PORTALS } from "../types/auth";
+import { clearAuthSession } from "../lib/authSession";
 
 export default function WorkspacePage() {
   const navigate = useNavigate();
@@ -17,20 +18,22 @@ export default function WorkspacePage() {
       headers: { Authorization: `Bearer ${token}` },
     })
       .then((res) => {
-        if (!res.ok) throw new Error("Session expired");
+        if (res.status === 401) {
+          clearAuthSession();
+          navigate("/");
+          return null;
+        }
+        if (!res.ok) throw new Error("Session verification is temporarily unavailable");
         return res.json();
       })
-      .then((data: AuthUser) => setUser(data))
+      .then((data: AuthUser | null) => { if (data) setUser(data); })
       .catch(() => {
-      sessionStorage.removeItem("mf_token");
-      sessionStorage.removeItem("mf_user");
-        navigate("/");
+        // Preserve the token through transient service failures.
       });
   }, [navigate]);
 
   function handleLogout() {
-    sessionStorage.removeItem("mf_token");
-    sessionStorage.removeItem("mf_user");
+    clearAuthSession();
     navigate("/");
   }
 

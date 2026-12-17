@@ -6,6 +6,9 @@ import OperationsPage from "./pages/OperationsPage";
 import ReadOnlyPage from "./pages/ReadOnlyPage";
 import CampaignPage from "./pages/CampaignPage";
 import { AuthUser, ROLE_PORTALS } from "./types/auth";
+import { initializeAuthSession } from "./lib/authSession";
+
+initializeAuthSession();
 
 function WorkspaceRedirect() {
   try {

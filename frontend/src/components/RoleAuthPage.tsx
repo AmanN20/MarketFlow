@@ -2,6 +2,7 @@ import { FormEvent, useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Check, Database, Lock, Shield, UserPlus } from "lucide-react";
 import { AuthUser, RolePortalConfig } from "../types/auth";
+import { storeAuthSession } from "../lib/authSession";
 
 interface RoleAuthPageProps {
   portal: RolePortalConfig;
@@ -68,8 +69,7 @@ export default function RoleAuthPage({ portal }: RoleAuthPageProps) {
         throw new Error("The server returned an incomplete sign-in response. Please try again.");
       }
 
-      sessionStorage.setItem("mf_token", data.access_token);
-      sessionStorage.setItem("mf_user", JSON.stringify(data.user as AuthUser));
+      storeAuthSession(data.access_token, data.user as AuthUser);
       navigate(`/${portal.slug}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Request failed");
