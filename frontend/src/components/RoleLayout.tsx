@@ -71,7 +71,6 @@ export default function RoleLayout({
         } else {
           setUser(data);
           sessionStorage.setItem("mf_user", JSON.stringify(data));
-          localStorage.setItem("mf_user", JSON.stringify(data));
           setAuthWarning("");
         }
       })
