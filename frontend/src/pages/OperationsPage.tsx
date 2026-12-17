@@ -20,7 +20,7 @@ import { PartnerOption } from "../types/auth";
 
 const sections = {
   Configure: [
-    ["layout-management", "File layouts"], ["configuration", "Business rules"], ["postal", "Postal references"],
+    ["layout-management", "File layouts"], ["configuration", "Business rules"],
     ["suppression", "Suppression lists"],
     ["seeds", "SD file records"], ["widget-registry", "Widget registry"],
   ],
@@ -32,8 +32,7 @@ const sections = {
 const destinations: Record<string, [string, string]> = {
   "layout-management": ["pipeline", "Use published file layout in pipeline"],
   configuration: ["sandbox", "Test business rules"], sandbox: ["ruleset-approvals", "Review ruleset approvals"],
-  "layout-approvals": ["configuration", "Configure business rules"], "ruleset-approvals": ["postal", "Configure postal references"],
-  postal: ["pipeline", "Choose references in the pipeline designer"],
+  "layout-approvals": ["configuration", "Configure business rules"], "ruleset-approvals": ["pipeline", "Choose references in the pipeline designer"],
   "widget-registry": ["pipeline", "Add published widgets to a pipeline"],
   suppression: ["suppression-approvals", "Review suppression submissions"],
   "suppression-approvals": ["seeds", "Configure SD file records"],
@@ -81,7 +80,7 @@ export default function OperationsPage() {
   function openPipelineSource(section: string) {
     const mapping: Record<string, string> = {
       "layout-management": "layout-management", seeds: "seeds",
-      postal: "postal", suppression: "suppression", "run-monitoring": "run-monitoring",
+      postal: "pipeline", suppression: "suppression", "run-monitoring": "run-monitoring",
       configuration: "configuration",
     };
     setTab(mapping[section] || "configuration");
@@ -101,7 +100,7 @@ export default function OperationsPage() {
         {tab === "run-monitoring" && <RunMetricsPanel initialRunId={newRunId} />}
         {tab === "lineage" && <LineageInspectorPanel />}
         {tab === "layout-management" && <AdminLayoutManagementPanel operations />}
-        {(tab === "configuration" || tab === "postal") && <ConfigurationManagementPanel section={tab === "postal" ? "postal" : "rules"} partnerScopedReferences={tab === "postal"} />}
+        {tab === "configuration" && <ConfigurationManagementPanel section="rules" />}
         {tab === "seeds" && <MemberPopulationPanel seeds partners={partners} />}
         {tab === "widget-registry" && <WidgetRegistryPanel partners={partners} isAdmin={false} />}
         {tab === "suppression" && <SuppressionManagementPanel currentUserId={user.id} currentRole="DATA_OPS" />}

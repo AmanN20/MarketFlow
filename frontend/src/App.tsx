@@ -28,7 +28,7 @@ export default function App() {
   return (
     <BrowserRouter>
       <Routes>
-        <Route path="/" element={<Navigate to="/login/operations" replace />} />
+        <Route path="/" element={<WorkspaceRedirect />} />
         {ROLE_PORTALS.map((portal) => (
           <Route
             key={portal.slug}

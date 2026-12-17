@@ -23,6 +23,7 @@ export default function RoleLayout({
   const [user, setUser] = useState<AuthUser | null>(null);
   const [mismatchRole, setMismatchRole] = useState<UserRole | null>(null);
   const [authWarning, setAuthWarning] = useState("");
+  const [verificationAttempt, setVerificationAttempt] = useState(0);
 
   const portal = ROLE_PORTALS.find((p) => p.role === expectedRole)!;
 
@@ -43,10 +44,15 @@ export default function RoleLayout({
       }
     }
 
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 10000);
+    let active = true;
     fetch("/api/v1/auth/me", {
       headers: { Authorization: `Bearer ${token}` },
+      signal: controller.signal,
     })
       .then((res) => {
+        if (!active) return null;
         if (res.status === 401) {
           clearAuthSession();
           navigate(`/login/${portal.slug}`);
@@ -59,7 +65,7 @@ export default function RoleLayout({
         return res.json();
       })
       .then((data: AuthUser | null) => {
-        if (!data) return;
+        if (!active || !data) return;
         if (data.role !== expectedRole) {
           setMismatchRole(data.role);
         } else {
@@ -70,9 +76,11 @@ export default function RoleLayout({
         }
       })
       .catch(() => {
-        setAuthWarning("The server is temporarily unavailable. Your sign-in is saved; retry when the service is available.");
-      });
-  }, [expectedRole, navigate, portal.slug]);
+        if (active) setAuthWarning("The server is temporarily unavailable. Your sign-in is saved; retry when the service is available.");
+      })
+      .finally(() => window.clearTimeout(timeout));
+    return () => { active = false; window.clearTimeout(timeout); controller.abort(); };
+  }, [expectedRole, navigate, portal.slug, verificationAttempt]);
 
   function handleLogout() {
     clearAuthSession();
@@ -141,7 +149,7 @@ export default function RoleLayout({
   if (!user) {
     return (
       <div style={{ minHeight: "100vh", background: "#F6F4E8", padding: 40, color: "#334155" }}>
-        Verifying {expectedRole} session...
+        {authWarning ? <div role="alert"><p>{authWarning}</p><button type="button" onClick={() => { setAuthWarning(""); setVerificationAttempt(value => value + 1); }}>Retry</button> <button type="button" onClick={handleLogout}>Sign in again</button></div> : `Verifying ${expectedRole} session...`}
       </div>
     );
   }
@@ -220,7 +228,7 @@ export default function RoleLayout({
       </header>
 
       <main style={{ maxWidth: 1120, margin: "0 auto", padding: "28px 24px" }}>
-        {authWarning && <div role="status" style={{ marginBottom: 14, padding: "10px 12px", borderRadius: 6, background: "#FFF7ED", border: "1px solid #FDBA74", color: "#9A3412", fontSize: 13 }}>{authWarning}</div>}
+        {authWarning && <div role="status" style={{ marginBottom: 14, padding: "10px 12px", borderRadius: 6, background: "#FFF7ED", border: "1px solid #FDBA74", color: "#9A3412", fontSize: 13 }}>{authWarning} <button type="button" onClick={() => { setAuthWarning(""); setVerificationAttempt(value => value + 1); }}>Retry</button></div>}
         {children(user)}
       </main>
     </div>

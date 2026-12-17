@@ -33,7 +33,7 @@ interface PartnerSummary {
 const sections = {
   Configure: [
     ["partners","Partners"], ["layout-management","File layouts"], ["configuration","Business rules"], ["member-populations","Member populations"],
-    ["postal","Postal references"], ["widget-registry","Widget registry"], ["suppression","Suppression lists"], ["seeds","SD file records"],
+    ["widget-registry","Widget registry"], ["suppression","Suppression lists"], ["seeds","SD file records"],
   ],
   Review: [["layout-approvals","Layout approvals"],["sandbox","Rules sandbox"],["ruleset-approvals","Ruleset approvals"],["suppression-approvals","Suppression approvals"],["run-approvals","Run decisions"]],
   Pipelines: [["pipeline","Pipeline Designer"],["pipeline-runs","Pipeline versions & runs"],["run-monitoring","Runs & downloads"],["lineage","Record lineage"]],
@@ -43,8 +43,7 @@ const destinations: Record<string,[string,string]> = {
   partners:["layout-management","Configure file layouts"],
   "layout-management":["pipeline","Use published file layout in pipeline"],
   configuration:["sandbox","Test business rules"], sandbox:["ruleset-approvals","Review ruleset approvals"],
-  "layout-approvals":["configuration","Configure business rules"], "ruleset-approvals":["postal","Configure postal references"],
-  postal:["pipeline","Choose references in the pipeline designer"],
+  "layout-approvals":["configuration","Configure business rules"], "ruleset-approvals":["pipeline","Choose references in the pipeline designer"],
   "widget-registry":["pipeline","Add published widgets to a pipeline"],
   suppression:["suppression-approvals","Review suppression submissions"],
   "suppression-approvals":["seeds","Configure SD file records"],
@@ -109,8 +108,8 @@ export default function AdminPage() {
                 <summary>Partner-specific instructions (optional)</summary>
                 <ClientInstructionsPanel partners={partners}/>
               </details></>
-          ) : tab === "configuration" || tab === "postal" ? (
-            <ConfigurationManagementPanel section={tab==="postal"?"postal":"rules"} />
+          ) : tab === "configuration" ? (
+            <ConfigurationManagementPanel section="rules" />
           ) : tab === "seeds" ? (
             <MemberPopulationPanel seeds partners={partners}/>
           ) : tab === "member-populations" ? (
