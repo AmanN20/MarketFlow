@@ -100,11 +100,13 @@ def test_partner_trends_returns_step_rates_and_filters() -> None:
             assert set(point) == {
                 "run_id",
                 "received_date",
+                "created_at",
                 "status",
                 "overall_error_rate_pct",
                 "tolerance_breaches",
                 "metrics",
             }
+            assert point["created_at"] is not None
             assert all("first_name" not in metric for metric in point["metrics"].values())
     finally:
         db.close()
