@@ -50,6 +50,7 @@ main:has(.pd){max-width:1680px!important;}
 .pd-widget-actions{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px;width:100%;margin-top:2px;}
 .pd-widget-actions button{display:flex;align-items:center;justify-content:center;gap:2px;min-width:0;padding:4px 1px;border:1px solid #cbd8ce;border-radius:4px;background:#f8faf7;color:#284c39;font-size:9px;}
 .pd-widget-actions button:hover{background:#dcebe0;}
+.pd-widget-actions button.pd-full-contrast:disabled{opacity:1;}
 .pd .react-flow__node.pd-widget-skipped .pd-widget-actions button{background:#fff;border-color:#d4d8d2;color:#526057;}
 .pd-canvas .react-flow__minimap{width:90px;height:65px;}
 .pd-canvas .react-flow__controls button{border-radius:0;padding:4px;}

@@ -28,6 +28,7 @@ const sources: Record<string, string> = {
   SELECTION: "Applies campaign quantity, control group and published scoring settings.",
   OUTPUT: "Writes the final mailing file and the rejects file with reasons.",
 };
+const skipPreviewSteps = new Set(["MEMBER_MATCH", "PROSPECT_SPLIT", "SUPPRESSION", "SELECTION", "SPOKEN_KEY"]);
 const widgetDependencies: Record<string, string[]> = {
   CASS: ["HYGIENE"], NCOA: ["HYGIENE"], POST_AUDIT: ["NCOA"],
   UNIVERSE: ["MEMBER_MATCH", "PROSPECT_SPLIT"], PROSPECT_SPLIT: ["MEMBER_MATCH"],
@@ -66,6 +67,7 @@ export default function PipelineDesigner({partners,onConfigure}: {onConfigure:(t
 
 function Editor({partner,onConfigure}: {onConfigure:(tab:string)=>void; partner: Partner}) {
   const [plan, setPlan] = useState<Plan | null>(null);
+  const [previewSkipped, setPreviewSkipped] = useState<string[]>([]);
   const [selected, select] = useState("INTAKE");
   const [inspected, inspect] = useState<number | null>(null);
   const [presetName,setPresetName]=useState("");
@@ -120,6 +122,8 @@ function Editor({partner,onConfigure}: {onConfigure:(tab:string)=>void; partner:
     if (!plan || busy) return;
     if (values.steps) {
       values.steps = [...new Set(values.steps)];
+      const remaining = values.steps;
+      setPreviewSkipped(current => current.filter(step => remaining.includes(step)));
       if (!values.skipped_steps) values.skipped_steps = plan.skipped_steps.filter(step => values.steps!.includes(step));
     }
     setPlan({...plan, ...values}); markDirty(true); report("");
@@ -137,7 +141,7 @@ function Editor({partner,onConfigure}: {onConfigure:(tab:string)=>void; partner:
         body: JSON.stringify({base_id: plan.id, steps: plan.steps, skipped_steps:plan.skipped_steps, stage_settings:Object.fromEntries(plan.steps.map(step=>[step,plan.stage_settings[step]||{}])), member_action: plan.member_action,widgets:Object.fromEntries(Object.entries(plan.widgets).filter(([step])=>plan.steps.includes(step)))})});
       const result = await r.json();
       if (!r.ok) throw Error(typeof result.detail === "string" ? result.detail : "Unable to save pipeline.");
-      if (action !== "validate") {setPlan(result); markDirty(false);}
+      if (action !== "validate") {setPlan(result); setPreviewSkipped([]); markDirty(false);}
       report(action === "validate" ? "Pipeline order is valid." : action === "publish" ? "Published for new runs." : "Draft saved.");
       return true;
     } catch (e) {report((e as Error).message);} finally {setBusy(false);}
@@ -151,6 +155,7 @@ function Editor({partner,onConfigure}: {onConfigure:(tab:string)=>void; partner:
   const selectedMediaCampaignId=hasMediaLink?mediaCampaignSelection(plan.stage_settings.MEDIA_LINK)?.[0]:undefined;
   const pipelineCampaignId=selectedMediaCampaignId??plan.stage_settings.STATE_FILTER?.campaign_id;
   const visualSteps=plan.steps.filter(step=>step!=="CASS"||!plan.steps.includes("HYGIENE"));
+  const displayedSkipped = new Set([...plan.skipped_steps, ...previewSkipped]);
   const widget = library.find(w=>w.id===inspected) ?? bound(selected);
   const index = plan.steps.indexOf(widget.step);
   const visualIndex = visualSteps.indexOf(widget.step);
@@ -186,7 +191,14 @@ function Editor({partner,onConfigure}: {onConfigure:(tab:string)=>void; partner:
     const steps=[...plan.steps];steps.splice(from,block.length);steps.splice(insertion,0,...block);update({steps});
   }
   function toggleSkipped(step:string) {
-    if(!plan) return;
+    if(!plan || busy) return;
+    // Preview skips stay outside the plan used by validation, saving and publishing.
+    if (skipPreviewSteps.has(step) && !plan.skipped_steps.includes(step)) {
+      setPreviewSkipped(current => current.includes(step)
+        ? current.filter(value => value !== step)
+        : [...current, step]);
+      return;
+    }
     const group=step==="HYGIENE"?["HYGIENE","CASS"].filter(value=>plan.steps.includes(value)):[step];
     const allSkipped=group.every(value=>plan.skipped_steps.includes(value));
     const skipped=allSkipped?plan.skipped_steps.filter(value=>!group.includes(value)):[...new Set([...plan.skipped_steps,...group])];
@@ -251,22 +263,36 @@ function Editor({partner,onConfigure}: {onConfigure:(tab:string)=>void; partner:
     const row = Math.floor(index / 4), col = index % 4, backwards = row % 2 === 1;
     const currentWidget = bound(step);
     const Icon = icons[currentWidget.category] || Layers;
-    const isSkipped = plan.skipped_steps.includes(step);
+    const isSkipped = displayedSkipped.has(step);
+    const previewOnly = skipPreviewSteps.has(step) && !plan.skipped_steps.includes(step);
+    const skippedLabel = previewOnly ? "Skipped · preview only" : "Skipped · will not run";
     const isRequired = plan.required_steps.includes(step);
     const positionLocked = step === "INTAKE" || step === "FILE_STANDARDISATION" || step === "OUTPUT" || Boolean(currentWidget.custom);
     const activeDependents = plan.steps.filter(other => widgetDependencies[other]?.includes(step) && !plan.skipped_steps.includes(other));
     const locked = isRequired || activeDependents.length > 0;
+    const skipLocked = locked && !previewOnly;
+    const skipTitle = previewOnly
+      ? (isSkipped ? "Clear skip preview" : "Preview skip on canvas only")
+      : skipLocked
+        ? (isRequired ? "This widget is required" : "Disable or remove dependent widgets first")
+        : (isSkipped ? "Enable widget" : "Skip widget");
+    const dimActions = busy || ["INTAKE", "FILE_STANDARDISATION", "FULFILMENT_QC", "OUTPUT"].includes(step);
+    const skipDeleteClass = dimActions ? "nodrag nopan" : "nodrag nopan pd-full-contrast";
     const stop = (event: MouseEvent) => event.stopPropagation();
     return {id:step, position:{x:(backwards ? 3-col : col)*245, y:row*150},
       sourcePosition:col===3 ? Position.Bottom : backwards ? Position.Left : Position.Right,
       targetPosition:col===0 && row>0 ? Position.Top : backwards ? Position.Right : Position.Left,
       className:"pd-node pd-widget-card"+(step===selected?" pd-node-active":"")+(isSkipped?" pd-widget-skipped":""),
-      data:{label:<div className="pd-stage-label"><Icon size={18}/><strong>{index+1}. {currentWidget.name}</strong><small>{isSkipped?"Skipped · will not run":stageSummary(step)}</small>
+      data:{label:<div className="pd-stage-label"><Icon size={18}/><strong>{index+1}. {currentWidget.name}</strong><small>{isSkipped ? skippedLabel : stageSummary(step)}</small>
         <div className="pd-widget-actions">
           <button type="button" className="nodrag nopan" title={currentWidget.custom?"Custom widgets stay in their configured stage":"Move earlier"} aria-label={`Move ${currentWidget.name} earlier`} disabled={busy||positionLocked||index<=1} onClick={event=>{stop(event);moveWidget(step,-1);}}><ArrowUp size={11}/><span>Up</span></button>
           <button type="button" className="nodrag nopan" title={currentWidget.custom?"Custom widgets stay in their configured stage":"Move later"} aria-label={`Move ${currentWidget.name} later`} disabled={busy||positionLocked||visualIndex>=visualSteps.length-2} onClick={event=>{stop(event);moveWidget(step,1);}}><ArrowDown size={11}/><span>Down</span></button>
-          <button type="button" className="nodrag nopan" title={locked?isRequired?"This widget is required":"Disable or remove dependent widgets first":isSkipped?"Enable widget":"Skip widget"} aria-label={`${isSkipped?"Enable":"Skip"} ${currentWidget.name}`} disabled={busy||locked} onClick={event=>{stop(event);toggleSkipped(step);}}>{isSkipped?<Play size={11}/>:<Pause size={11}/>}<span>{isSkipped?"Resume":"Skip"}</span></button>
-          <button type="button" className="nodrag nopan" title={locked?isRequired?"This widget is required":"Disable or remove dependent widgets first":"Delete widget from pipeline"} aria-label={`Delete ${currentWidget.name} from pipeline`} disabled={busy||locked} onClick={event=>{stop(event);removeWidget(step);}}><Trash2 size={11}/><span>Delete</span></button>
+          <button type="button" className={skipDeleteClass} title={skipTitle}
+            aria-label={`${isSkipped?"Enable":"Skip"} ${currentWidget.name}${previewOnly ? " (preview only)" : ""}`}
+            disabled={busy || skipLocked} onClick={event=>{stop(event);toggleSkipped(step);}}>
+            {isSkipped?<Play size={11}/>:<Pause size={11}/>}<span>{isSkipped?"Resume":"Skip"}</span>
+          </button>
+          <button type="button" className={skipDeleteClass} title={locked?isRequired?"This widget is required":"Disable or remove dependent widgets first":"Delete widget from pipeline"} aria-label={`Delete ${currentWidget.name} from pipeline`} disabled={busy||locked} onClick={event=>{stop(event);removeWidget(step);}}><Trash2 size={11}/><span>Delete</span></button>
         </div></div>}
     };
   });
@@ -311,7 +337,7 @@ function Editor({partner,onConfigure}: {onConfigure:(tab:string)=>void; partner:
         {library.some(w=>w.status==="DRAFT") && <details><summary>Widget drafts</summary>{library.filter(w=>w.status==="DRAFT").map(w=><button key={w.id} onClick={()=>pick(w)}>{w.name} · v{w.version}</button>)}</details>}
       </aside>
       <div className="pd-canvas" style={{height:Math.max(530,Math.ceil(visualSteps.length/4)*150+30)}}>
-        <div className="pd-canvas-title"><GitBranch size={16}/><strong>{partner.name}</strong><small>{visualSteps.length} widgets · {visualSteps.filter(step=>plan.skipped_steps.includes(step)).length} skipped</small></div>
+        <div className="pd-canvas-title"><GitBranch size={16}/><strong>{partner.name}</strong><small>{visualSteps.length} widgets · {visualSteps.filter(step=>displayedSkipped.has(step)).length} skipped</small></div>
         <ReactFlow nodes={nodes} edges={edges} fitView fitViewOptions={{padding:.08,maxZoom:1.25}} minZoom={.25}
           nodesDraggable={false} nodesConnectable={false} onNodeClick={(_,n)=>pick(bound(n.id))}><Background gap={17} size={1}/><Controls showInteractive={false}/><MiniMap pannable zoomable/></ReactFlow>
       </div>
@@ -349,8 +375,8 @@ function Editor({partner,onConfigure}: {onConfigure:(tab:string)=>void; partner:
             } catch(e){report((e as Error).message);} finally{setBusy(false);}
           }}>Publish reusable version</button></details>}
         <div className="pd-placement"><h4>Pipeline placement</h4>
-          {included?<><small><Check size={13}/> On canvas, widget {visualIndex+1}{plan.skipped_steps.includes(widget.step)?" · skipped":" · active"}</small>
-            {!plan.required_steps.includes(widget.step) && <><button disabled={selectedLocked} title={selectedDependents.length?"Disable or remove dependent widgets first":undefined} onClick={()=>toggleSkipped(widget.step)}>{plan.skipped_steps.includes(widget.step)?"Enable widget":"Skip widget"}</button><button disabled={selectedLocked} title={selectedDependents.length?"Disable or remove dependent widgets first":undefined} onClick={()=>removeWidget(widget.step)}>Delete from pipeline</button></>}</>
+          {included?<><small><Check size={13}/> On canvas, widget {visualIndex+1}{previewSkipped.includes(widget.step) ? " · skipped (preview only)" : plan.skipped_steps.includes(widget.step) ? " · skipped" : " · active"}</small>
+            {!plan.required_steps.includes(widget.step) && <><button disabled={selectedLocked} title={selectedDependents.length?"Disable or remove dependent widgets first":undefined} onClick={()=>toggleSkipped(widget.step)}>{displayedSkipped.has(widget.step)?"Enable widget":"Skip widget"}</button><button disabled={selectedLocked} title={selectedDependents.length?"Disable or remove dependent widgets first":undefined} onClick={()=>removeWidget(widget.step)}>Delete from pipeline</button></>}</>
             : <button disabled={busy||widget.status!=="PUBLISHED"} onClick={()=>useWidget(widget)}>{index<0?"Add to canvas":"Use this version"}</button>}
         </div>
       </aside>
@@ -358,7 +384,12 @@ function Editor({partner,onConfigure}: {onConfigure:(tab:string)=>void; partner:
     <details className="pd-run" onToggle={e=>{if(e.currentTarget.open) void loadHistory();}}><summary>Pipeline version history</summary>
       {history.length>0 ? <><label>Saved version<select value={versionToView} onChange={e=>setVersionToView(e.target.value)}>{history.map(v=><option key={v.id} value={String(v.id)}>v{v.id} ? {v.status}</option>)}</select></label>
         {historical && <><ol>{historical.steps.map(step=><li key={step}>{bound(step)?.name||step}{JSON.stringify(historical.stage_settings[step]||{})!==JSON.stringify(plan.stage_settings[step]||{})?" ? configuration differs from canvas":""}</li>)}</ol>
-          <button disabled={busy} onClick={()=>{if(dirty && !window.confirm("Replace unsaved canvas edits with this version?"))return;update({steps:historical.steps,skipped_steps:historical.skipped_steps||[],widgets:{},stage_settings:historical.stage_settings,member_action:historical.member_action});report("Version loaded for editing. Save draft or publish when ready.");}}>Use version as draft</button></>}
+          <button disabled={busy} onClick={()=>{
+            if(dirty && !window.confirm("Replace unsaved canvas edits with this version?")) return;
+            setPreviewSkipped([]);
+            update({steps:historical.steps,skipped_steps:historical.skipped_steps||[],widgets:{},stage_settings:historical.stage_settings,member_action:historical.member_action});
+            report("Version loaded for editing. Save draft or publish when ready.");
+          }}>Use version as draft</button></>}
       </>:<p>No saved versions available.</p>}
     </details>
     <details className="pd-run" open><summary>Partner configuration sources</summary>
